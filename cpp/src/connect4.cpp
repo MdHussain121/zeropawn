@@ -146,6 +146,7 @@ void Connect4::encode_state(float* out) const {
     int own = current_player_;
     int opp = 3 - current_player_;
 
+    float turn_val = (current_player_ == 2) ? 1.0f : 0.0f;
     for (int r = 0; r < ROWS; ++r) {
         for (int c = 0; c < COLS; ++c) {
             int idx = r * COLS + c;
@@ -154,7 +155,7 @@ void Connect4::encode_state(float* out) const {
             } else if (grid_[r][c] == opp) {
                 out[1 * plane_size + idx] = 1.0f;
             }
-            out[2 * plane_size + idx] = 1.0f; // Turn plane
+            out[2 * plane_size + idx] = turn_val; // Turn plane
         }
     }
 }

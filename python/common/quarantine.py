@@ -106,6 +106,10 @@ class QuarantineManager:
 
     PROTECTED_REL_PATHS: Set[str] = {
         "models/checkpoints_scaled/best_model.pt",
+        "models/checkpoints_rl/live_weights.pt",
+        "models/checkpoints_rl/live_weights.pt.tmp",
+        "models/checkpoints_rl/best_eval.pt",
+        "models/checkpoints_rl/phase4_final_checkpoint.pt",
         "configs/presets.json",
         "build/cpp/zeropawn_cpp.pyd",
         "build/cmake/cpp/zeropawn_tests.exe",
@@ -169,6 +173,69 @@ class QuarantineManager:
         self.baseline_checkpoint = (
             self.repo_root / "models" / "checkpoints_scaled" / "best_model.pt"
         )
+        self.registered_checkpoints: Set[str] = set()
+        self.disqualified_hashes: Set[str] = set()
+        try:
+            from python.model.checkpoint_registry import load_registry
+            reg = load_registry(self.repo_root)
+            for ckpt in reg.get("checkpoints", []):
+                for k in ("path", "file"):
+                    if k in ckpt and ckpt[k]:
+                        self.registered_checkpoints.add(str(ckpt[k]).replace("\\", "/"))
+                if ckpt.get("status") in ("quarantined", "disqualified"):
+                    sha = ckpt.get("sha256")
+                    if sha:
+                        self.disqualified_hashes.add(str(sha).lower())
+        except Exception as exc:
+            logger.debug("QuarantineManager: could not load checkpoint registry: %s", exc)
+
+        # Check quarantine_ledger.json (ZC-095)
+        for ledger_candidate in (
+            self.quarantine_dir / "quarantine_ledger.json",
+            self.repo_root / "quarantine_ledger.json",
+            self.repo_root / "docs" / "quarantine_ledger.json",
+        ):
+            if ledger_candidate.is_file():
+                try:
+                    ledger_data = json.loads(ledger_candidate.read_text(encoding="utf-8"))
+                    entries = ledger_data if isinstance(ledger_data, list) else ledger_data.get("disqualified", ledger_data.get("quarantined", []))
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            sha = entry.get("sha256") if isinstance(entry, dict) else str(entry)
+                            if sha:
+                                self.disqualified_hashes.add(str(sha).lower())
+                except Exception as exc:
+                    logger.debug("QuarantineManager: could not load %s: %s", ledger_candidate, exc)
+
+        # Scan quarantine directory archive manifests (ZC-095)
+        if self.quarantine_dir.is_dir():
+            try:
+                for d in self.quarantine_dir.iterdir():
+                    m_path = d / "manifest.json"
+                    if m_path.is_file():
+                        try:
+                            m_data = json.loads(m_path.read_text(encoding="utf-8"))
+                            for item in m_data.get("items", []):
+                                sha = item.get("sha256")
+                                if sha:
+                                    self.disqualified_hashes.add(str(sha).lower())
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    def is_disqualified_hash(self, sha: Optional[str]) -> bool:
+        """True if the given SHA-256 matches any known quarantined or disqualified checkpoint (ZC-095)."""
+        if not sha:
+            return False
+        s = str(sha).lower()
+        if s in self.disqualified_hashes:
+            return True
+        # Also check 16-char prefix matches if full hash is compared
+        for h in self.disqualified_hashes:
+            if len(h) >= 16 and (s.startswith(h) or h.startswith(s)):
+                return True
+        return False
 
     def is_protected(self, path: Path | str) -> Tuple[bool, str]:
         """Check if a path is strictly protected against modification or deletion."""
@@ -184,9 +251,19 @@ class QuarantineManager:
             # Path escapes repository root
             return True, "Path escapes repository root"
 
+        # Check active live weights
+        if p.name in ("live_weights.pt", "live_weights.pt.tmp"):
+            return True, f"Active live_weights sync artifact: {rel}"
+
         # Check direct protected files
         if rel in self.PROTECTED_REL_PATHS:
             return True, f"Explicit protected asset: {rel}"
+
+        # Check registered checkpoints from checkpoint_registry.json
+        if rel in self.registered_checkpoints or any(
+            rel.endswith("/" + Path(cp).name) or rel == cp for cp in self.registered_checkpoints
+        ):
+            return True, f"Registered checkpoint in checkpoint_registry.json: {rel}"
 
         # Check protected directory prefixes
         for prefix in self.PROTECTED_DIR_PREFIXES:
@@ -217,13 +294,29 @@ class QuarantineManager:
         return True, computed_sha256
 
     def is_file_locked_or_in_use(self, path: Path) -> bool:
-        """Check if a file is currently locked by a running process."""
+        """Check if a file or its companion lock file is currently locked by a running process (ZC-128)."""
+        path = Path(path)
         if not path.is_file():
             return False
+        from python.common.artifacts import _lock_file_handle, _unlock_file_handle
+
+        # 1. Check companion lock file (<path>.lock) used by artifact_lock and FileLock
+        lock_path = path.with_name(path.name + ".lock")
+        if lock_path.is_file():
+            try:
+                with open(lock_path, "a+b") as fh:
+                    if not _lock_file_handle(fh):
+                        return True
+                    _unlock_file_handle(fh)
+            except (PermissionError, OSError):
+                return True
+
+        # 2. Check the file itself for write/exclusive access
         try:
-            # Try to open in append mode to test write lock
-            with open(path, "r+b"):
-                pass
+            with open(path, "r+b") as fh:
+                if not _lock_file_handle(fh):
+                    return True
+                _unlock_file_handle(fh)
             return False
         except (PermissionError, OSError):
             return True
@@ -255,6 +348,9 @@ class QuarantineManager:
             prot, reason_prot = self.is_protected(p)
             if prot:
                 logger.debug("Skipping protected file: %s (%s)", p, reason_prot)
+                return
+            if self.is_file_locked_or_in_use(p):
+                logger.debug("Skipping locked or active file: %s", p)
                 return
 
             rel = p.relative_to(self.repo_root).as_posix()

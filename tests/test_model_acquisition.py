@@ -116,20 +116,23 @@ def test_models_download_network_error_cleanup(tmp_path: Path):
 
 
 def test_models_download_mocked_success(tmp_path: Path):
-    """Successful download writes file atomically and verifies hash."""
-    canonical_sha = "79A72EF746F4BFDA2555FE7D0EC04970BE7CCD4A39E282E16A05594ED15BC36B"
+    """Successful download writes file atomically and verifies true cryptographic hash (ZC-140)."""
     dest_path = tmp_path / "downloaded_model.pt"
     test_content = b"MockedModelBytes"
+    true_sha = hashlib.sha256(test_content).hexdigest().upper()
 
     mock_resp = MagicMock()
     mock_resp.headers = {"Content-Length": str(len(test_content))}
     mock_resp.read.side_effect = [test_content, b""]
     mock_resp.__enter__.return_value = mock_resp
 
-    mock_hasher = MagicMock()
-    mock_hasher.hexdigest.return_value = canonical_sha
+    from python.cli.commands_models import build_model_catalog
+
+    mock_catalog = build_model_catalog()
+    mock_catalog["scaled"]["sha256"] = true_sha
 
     args = argparse.Namespace(
+        model="scaled",
         output=str(dest_path),
         verify_only=False,
         url="https://mock.example.com/best_model.pt",
@@ -137,12 +140,48 @@ def test_models_download_mocked_success(tmp_path: Path):
     )
 
     with (
+        patch("python.cli.commands_models.build_model_catalog", return_value=mock_catalog),
         patch("urllib.request.urlopen", return_value=mock_resp),
-        patch("hashlib.sha256", return_value=mock_hasher),
     ):
         ret = run_models_download(args)
 
     assert ret == 0
     assert dest_path.is_file()
     assert dest_path.read_bytes() == test_content
+    assert not dest_path.with_suffix(".tmp").exists()
+
+
+def test_models_download_mocked_corrupted_payload_fails(tmp_path: Path):
+    """Download fails and temporary files are cleaned up when payload hash mismatches (ZC-140)."""
+    dest_path = tmp_path / "downloaded_model.pt"
+    expected_content = b"MockedModelBytes"
+    true_sha = hashlib.sha256(expected_content).hexdigest().upper()
+    corrupted_content = b"corrupted payload"
+
+    mock_resp = MagicMock()
+    mock_resp.headers = {"Content-Length": str(len(corrupted_content))}
+    mock_resp.read.side_effect = [corrupted_content, b""]
+    mock_resp.__enter__.return_value = mock_resp
+
+    from python.cli.commands_models import build_model_catalog
+
+    mock_catalog = build_model_catalog()
+    mock_catalog["scaled"]["sha256"] = true_sha
+
+    args = argparse.Namespace(
+        model="scaled",
+        output=str(dest_path),
+        verify_only=False,
+        url="https://mock.example.com/best_model.pt",
+        allow_superseded=True,
+    )
+
+    with (
+        patch("python.cli.commands_models.build_model_catalog", return_value=mock_catalog),
+        patch("urllib.request.urlopen", return_value=mock_resp),
+    ):
+        ret = run_models_download(args)
+
+    assert ret == 1
+    assert not dest_path.exists()
     assert not dest_path.with_suffix(".tmp").exists()

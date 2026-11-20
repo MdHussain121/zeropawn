@@ -11,6 +11,7 @@ import argparse
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -159,6 +160,17 @@ def merge_datasets(selection: list[dict], merge_dir: Path) -> tuple[Path, Path]:
             json.dumps(meta, indent=2), encoding="utf-8"
         )
         print(f"  merged {split}: {total:,} positions from {[ds['name'] for ds in selection]}")
+
+    # Certify and write validation receipt for the merged dataset (ZC-123)
+    from python.data.dataset_validation import validate_split, write_receipt
+
+    reports = {}
+    for split in ("train", "val"):
+        s_dir = merge_dir / split
+        if s_dir.is_dir():
+            reports[split] = validate_split(s_dir, deep=True)
+    write_receipt(merge_dir, reports, overall="pass")
+
     return merge_dir / "train", merge_dir / "val"
 
 
@@ -275,53 +287,66 @@ def run_finetune(args: argparse.Namespace) -> int:
     if resume_path is not None:
         console.print(f"[bold cyan]Checkpoint:[/bold cyan] {resume_path}")
 
-    # --- merge if multiple datasets ---
-    if len(picked_ds) > 1:
-        print_info("Multiple datasets selected - merging bins (one-time copy)...")
-        tr_dir, va_dir = merge_datasets(picked_ds, REPO_ROOT / "data" / "_mix_tmp")
-    else:
-        tr_dir = picked_ds[0]["dir"] / "train"
-        va_dir = picked_ds[0]["dir"] / "val"
+    tmp_merge_ctx: Optional[tempfile.TemporaryDirectory] = None
+    try:
+        # --- merge if multiple datasets ---
+        if len(picked_ds) > 1:
+            print_info("Multiple datasets selected - merging bins (one-time copy)...")
+            from python.data.dataset_validation import verify_receipt
 
-    # --- train ---
-    from python.train.train_supervised import train_supervised
+            tmp_merge_ctx = tempfile.TemporaryDirectory(
+                dir=str(REPO_ROOT / "data"), prefix="_mix_tmp_"
+            )
+            merge_dir = Path(tmp_merge_ctx.name)
+            tr_dir, va_dir = merge_datasets(picked_ds, merge_dir)
+            ok, reasons, _ = verify_receipt(merge_dir)
+            if not ok:
+                print_error(f"Merged dataset receipt validation failed: {reasons}")
+                return 1
+        else:
+            tr_dir = picked_ds[0]["dir"] / "train"
+            va_dir = picked_ds[0]["dir"] / "val"
 
-    ckpt_dir = REPO_ROOT / "models" / "checkpoints_finetune"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    from python.common.artifacts import ProductionWriteTicket
+        # --- train ---
+        from python.train.train_supervised import train_supervised
 
-    # This command is a production launcher for the finetune tree; the ticket
-    # records the destination it is authorized to write (audit CKP-04).
-    ticket = ProductionWriteTicket.issue_for_launcher(
-        "zeropawn finetune", reason=f"checkpoint_dir={ckpt_dir}"
-    )
-    metrics = train_supervised(
-        train_dir=str(tr_dir),
-        val_dir=str(va_dir),
-        batch_size=int(args.batch_size),
-        base_lr=float(args.lr),
-        warmup_steps=int(args.warmup_steps),
-        epochs=int(args.epochs),
-        max_steps=args.steps,
-        checkpoint_dir=str(ckpt_dir),
-        log_dir=str(REPO_ROOT / "runs" / "finetune"),
-        resume_path=str(resume_path) if resume_path else None,
-        resume_weights_only=True,
-        gpu_budget_gb=args.gpu_budget,
-        num_workers=int(args.workers),
-        gpu_resident=not args.no_gpu_resident,
-        # SA5-03: forward the seed so the finetune path's DataLoader shuffle
-        # and weighted samplers are reproducible (None = unseeded, legacy).
-        seed=getattr(args, "seed", None),
-        artifact_ticket=ticket,
-    )
-    print_success(
-        f"Fine-tune done. val_loss={metrics.get('total_loss', float('nan')):.4f} "
-        f"-> checkpoints in {ckpt_dir}"
-    )
-    if len(picked_ds) > 1:
-        shutil.rmtree(REPO_ROOT / "data" / "_mix_tmp", ignore_errors=True)
-    return 0
+        ckpt_dir = REPO_ROOT / "models" / "checkpoints_finetune"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        from python.common.artifacts import ProductionWriteTicket
+
+        # This command is a production launcher for the finetune tree; the ticket
+        # records the destination it is authorized to write (audit CKP-04).
+        ticket = ProductionWriteTicket.issue_for_launcher(
+            "zeropawn finetune", reason=f"checkpoint_dir={ckpt_dir}"
+        )
+        metrics = train_supervised(
+            train_dir=str(tr_dir),
+            val_dir=str(va_dir),
+            batch_size=int(args.batch_size),
+            base_lr=float(args.lr),
+            warmup_steps=int(args.warmup_steps),
+            epochs=int(args.epochs),
+            max_steps=args.steps,
+            checkpoint_dir=str(ckpt_dir),
+            log_dir=str(REPO_ROOT / "runs" / "finetune"),
+            resume_path=str(resume_path) if resume_path else None,
+            resume_weights_only=True,
+            gpu_budget_gb=args.gpu_budget,
+            num_workers=int(args.workers),
+            gpu_resident=not args.no_gpu_resident,
+            # SA5-03: forward the seed so the finetune path's DataLoader shuffle
+            # and weighted samplers are reproducible (None = unseeded, legacy).
+            seed=getattr(args, "seed", None),
+            artifact_ticket=ticket,
+        )
+        print_success(
+            f"Fine-tune done. val_loss={metrics.get('total_loss', float('nan')):.4f} "
+            f"-> checkpoints in {ckpt_dir}"
+        )
+        return 0
+    finally:
+        if tmp_merge_ctx is not None:
+            tmp_merge_ctx.cleanup()
 
 
 def register_parser(subparsers) -> None:

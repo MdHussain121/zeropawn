@@ -1,0 +1,99 @@
+{
+  "models/checkpoints_finetune/best_model.pt": {
+    "path": "models/checkpoints_finetune/best_model.pt",
+    "sha256": "17ceef93cf38accbd159fbf7d2ce316aefef3f529a4f8e3c491153c8e718463d",
+    "size_bytes": 103669595,
+    "type": "training_checkpoint",
+    "keys": [
+      "model",
+      "optimizer",
+      "scheduler",
+      "step",
+      "epoch",
+      "best_val_loss",
+      "num_blocks",
+      "num_filters",
+      "rng_state",
+      "numpy_rng_state",
+      "python_rng_state"
+    ],
+    "step": 2,
+    "epoch": 0,
+    "num_blocks": 12,
+    "num_filters": 128,
+    "param_count": 8624931,
+    "forward_p_mean": -1.2846081256866455,
+    "forward_p_std": 0.26459357142448425,
+    "forward_v_mean": 0.1367916613817215,
+    "forward_v_std": 0.221331387758255
+  },
+  "models/checkpoints_rl/live_weights.pt": {
+    "path": "models/checkpoints_rl/live_weights.pt",
+    "sha256": "fa8a7874843e8c4c789818fd5cd35d5c1f3ed413595db7e948de1938e46f934a",
+    "size_bytes": 20401155,
+    "type": "training_checkpoint",
+    "keys": [
+      "model",
+      "step",
+      "num_blocks",
+      "num_filters"
+    ],
+    "step": 1,
+    "epoch": null,
+    "num_blocks": 2,
+    "num_filters": 32,
+    "param_count": 5095747,
+    "forward_p_mean": 1.500277085142443e-05,
+    "forward_p_std": 0.01778724417090416,
+    "forward_v_mean": -0.04492451623082161,
+    "forward_v_std": 0.05717277154326439
+  },
+  "models/checkpoints_scaled/best_model.pt": {
+    "path": "models/checkpoints_scaled/best_model.pt",
+    "sha256": "54d462823837f77c60621fb72e1a1474eca3dc9dbb2a2969d87ced18ada2b7df",
+    "size_bytes": 103669595,
+    "type": "training_checkpoint",
+    "keys": [
+      "model",
+      "optimizer",
+      "scheduler",
+      "step",
+      "epoch",
+      "best_val_loss",
+      "num_blocks",
+      "num_filters",
+      "rng_state",
+      "numpy_rng_state",
+      "python_rng_state"
+    ],
+    "step": 10,
+    "epoch": 0,
+    "num_blocks": 12,
+    "num_filters": 128,
+    "param_count": 8624931,
+    "forward_p_mean": -0.6344716548919678,
+    "forward_p_std": 0.16020433604717255,
+    "forward_v_mean": -0.0032120656687766314,
+    "forward_v_std": 0.2556806206703186
+  },
+  "models/connect4_model.pt": {
+    "path": "models/connect4_model.pt",
+    "sha256": "adb95d6a51e7ac884a514e0a6fc7f19f00e70577c5316660a3c20a12e05e1afa",
+    "size_bytes": 1031421,
+    "type": "state_dict_or_weights",
+    "keys": [
+      "stem_conv.weight",
+      "stem_bn.weight",
+      "stem_bn.bias",
+      "stem_bn.running_mean",
+      "stem_bn.running_var",
+      "stem_bn.num_batches_tracked",
+      "blocks.0.conv1.weight",
+      "blocks.0.bn1.weight",
+      "blocks.0.bn1.bias",
+      "blocks.0.bn1.running_mean"
+    ],
+    "total_tensors": 60,
+    "param_count": 252819
+  }
+}

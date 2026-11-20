@@ -15,11 +15,12 @@ from python.data.fen_utils import decode_planes_to_fen
 
 
 def test_centipawns_to_wdl_properties():
-    # Test zero centipawns
+    # Test zero centipawns (ZC-068: draw probability approaches 1.0 in drawn positions)
     w0, d0, l0 = centipawns_to_wdl(0.0)
     assert math.isclose(w0 + d0 + l0, 1.0, rel_tol=1e-5)
     assert math.isclose(w0, l0, rel_tol=1e-5)
-    assert math.isclose(w0, 1.0 / 3.0, rel_tol=1e-2)
+    assert d0 > 0.90
+    assert w0 < 0.05
 
     # Test symmetry for positive and negative cp
     w_pos, d_pos, l_pos = centipawns_to_wdl(300.0)
@@ -44,6 +45,11 @@ def test_blend_targets():
     blended_draw = blend_targets(sf_wdl, outcome=1)
     assert np.allclose(blended_draw, [0.5 * 0.7, 0.5 * 0.2 + 0.5 * 1.0, 0.5 * 0.1])
     assert math.isclose(float(blended_draw.sum()), 1.0, rel_tol=1e-5)
+
+    # Sentinel outcome 255 (unknown game outcome, ZC-069): target must sum to 1.0
+    blended_sentinel = blend_targets(sf_wdl, outcome=255)
+    assert math.isclose(float(blended_sentinel.sum()), 1.0, rel_tol=1e-5)
+    assert np.allclose(blended_sentinel, sf_wdl)
 
 
 def test_decode_planes_to_fen_roundtrip():

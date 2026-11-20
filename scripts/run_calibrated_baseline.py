@@ -127,7 +127,13 @@ def main() -> int:
     eff_n = res.get("effective_games", w + d + l)
 
     elo_diff = res.get("elo_diff", 0.0)
-    elo_lo, elo_hi = res.get("elo_ci_95", (None, None))
+    # ZC-105: Query elo_ci with fallback to elo_ci_95 / elo_lo, elo_hi
+    elo_ci = res.get("elo_ci") or res.get("elo_ci_95") or (res.get("elo_lo"), res.get("elo_hi"))
+    if isinstance(elo_ci, (list, tuple)) and len(elo_ci) >= 2:
+        elo_lo, elo_hi = elo_ci[0], elo_ci[1]
+    else:
+        elo_lo, elo_hi = None, None
+    elo_ci_str = f"[{elo_lo:.1f}, {elo_hi:.1f}]" if (elo_lo is not None and elo_hi is not None) else "N/A"
     resc = rescore_pgn(pgn_path)
     row = {
         "tag": tag,
@@ -153,6 +159,9 @@ def main() -> int:
         "elo_diff": elo_diff,
         "elo_lo95": elo_lo,
         "elo_hi95": elo_hi,
+        "elo_ci": (elo_lo, elo_hi),
+        "elo_ci_95": (elo_lo, elo_hi),
+        "elo_ci_formatted": elo_ci_str,
         "pairing_analysis": res.get("pairing_analysis", {}),
         "sensitivity_analysis": res.get("sensitivity_analysis", {}),
         "elo_formula": "diff=-400*log10(1/s-1); Agresti-Caffo logit 95% CI + cluster-robust paired SE",

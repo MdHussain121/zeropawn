@@ -784,6 +784,17 @@ def run_supervised_training(args: argparse.Namespace) -> int:
                 "wrong path or dataset not built yet",
                 "run data-convert first or fix --val-dir, then see LOG",
             )
+    elif train_dir_input:
+        # Strict validation coupling (ZC-124): auto-detect val split strictly within parent of --train-dir
+        candidate = train_dir.parent / "val"
+        if candidate.is_dir():
+            val_dir = candidate
+        else:
+            return _fail(
+                f"Validation directory does not exist for specified --train-dir: {candidate}",
+                "missing paired validation split",
+                "provide matching val split at train_dir.parent/'val' or specify --val-dir explicitly, then see LOG",
+            )
     else:
         val_dir = _auto_detect_data_dir("val")
         if not val_dir:
@@ -828,8 +839,10 @@ def run_supervised_training(args: argparse.Namespace) -> int:
             return False
 
         resolved = getattr(args, "_resolved_config", None)
-        if resolved and hasattr(resolved, "records") and dest in resolved.records:
-            return resolved.records[dest].source == "cli"
+        if resolved and hasattr(resolved, "get_record"):
+            rec = resolved.get_record(dest)
+            if rec is not None:
+                return rec.source == "cli"
 
         if hasattr(args, dest):
             val = getattr(args, dest)
@@ -845,6 +858,14 @@ def run_supervised_training(args: argparse.Namespace) -> int:
     user_warmup = _is_explicitly_supplied("warmup_steps", 500)
     user_gpu = _is_explicitly_supplied("no_gpu_resident", False)
 
+    # Check if gradient_accumulation_steps was overridden by preset/config/env/CLI
+    resolved_cfg = getattr(args, "_resolved_config", None)
+    accum_from_cfg = (
+        resolved_cfg.get("gradient_accumulation_steps")
+        if (resolved_cfg and hasattr(resolved_cfg, "get"))
+        else None
+    )
+
     try:
         import torch
 
@@ -857,11 +878,12 @@ def run_supervised_training(args: argparse.Namespace) -> int:
         micro_batch_size = (
             getattr(args, "micro_batch_size", None) if user_micro else min(64, batch_size)
         )
-        gradient_accumulation_steps = (
-            getattr(args, "gradient_accumulation_steps", None)
-            if user_accum
-            else max(1, batch_size // (micro_batch_size or 64))
-        )
+        if getattr(args, "gradient_accumulation_steps", None) is not None:
+            gradient_accumulation_steps = args.gradient_accumulation_steps
+        elif accum_from_cfg is not None:
+            gradient_accumulation_steps = accum_from_cfg
+        else:
+            gradient_accumulation_steps = max(1, batch_size // (micro_batch_size or 64))
         lr = getattr(args, "lr", 0.0002) if user_lr else 0.001
         warmup_steps = getattr(args, "warmup_steps", 500) if user_warmup else 500
         gpu_resident = False if getattr(args, "no_gpu_resident", False) else cuda_safe
@@ -869,6 +891,8 @@ def run_supervised_training(args: argparse.Namespace) -> int:
         batch_size = getattr(args, "batch_size", 512)
         micro_batch_size = getattr(args, "micro_batch_size", None)
         gradient_accumulation_steps = getattr(args, "gradient_accumulation_steps", None)
+        if gradient_accumulation_steps is None and accum_from_cfg is not None:
+            gradient_accumulation_steps = accum_from_cfg
         lr = getattr(args, "lr", 0.0002)
         warmup_steps = getattr(args, "warmup_steps", 500)
         gpu_resident = False if getattr(args, "no_gpu_resident", False) else cuda_safe

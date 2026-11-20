@@ -1,0 +1,19 @@
+id name ZeroPawn
+id author ZeroPawn Team
+option name WeightsFile type string default none
+option name Simulations type spin default 400 min 10 max 10000
+option name CP_UCT type string default 2.0
+option name FPU type string default 0.2
+option name ReuseTree type check default false
+option name Device type string default cuda
+option name SearchMode type combo default serial var serial var batched
+option name BatchSize type spin default 1 min 1 max 64
+option name OwnBook type check default true
+option name BookFile type string default data/openings/curated_book.json
+option name BookPolicy type combo default weighted_blend var frequency var score var weighted_blend var uniform var best
+option name BookMaxPly type spin default 30 min 2 max 100
+uciok
+readyok
+info string book move b1c3
+info depth 1 nodes 1 score cp 0 pv b1c3
+bestmove b1c3

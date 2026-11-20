@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import shutil
 import urllib.request
 import uuid
 from pathlib import Path
@@ -343,9 +344,15 @@ def run_fetch_puzzles(args: argparse.Namespace) -> int:
                     break
 
     except KeyboardInterrupt:
-        emit_report(
-            event_line("INTERRUPTED", f"saving {len(collected_rows)} collected puzzles so far")
-        )
+        emit_report(event_line("INTERRUPTED", "puzzle download interrupted by user"))
+        emit_report(summary_block("CANCELLED", time.time() - t0, 0, 130))
+        tmp_path = out_path.with_name(out_path.name + ".tmp")
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        return 130
     except (OSError, ValueError, EOFError, zstandard.ZstdError) as e:
         logger.debug("puzzle download failed: %s", e)
         return _fail(
@@ -604,22 +611,39 @@ def run_import_puzzles(args: argparse.Namespace) -> int:
                     existing_ids.add(r[0])
 
     imported_count = 0
-    with open(src, "r", encoding="utf-8") as sf, open(dst, "a", newline="", encoding="utf-8") as df:
-        s_reader = csv.reader(sf)
-        d_writer = csv.writer(df)
-        if not dst.exists() or dst.stat().st_size == 0:
-            header = next(s_reader, None)
-            if header:
-                d_writer.writerow(header)
-        else:
-            next(s_reader, None)
+    tmp_dst = dst.with_name(dst.name + ".tmp")
+    try:
+        if dst.exists():
+            shutil.copy2(dst, tmp_dst)
 
-        for row in s_reader:
-            if not row or row[0] in existing_ids:
-                continue
-            d_writer.writerow(row)
-            existing_ids.add(row[0])
-            imported_count += 1
+        with open(src, "r", encoding="utf-8") as sf, open(
+            tmp_dst, "a" if dst.exists() else "w", newline="", encoding="utf-8"
+        ) as df:
+            s_reader = csv.reader(sf)
+            d_writer = csv.writer(df)
+            if not dst.exists() or dst.stat().st_size == 0:
+                header = next(s_reader, None)
+                if header:
+                    d_writer.writerow(header)
+            else:
+                next(s_reader, None)
+
+            for row in s_reader:
+                if not row or row[0] in existing_ids:
+                    continue
+                d_writer.writerow(row)
+                existing_ids.add(row[0])
+                imported_count += 1
+        tmp_dst.replace(dst)
+    except KeyboardInterrupt:
+        if tmp_dst.exists():
+            try:
+                tmp_dst.unlink()
+            except OSError:
+                pass
+        emit_report(event_line("INTERRUPTED", "puzzle import interrupted by user"))
+        emit_report(summary_block("CANCELLED", time.time() - t0, 0, 130))
+        return 130
 
     emit_report(results_table([("imported", f"{imported_count} new puzzles in {dst} (M)")]))
     emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))

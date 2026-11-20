@@ -14,7 +14,7 @@ def test_connect4_basics():
     assert state.shape == (3, 6, 7)
     assert state[0].sum() == 0.0  # No player 1 pieces yet
     assert state[1].sum() == 0.0  # No player 2 pieces yet
-    assert state[2].sum() == 42.0  # Turn plane
+    assert state[2].sum() == 0.0  # Turn plane
 
 
 def test_connect4_vertical_win():
@@ -28,6 +28,14 @@ def test_connect4_vertical_win():
     assert c4.is_terminal()
     assert c4.winner() == 1
     assert c4.terminal_value() == -1.0  # Current player (P2) lost
+
+
+def test_connect4_mcts_config():
+    cfg = zeropawn_cpp.MCTSConfig()
+    cfg.c_puct = 1.0
+    cfg.dirichlet_alpha = 1.0
+    assert cfg.c_puct == 1.0
+    assert cfg.dirichlet_alpha == 1.0
 
 
 def test_connect4_mcts_tactical():

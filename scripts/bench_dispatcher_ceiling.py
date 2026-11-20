@@ -83,15 +83,11 @@ class StubGameWorker:
                     self.aggregator.flush_capacity_count += 1
                 self.aggregator._flush_locked()
 
-            # Wait for all K results
+            # Wait for each request event individually and measure turnaround latency from dispatch (ZC-149)
             for evt in events:
                 evt.wait(timeout=10.0)
-
-            t1 = time.perf_counter()
-            burst_latency_ms = (t1 - t0) * 1000.0
-            per_req_latency_ms = burst_latency_ms / k
-            for _ in range(k):
-                self.latencies_ms.append(per_req_latency_ms)
+                t_done = time.perf_counter()
+                self.latencies_ms.append((t_done - t0) * 1000.0)
             self.total_requests += k
 
 

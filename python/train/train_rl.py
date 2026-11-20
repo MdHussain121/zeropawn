@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -13,8 +14,9 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -227,7 +229,11 @@ def inspect_rl_checkpoint(
         # like a clean one. ``checkpoint_type`` (stamped above, audit SR-03)
         # participates in that gate too.
         "optimizer_type_stamp": ckpt.get("_optimizer_type"),
-        "run_state": ledger.get("run_state") if isinstance(ledger, dict) else None,
+        "run_state": (
+            ledger.get("run_state") or ledger.get("status") or ledger.get("final_status")
+            if isinstance(ledger, dict)
+            else (ckpt.get("run_state") or ckpt.get("status") or ckpt.get("final_status"))
+        ),
         "run_id": ledger.get("run_id") if isinstance(ledger, dict) else None,
     }
 
@@ -390,6 +396,7 @@ class RLTrainer:
         # learner-to-actor loop is visible in metrics, not just in logs.
         self.push_success_count = 0
         self.push_failure_count = 0
+        self._weight_push_pending = False
         # Audit RL-04: batches whose optimizer update was skipped (non-finite
         # loss or gradients). step_num counts successful updates only; this
         # counter keeps the attempted-but-skipped work visible in telemetry.
@@ -670,167 +677,44 @@ class RLTrainer:
                     curr_receipt_id,
                 )
 
-        self.model.load_state_dict(ckpt.get("model"))
-
-        # Continuation lineage: a resumed run is a NEW run whose ledger names the
-        # predecessor. Terminal predecessors are never re-opened (CKP-01 §6.4).
-        self._resume_parent_identity = checkpoint_identity(path, hash_file=True)
-        predecessor_ledger = dict(ledger) if isinstance(ledger, dict) else None
-        self.run_metadata = build_run_metadata(
-            run_type="rl-resume" if not reset_step else "rl-warm-start",
-            seed=self.run_metadata.get("seed"),
-            config=self.run_metadata.get("config"),
-            parent_checkpoint=self._resume_parent_identity,
-            extra=({"predecessor_run": predecessor_ledger} if predecessor_ledger else {}),
-        )
-        if reset_step:
-            self.run_metadata["warm_start"] = path_str
-        self.provenance = {}
-
-        if reset_step:
-            # Weights-only warm start (audit R-09): never adopt foreign
-            # optimizer/scheduler state, and restart the RL schedule from
-            # step 0 — the checkpointed step belongs to the source trainer
-            # and is kept only as provenance.
-            inherited_step = int(ckpt.get("step", 0) or 0)
-            self.step_num = 0
-            self.last_push_step = 0
-            self.inherited_step_num = inherited_step
-            self.warm_start_path = path_str
-            self.warm_start_step = inherited_step
-            self.scheduler.step(0)
-            logger.info(
-                "Warm start from '%s': weights loaded; optimizer/scheduler state "
-                "ignored; RL step counter reset to 0 (inherited source step %d).",
-                path_str,
-                inherited_step,
+        # Validate scheduler geometry compatibility before mutating model state (ZC-086 / RL-07)
+        saved_sched = ckpt.get("scheduler")
+        if (
+            isinstance(saved_sched, dict)
+            and not reset_step
+            and hasattr(self.scheduler, "load_state_dict")
+            and (
+                (
+                    saved_sched.get("warmup_steps") is not None
+                    and int(saved_sched["warmup_steps"]) != self.warmup_steps
+                )
+                or (
+                    saved_sched.get("total_steps") is not None
+                    and int(saved_sched["total_steps"]) != self.total_steps
+                )
             )
-            return self.step_num
-
-        opt_state = ckpt.get("optimizer")
-        if opt_state is not None:
-            if self._optimizer_state_compatible(opt_state, ckpt.get("_optimizer_type"), path_str):
-                try:
-                    self.optimizer.load_state_dict(opt_state)
-                except (RuntimeError, KeyError, ValueError) as e:
-                    raise RuntimeError(
-                        f"Checkpoint '{path_str}' has an incompatible optimizer state: {e}"
-                    ) from e
-
-        if ckpt.get("scheduler") is not None and hasattr(self.scheduler, "load_state_dict"):
-            saved_sched = ckpt["scheduler"]
-            # Audit RL-07: never inherit foreign scheduler geometry. A full
-            # resume must continue THIS run's configured schedule; a checkpoint
-            # saved under a different warmup/total (e.g. the supervised
-            # {200, 6000} schedule) would silently put the cosine progress at
-            # its end and collapse the RL learning rate to min_lr (~50x low).
-            # The mismatch is refused unless the operator acknowledges it
-            # explicitly, mirroring the buffer-mismatch contract.
-            if (
-                isinstance(saved_sched, dict)
-                and not reset_step
-                and (
-                    (
-                        saved_sched.get("warmup_steps") is not None
-                        and int(saved_sched["warmup_steps"]) != self.warmup_steps
-                    )
-                    or (
-                        saved_sched.get("total_steps") is not None
-                        and int(saved_sched["total_steps"]) != self.total_steps
-                    )
+        ):
+            detail = (
+                f"checkpoint scheduler geometry (warmup_steps="
+                f"{saved_sched.get('warmup_steps')}, total_steps="
+                f"{saved_sched.get('total_steps')}) differs from the configured RL "
+                f"schedule (warmup_steps={self.warmup_steps}, "
+                f"total_steps={self.total_steps})"
+            )
+            if not allow_scheduler_geometry_mismatch:
+                raise RuntimeError(
+                    f"Refusing to resume '{path_str}': {detail}. Inheriting foreign "
+                    "scheduler geometry would silently reshape the LR schedule and "
+                    "collapse the learning rate (audit RL-07). Pass "
+                    "allow_scheduler_geometry_mismatch=True to adopt the checkpoint's "
+                    "schedule deliberately, or warm-start weights-only instead."
                 )
-            ):
-                detail = (
-                    f"checkpoint scheduler geometry (warmup_steps="
-                    f"{saved_sched.get('warmup_steps')}, total_steps="
-                    f"{saved_sched.get('total_steps')}) differs from the configured RL "
-                    f"schedule (warmup_steps={self.warmup_steps}, "
-                    f"total_steps={self.total_steps})"
-                )
-                if not allow_scheduler_geometry_mismatch:
-                    raise RuntimeError(
-                        f"Refusing to resume '{path_str}': {detail}. Inheriting foreign "
-                        "scheduler geometry would silently reshape the LR schedule and "
-                        "collapse the learning rate (audit RL-07). Pass "
-                        "allow_scheduler_geometry_mismatch=True to adopt the checkpoint's "
-                        "schedule deliberately, or warm-start weights-only instead."
-                    )
-                logger.warning(
-                    "[SCHEDULER] adopting foreign scheduler geometry by explicit override: %s",
-                    detail,
-                )
-            try:
-                if scheduler_override:
-                    saved_base_lr = saved_sched.get("base_lr")
-                    saved_min_lr = saved_sched.get("min_lr")
-                    cur_base_lr = getattr(self.scheduler, "base_lr", getattr(self, "base_lr", None))
-                    cur_min_lr = getattr(self.scheduler, "min_lr", getattr(self, "min_lr", None))
-                    if (
-                        saved_base_lr is not None
-                        and cur_base_lr is not None
-                        and saved_base_lr != cur_base_lr
-                    ) or (
-                        saved_min_lr is not None
-                        and cur_min_lr is not None
-                        and saved_min_lr != cur_min_lr
-                    ):
-                        logger.warning(
-                            "Ignoring saved scheduler lr (base_lr=%s, min_lr=%s); "
-                            "explicit config takes precedence (base_lr=%s, min_lr=%s).",
-                            saved_base_lr,
-                            saved_min_lr,
-                            cur_base_lr,
-                            cur_min_lr,
-                        )
-                    self.scheduler.load_state_dict(saved_sched, override_lr=True)
-                    if cur_base_lr is not None:
-                        self.scheduler.base_lr = cur_base_lr
-                    if cur_min_lr is not None:
-                        self.scheduler.min_lr = cur_min_lr
-                else:
-                    self.scheduler.load_state_dict(saved_sched)
-            except (KeyError, ValueError, TypeError) as e:
-                logger.debug("Ignoring incompatible scheduler state in '%s': %s", path_str, e)
+            logger.warning(
+                "[SCHEDULER] adopting foreign scheduler geometry by explicit override: %s",
+                detail,
+            )
 
-        self.step_num = int(ckpt.get("step", 0))
-        self.last_push_step = int(ckpt.get("last_push_step", self.step_num))
-
-        # Drive the shared scheduler to the resumed step so the optimizer LR and the
-        # scheduler counter both match the trainer's checkpointed position.
-        if scheduler_override:
-            self.scheduler.step(self.step_num)
-
-        if ckpt.get("policy_target_temp") is not None:
-            saved_temp = float(ckpt["policy_target_temp"])
-            if saved_temp != self.policy_target_temp:
-                logger.info(
-                    "Overriding saved policy_target_temp (%s) with explicit config (%s)",
-                    saved_temp,
-                    self.policy_target_temp,
-                )
-        if ckpt.get("entropy_bonus") is not None:
-            saved_entropy_bonus = float(ckpt["entropy_bonus"])
-            if saved_entropy_bonus != self.entropy_bonus:
-                logger.info(
-                    "Overriding saved entropy_bonus (%s) with explicit config (%s)",
-                    saved_entropy_bonus,
-                    self.entropy_bonus,
-                )
-
-        # ── Replay-buffer ↔ checkpoint reconciliation (SR-04 + CKP-05) ──────
-        # The live buffer's own meta.json (atomic fsync + replace after every
-        # insert) is the authoritative state; the pointer is NEVER restored
-        # from the checkpoint. Reconciliation is a two-stage contract:
-        #
-        # full resume — the CKP-05 reconciliation owns the flow: identity-class
-        #   contradictions (a different buffer directory) raise
-        #   :class:`BufferCheckpointMismatchError` (audit SR-04); state
-        #   contradictions (older/emptier live buffer, foreign save generation)
-        #   raise :class:`BufferRestoreError`. On adoption, the SR-04
-        #   append-arithmetic assertion runs, so a live ring that is "newer" by
-        #   count but not explainable as appends is still refused.
-        # warm start — counters reset and nothing is adopted, but the SR-04
-        #   pairing assertion still applies to snapshots that carry one.
+        # ── Replay-buffer ↔ checkpoint reconciliation before mutation (ZC-086 / SR-04 / CKP-05) ──
         if hasattr(self.replay_buffer, "write_head"):
             snapshot = ckpt.get("buffer_state")
             if snapshot is None and (
@@ -844,9 +728,6 @@ class RLTrainer:
                 getattr(self.replay_buffer, "buffer_state", None)
             ) or callable(getattr(self.replay_buffer, "checkpoint_consistency", None))
             if not has_snapshot_apis:
-                # Buffer object without the snapshot APIs (minimal test
-                # doubles): fall back to the legacy write-head restore for
-                # compatibility.
                 if ckpt.get("buffer_write_head") is not None:
                     try:
                         head = int(ckpt["buffer_write_head"])
@@ -876,48 +757,176 @@ class RLTrainer:
                     allow_mismatch=allow_buffer_mismatch,
                 )
 
-        if ckpt.get("rng_state") is not None:
-            try:
-                rng = ckpt["rng_state"]
-                if hasattr(rng, "cpu"):
-                    rng = rng.cpu()
-                if hasattr(rng, "to") and hasattr(rng, "dtype") and rng.dtype != torch.uint8:
-                    rng = rng.to(torch.uint8)
-                torch.set_rng_state(rng)
-            except (RuntimeError, ValueError, TypeError) as e:
-                logger.warning(
-                    "Checkpoint '%s' torch RNG state could not be restored (%s); this run "
-                    "continues with fresh torch RNG (bitwise RNG continuity is NOT claimed).",
-                    path_str,
-                    e,
-                )
-        if ckpt.get("numpy_rng_state") is not None:
-            try:
-                _restore_numpy_rng_state(ckpt["numpy_rng_state"])
-            except (ValueError, TypeError) as e:
-                logger.warning(
-                    "Checkpoint '%s' numpy RNG state could not be restored (%s); continuing "
-                    "with fresh numpy RNG.",
-                    path_str,
-                    e,
-                )
-        if ckpt.get("python_rng_state") is not None:
-            try:
-                random.setstate(ckpt["python_rng_state"])
-            except (ValueError, TypeError) as e:
-                logger.warning(
-                    "Checkpoint '%s' python RNG state could not be restored (%s); continuing "
-                    "with fresh python RNG.",
-                    path_str,
-                    e,
-                )
-        self._restore_cuda_rng_state(ckpt.get("cuda_rng_state"), path_str)
+        # Snapshot in-memory state for atomic rollback on adoption failure (ZC-086)
+        orig_model_state = {k: v.clone() for k, v in self.model.state_dict().items()}
+        orig_opt_state = copy.deepcopy(self.optimizer.state_dict())
+        orig_step_num = self.step_num
+        orig_last_push_step = self.last_push_step
+        orig_model_version = getattr(self, "model_version", 0)
+        orig_run_metadata = copy.deepcopy(self.run_metadata)
 
-        if "model_version" in ckpt and self.direct_server is not None:
-            try:
-                self.direct_server.model_version = int(ckpt["model_version"])
-            except (TypeError, ValueError):
-                pass
+        try:
+            self.model.load_state_dict(ckpt.get("model"))
+
+            # Continuation lineage: a resumed run is a NEW run whose ledger names the
+            # predecessor. Terminal predecessors are never re-opened (CKP-01 §6.4).
+            self._resume_parent_identity = checkpoint_identity(path, hash_file=True)
+            predecessor_ledger = dict(ledger) if isinstance(ledger, dict) else None
+            buffer_resume_decision = self.run_metadata.get("buffer_resume_decision")
+            self.run_metadata = build_run_metadata(
+                run_type="rl-resume" if not reset_step else "rl-warm-start",
+                seed=self.run_metadata.get("seed"),
+                config=self.run_metadata.get("config"),
+                parent_checkpoint=self._resume_parent_identity,
+                extra=({"predecessor_run": predecessor_ledger} if predecessor_ledger else {}),
+            )
+            if buffer_resume_decision is not None:
+                self.run_metadata["buffer_resume_decision"] = buffer_resume_decision
+            if reset_step:
+                self.run_metadata["warm_start"] = path_str
+            self.provenance = {}
+
+            if reset_step:
+                # Weights-only warm start (audit R-09): never adopt foreign
+                # optimizer/scheduler state, and restart the RL schedule from
+                # step 0 — the checkpointed step belongs to the source trainer
+                # and is kept only as provenance.
+                inherited_step = int(ckpt.get("step", 0) or 0)
+                self.step_num = 0
+                self.last_push_step = 0
+                self.inherited_step_num = inherited_step
+                self.warm_start_path = path_str
+                self.warm_start_step = inherited_step
+                self.scheduler.step(0)
+                logger.info(
+                    "Warm start from '%s': weights loaded; optimizer/scheduler state "
+                    "ignored; RL step counter reset to 0 (inherited source step %d).",
+                    path_str,
+                    inherited_step,
+                )
+                return self.step_num
+
+            opt_state = ckpt.get("optimizer")
+            if opt_state is not None:
+                if self._optimizer_state_compatible(opt_state, ckpt.get("_optimizer_type"), path_str):
+                    try:
+                        self.optimizer.load_state_dict(opt_state)
+                    except (RuntimeError, KeyError, ValueError) as e:
+                        raise RuntimeError(
+                            f"Checkpoint '{path_str}' has an incompatible optimizer state: {e}"
+                        ) from e
+
+            if saved_sched is not None and hasattr(self.scheduler, "load_state_dict"):
+                try:
+                    if scheduler_override:
+                        saved_base_lr = saved_sched.get("base_lr")
+                        saved_min_lr = saved_sched.get("min_lr")
+                        cur_base_lr = getattr(self.scheduler, "base_lr", getattr(self, "base_lr", None))
+                        cur_min_lr = getattr(self.scheduler, "min_lr", getattr(self, "min_lr", None))
+                        if (
+                            saved_base_lr is not None
+                            and cur_base_lr is not None
+                            and saved_base_lr != cur_base_lr
+                        ) or (
+                            saved_min_lr is not None
+                            and cur_min_lr is not None
+                            and saved_min_lr != cur_min_lr
+                        ):
+                            logger.warning(
+                                "Ignoring saved scheduler lr (base_lr=%s, min_lr=%s); "
+                                "explicit config takes precedence (base_lr=%s, min_lr=%s).",
+                                saved_base_lr,
+                                saved_min_lr,
+                                cur_base_lr,
+                                cur_min_lr,
+                            )
+                        self.scheduler.load_state_dict(saved_sched, override_lr=True)
+                        if cur_base_lr is not None:
+                            self.scheduler.base_lr = cur_base_lr
+                        if cur_min_lr is not None:
+                            self.scheduler.min_lr = cur_min_lr
+                    else:
+                        self.scheduler.load_state_dict(saved_sched)
+                except (KeyError, ValueError, TypeError) as e:
+                    logger.debug("Ignoring incompatible scheduler state in '%s': %s", path_str, e)
+
+            self.step_num = int(ckpt.get("step", 0))
+            self.last_push_step = int(ckpt.get("last_push_step", self.step_num))
+
+            # Drive the shared scheduler to the resumed step so the optimizer LR and the
+            # scheduler counter both match the trainer's checkpointed position.
+            if scheduler_override:
+                self.scheduler.step(self.step_num)
+
+            if ckpt.get("policy_target_temp") is not None:
+                saved_temp = float(ckpt["policy_target_temp"])
+                if saved_temp != self.policy_target_temp:
+                    logger.info(
+                        "Overriding saved policy_target_temp (%s) with explicit config (%s)",
+                        saved_temp,
+                        self.policy_target_temp,
+                    )
+            if ckpt.get("entropy_bonus") is not None:
+                saved_entropy_bonus = float(ckpt["entropy_bonus"])
+                if saved_entropy_bonus != self.entropy_bonus:
+                    logger.info(
+                        "Overriding saved entropy_bonus (%s) with explicit config (%s)",
+                        saved_entropy_bonus,
+                        self.entropy_bonus,
+                    )
+
+            if ckpt.get("rng_state") is not None:
+                try:
+                    rng = ckpt["rng_state"]
+                    if hasattr(rng, "cpu"):
+                        rng = rng.cpu()
+                    if hasattr(rng, "to") and hasattr(rng, "dtype") and rng.dtype != torch.uint8:
+                        rng = rng.to(torch.uint8)
+                    torch.set_rng_state(rng)
+                except (RuntimeError, ValueError, TypeError) as e:
+                    logger.warning(
+                        "Checkpoint '%s' torch RNG state could not be restored (%s); this run "
+                        "continues with fresh torch RNG (bitwise RNG continuity is NOT claimed).",
+                        path_str,
+                        e,
+                    )
+            if ckpt.get("numpy_rng_state") is not None:
+                try:
+                    _restore_numpy_rng_state(ckpt["numpy_rng_state"])
+                except (ValueError, TypeError) as e:
+                    logger.warning(
+                        "Checkpoint '%s' numpy RNG state could not be restored (%s); continuing "
+                        "with fresh numpy RNG.",
+                        path_str,
+                        e,
+                    )
+            if ckpt.get("python_rng_state") is not None:
+                try:
+                    random.setstate(ckpt["python_rng_state"])
+                except (ValueError, TypeError) as e:
+                    logger.warning(
+                        "Checkpoint '%s' python RNG state could not be restored (%s); continuing "
+                        "with fresh python RNG.",
+                        path_str,
+                        e,
+                    )
+            self._restore_cuda_rng_state(ckpt.get("cuda_rng_state"), path_str)
+
+            if "model_version" in ckpt:
+                try:
+                    self.model_version = int(ckpt["model_version"])
+                except (TypeError, ValueError):
+                    pass
+                if self.direct_server is not None:
+                    self.direct_server.model_version = self.model_version
+        except Exception:
+            self.model.load_state_dict(orig_model_state)
+            self.optimizer.load_state_dict(orig_opt_state)
+            self.step_num = orig_step_num
+            self.last_push_step = orig_last_push_step
+            self.model_version = orig_model_version
+            self.run_metadata = orig_run_metadata
+            raise
 
         logger.info("Resumed training from %s at step %d", path_str, self.step_num)
         return self.step_num
@@ -948,9 +957,10 @@ class RLTrainer:
                     "verify_identity='auto'."
                 )
             return f"unregistered artifact (sha256 {verdict['sha256'][:16]}...); loading by explicit path"
-        if verdict["status"] in ("quarantined", "disqualified"):
+        if verdict["status"] in ("quarantined", "disqualified") or verdict.get("source_status") in ("quarantined", "disqualified"):
+            st = verdict["status"] if verdict["status"] in ("quarantined", "disqualified") else verdict.get("source_status")
             raise RuntimeError(
-                f"Checkpoint '{path}' is {verdict['status']} in the checkpoint registry "
+                f"Checkpoint '{path}' is {st} in the checkpoint registry "
                 f"({verdict.get('detail', 'no detail')}). Refusing to load it."
             )
         if verdict["status"] == "hash_mismatch":
@@ -1167,6 +1177,47 @@ class RLTrainer:
             and saved["size"] == live["size"]
             and saved["total_added"] == live["total_added"]
         )
+
+        if not same:
+            # Check if live buffer contains samples newer than restored model version (ZC-085).
+            max_buf_ver = None
+            if (
+                hasattr(self.replay_buffer, "versions")
+                and hasattr(self.replay_buffer, "size")
+                and self.replay_buffer.size > 0
+            ):
+                v_slice = np.array(self.replay_buffer.versions[: self.replay_buffer.size], dtype=np.int32)
+                valid_v = v_slice[v_slice >= 0]
+                if valid_v.size > 0:
+                    max_buf_ver = int(valid_v.max())
+
+            target_version = getattr(self, "model_version", 0)
+            if "model_version" in ckpt:
+                try:
+                    target_version = int(ckpt["model_version"])
+                except (TypeError, ValueError):
+                    pass
+
+            if max_buf_ver is not None and max_buf_ver > target_version:
+                logger.info(
+                    "[BUFFER] Resuming earlier checkpoint (model_version=%d) against newer buffer "
+                    "(max_version=%d). Rolling back replay buffer to match restored model era (ZC-085).",
+                    target_version,
+                    max_buf_ver,
+                )
+                if hasattr(self.replay_buffer, "rollback_to_model_version"):
+                    self.replay_buffer.rollback_to_model_version(target_version, snapshot=saved_state)
+                else:
+                    if hasattr(self.replay_buffer, "write_head"):
+                        self.replay_buffer.write_head = saved["write_head"]
+                    if hasattr(self.replay_buffer, "size"):
+                        self.replay_buffer.size = saved["size"]
+                    if hasattr(self.replay_buffer, "total_added"):
+                        self.replay_buffer.total_added = saved["total_added"]
+                decision["decision"] = "rolled_back_to_checkpoint_version"
+                self.run_metadata["buffer_resume_decision"] = decision
+                return
+
         decision["decision"] = "identical_snapshot" if same else "adopted_live_newer"
         self.run_metadata["buffer_resume_decision"] = decision
         if same:
@@ -1482,6 +1533,7 @@ class RLTrainer:
             "last_push_step": self.last_push_step,
             "tactical_pool_size": getattr(self.replay_buffer, "tactical_pool_size", None),
             "run_metadata": dict(ledger),
+            "baseline_puzzle_rate": ledger.get("baseline_puzzle_rate") if isinstance(ledger, dict) else None,
             "provenance": dict(provenance),
             "rng_state": torch.get_rng_state(),
             "numpy_rng_state": _safe_numpy_rng_state(),
@@ -1697,9 +1749,18 @@ class RLTrainer:
                 target = full_visits
             policy_loss = -(target * log_probs).sum(dim=-1).mean()
 
-            # Entropy regularizer over LEGAL moves only (visited slots), differentiable
-            # so the bonus actually contributes gradients (R-01 + R-02 semantics).
-            legal_mask = _legal_move_mask(full_visits)
+            # Entropy regularizer over LEGAL moves (ZC-020).
+            # If batch carries an explicit legal_mask, use it; otherwise derive from visits.
+            if "legal_mask" in batch_dict and batch_dict["legal_mask"] is not None:
+                lm = batch_dict["legal_mask"]
+                if lm.device != self.device:
+                    lm = lm.to(self.device, non_blocking=True)
+                if lm.shape[0] == full_mask.shape[0]:
+                    legal_mask = lm[full_mask].bool()
+                else:
+                    legal_mask = lm.bool()
+            else:
+                legal_mask = _legal_move_mask(full_visits)
             entropy_reg = _masked_policy_entropy(full_p_logits, legal_mask)
         else:
             policy_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
@@ -1784,11 +1845,11 @@ class RLTrainer:
 
         self.step_num += 1
 
-        # Weight push to the inference server every N steps. Audit RL-22:
-        # ``last_push_step`` is advanced by push_weights itself on SUCCESS
+        # Weight push to the inference server every N steps or retry pending push (ZC-084).
+        # Audit RL-22: ``last_push_step`` is advanced by push_weights itself on SUCCESS
         # only, so a failed push can no longer be recorded as done by a
         # failure-cleanup checkpoint.
-        if self.step_num % self.push_freq == 0:
+        if (self.push_freq > 0 and self.step_num % self.push_freq == 0) or self._weight_push_pending:
             self.push_weights()
 
         # Periodic checkpoint (default every 30 minutes).
@@ -1870,9 +1931,11 @@ class RLTrainer:
                     )
             except WeightPushError:
                 self.push_failure_count += 1
+                self._weight_push_pending = True
                 raise
             except Exception as e:
                 self.push_failure_count += 1
+                self._weight_push_pending = True
                 logger.error(
                     "RL weight push failed at step %d (%d failures so far): %s",
                     self.step_num,
@@ -1890,6 +1953,7 @@ class RLTrainer:
                 new_version = prev_version
             if new_version <= prev_version:
                 self.push_failure_count += 1
+                self._weight_push_pending = True
                 raise WeightPushError(
                     f"inference server did not adopt new weights "
                     f"(model_version {prev_version} -> {new_version}) at step {self.step_num}"
@@ -1936,6 +2000,7 @@ class RLTrainer:
                 # not a retryable push failure: it propagates with its own type
                 # (and is *never* swallowed like a transient disk error would be).
                 self.push_failure_count += 1
+                self._weight_push_pending = True
                 logger.error("RL weight sync refused for %s: %s", self.sync_weights_path, e)
                 raise
             except Exception as e:
@@ -1946,6 +2011,7 @@ class RLTrainer:
                 # happened. The orchestrator's train_step guard (F-16) owns
                 # the retry/abort policy.
                 self.push_failure_count += 1
+                self._weight_push_pending = True
                 logger.error(
                     "RL weight sync write to %s failed: %s",
                     self.sync_weights_path,
@@ -1960,6 +2026,7 @@ class RLTrainer:
         # so failure-cleanup checkpoints can no longer carry a last_push_step
         # for a push that never happened.
         self.last_push_step = self.step_num
+        self._weight_push_pending = False
         return sync_event
 
 

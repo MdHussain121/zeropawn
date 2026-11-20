@@ -257,7 +257,7 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
         default=None,
         description="Path to default neural network checkpoint weights (None resolves via registry)",
         applicable_workflows=["train", "match", "eval", "puzzles", "bench", "models", "uci"],
-        cli_flags=["--checkpoint", "-c", "--weights"],
+        cli_flags=["--checkpoint", "-c", "--weights", "--resume"],
         runtime_dest="load_engine_model()",
         # `supervised` (weights-only warm start) and `search` consume the same
         # model-checkpoint concept but are not on the display list; keep their
@@ -265,6 +265,20 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
         propagate_attrs={
             "supervised": (("checkpoint", "set"),),
             "search": (("checkpoint", "set"),),
+        },
+    ),
+    "training.resume": ConfigField(
+        key="training.resume",
+        alias="resume",
+        type_name="path",
+        default=None,
+        description="Path to checkpoint for full training-state resume (ZC-119)",
+        applicable_workflows=["train", "supervised"],
+        cli_flags=["--resume"],
+        runtime_dest="Phase4Orchestrator.resume",
+        propagate_attrs={
+            "train": (("resume", "set"),),
+            "supervised": (("checkpoint", "set"), ("resume", "set")),
         },
     ),
     # ── RL Training & Orchestration ──
@@ -414,6 +428,28 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
         applicable_workflows=["train", "cleanup"],
         cli_flags=["--keep-tfevents"],
         runtime_dest="Phase4Orchestrator.keep_tfevents",
+    ),
+    "training.verify": ConfigField(
+        key="training.verify",
+        alias="verify",
+        type_name="bool",
+        default=False,
+        description="Run quick verification mode (30s for RL, 10 steps for Supervised)",
+        applicable_workflows=["train", "supervised"],
+        cli_flags=["--verify"],
+        runtime_dest="train_supervised(verify=...) / run_phase4_rl(verify=...)",
+    ),
+    "training.max_games": ConfigField(
+        key="training.max_games",
+        alias="max_games",
+        type_name="int",
+        default=None,
+        min_val=1,
+        max_val=10000000,
+        description="Maximum number of self-play games to generate before terminating",
+        applicable_workflows=["train"],
+        cli_flags=["--max-games"],
+        runtime_dest="Phase4Orchestrator.max_games",
     ),
     # ── Self-Play & Workers ──
     "selfplay.concurrent_games": ConfigField(
@@ -641,7 +677,7 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
         max_val=10000,
         description="MCTS simulation budget per move during match evaluation",
         applicable_workflows=["match", "eval", "puzzles"],
-        cli_flags=["--mcts-sims", "--sims"],
+        cli_flags=["--mcts-sims", "--sims", "--simulations", "-n"],
         runtime_dest="MatchRunner.mcts_sims",
         # `search`/`uci`/`bench` consume --sims with the same MCTS-budget
         # semantic but are absent from the display list (the S5-01 test pins
@@ -651,6 +687,30 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
             "uci": (("mcts_sims", "set"), ("sims", "set")),
             "bench": (("mcts_sims", "set"), ("sims", "set")),
         },
+    ),
+    "eval.limit": ConfigField(
+        key="eval.limit",
+        alias="limit",
+        type_name="int",
+        default=None,
+        min_val=1,
+        max_val=1000000,
+        description="Maximum number of items/puzzles to evaluate",
+        applicable_workflows=["eval", "puzzles"],
+        cli_flags=["--limit", "-n"],
+        runtime_dest="run_puzzle_evaluation(limit=...)",
+    ),
+    "eval.mcts_puzzles": ConfigField(
+        key="eval.mcts_puzzles",
+        alias="mcts_puzzles",
+        type_name="int",
+        default=50,
+        min_val=1,
+        max_val=100000,
+        description="Number of puzzles to evaluate with MCTS search",
+        applicable_workflows=["puzzles"],
+        cli_flags=["--mcts-puzzles"],
+        runtime_dest="run_puzzle_evaluation(mcts_puzzles=...)",
     ),
     "eval.stockfish_nodes": ConfigField(
         key="eval.stockfish_nodes",
@@ -831,6 +891,72 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
         cli_flags=["--log-dir"],
         runtime_dest="Phase4Orchestrator.log_dir",
     ),
+    # ── Test & Benchmarks ──
+    "test.suite": ConfigField(
+        key="test.suite",
+        alias="suite",
+        type_name="choice",
+        default="fast",
+        choices=["fast", "all", "soak", "unit", "integration"],
+        description="Test suite selection for automated test harness",
+        applicable_workflows=["test"],
+        cli_flags=["--suite"],
+        runtime_dest="run_tests(suite=...)",
+    ),
+    "bench.trials": ConfigField(
+        key="bench.trials",
+        alias="trials",
+        type_name="int",
+        default=1,
+        min_val=1,
+        max_val=100,
+        description="Number of benchmark trials to execute",
+        applicable_workflows=["bench"],
+        cli_flags=["--trials"],
+        runtime_dest="run_benchmark(trials=...)",
+    ),
+    "bench.counted_sec": ConfigField(
+        key="bench.counted_sec",
+        alias="counted_sec",
+        type_name="float",
+        default=10.0,
+        min_val=0.1,
+        max_val=3600.0,
+        description="Counted measurement duration in seconds for throughput benchmarks",
+        applicable_workflows=["bench"],
+        cli_flags=["--counted-sec"],
+        runtime_dest="run_benchmark(counted_sec=...)",
+    ),
+    "bench.batch_sizes": ConfigField(
+        key="bench.batch_sizes",
+        alias="batch_sizes",
+        type_name="str",
+        default="1,4,8,16,24,32,64,128,256",
+        description="Comma-separated batch sizes to sweep",
+        applicable_workflows=["bench"],
+        cli_flags=["--batch-sizes"],
+        runtime_dest="run_batch_sweep(batch_sizes=...)",
+    ),
+    "bench.concurrencies": ConfigField(
+        key="bench.concurrencies",
+        alias="concurrencies",
+        type_name="str",
+        default="1,2,4,8,16,24,32",
+        description="Comma-separated worker concurrency counts to sweep",
+        applicable_workflows=["bench"],
+        cli_flags=["--concurrencies"],
+        runtime_dest="run_concurrency_sweep(concurrencies=...)",
+    ),
+    "bench.delays": ConfigField(
+        key="bench.delays",
+        alias="delays",
+        type_name="str",
+        default="0.5,1.0,2.0,2.5,3.0",
+        description="Comma-separated batch timeouts in ms to sweep",
+        applicable_workflows=["bench"],
+        cli_flags=["--delays"],
+        runtime_dest="run_concurrency_sweep(delays=...)",
+    ),
 }
 
 # Lookup map from alias to ConfigField (detect collisions at import time)
@@ -847,6 +973,11 @@ for cf in CONFIG_REGISTRY.values():
     # Also register disambiguated alias for fields that had collisions
     if cf.alias in _duplicate_aliases:
         ALIAS_MAP[cf.alias + "_disambiguated"] = cf
+
+# Map simulations and sims to eval.mcts_sims for short alias and env compatibility (ZC-120)
+if "eval.mcts_sims" in CONFIG_REGISTRY:
+    ALIAS_MAP["simulations"] = CONFIG_REGISTRY["eval.mcts_sims"]
+    ALIAS_MAP["sims"] = CONFIG_REGISTRY["eval.mcts_sims"]
 
 
 # ── Provenance Record ──
@@ -963,6 +1094,17 @@ def load_config_file(
     treated as empty — never fatal.
     """
     p = Path(config_path) if config_path else DEFAULT_CONFIG_FILE
+    if not p.is_file() and config_path is None:
+        # Check zeropawn.json fallbacks when default configs/config.json is absent
+        candidates = [
+            Path("zeropawn.json"),
+            REPO_ROOT / "zeropawn.json",
+            Path("configs/config.json"),
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                p = cand
+                break
     if not p.is_file():
         if warn_missing:
             emit_config_warning(
@@ -1314,6 +1456,13 @@ def resolve_configuration(
             effective_val = _coerce_tier_value(cf, file_settings[cf.alias], "config-file")
             source = "config_file"
             is_override = True
+        elif cf.key == "eval.mcts_sims":
+            for extra in ("simulations", "sims"):
+                if extra in file_settings:
+                    effective_val = _coerce_tier_value(cf, file_settings[extra], "config-file")
+                    source = "config_file"
+                    is_override = True
+                    break
 
         # Check Tier 3: Preset parameter
         if cf.alias in preset_params:
@@ -1324,12 +1473,21 @@ def resolve_configuration(
             effective_val = _coerce_tier_value(cf, preset_params[cf.key], "preset")
             source = "preset"
             is_override = True
+        elif cf.key == "eval.mcts_sims":
+            for extra in ("simulations", "sims"):
+                if extra in preset_params:
+                    effective_val = _coerce_tier_value(cf, preset_params[extra], "preset")
+                    source = "preset"
+                    is_override = True
+                    break
 
         # Check Tier 2: Environment variables (ZEROPAWN_* with fallback to legacy env vars)
         env_names = [
             cf.key.replace(".", "_").upper(),
             cf.alias.upper(),
         ]
+        if cf.key == "eval.mcts_sims":
+            env_names.extend(["SIMULATIONS", "SIMS", "EVAL_SIMULATIONS", "EVAL_SIMS"])
         for env_name in env_names:
             env_val = get_env(env_name)
             if env_val is not None:

@@ -19,7 +19,18 @@ sys.path.insert(0, str(ROOT))
 
 import python  # noqa: F401
 import zeropawn_cpp
-from scripts.check_puzzle_overlap import _plane_key, eval_plane_keys, load_shard_keys
+from python.data.eval_certification import (
+    certified_subset,
+    get_puzzle_fens,
+    position_key,
+    verify_eval_certification,
+)
+from scripts.check_puzzle_overlap import (
+    _plane_key,
+    eval_plane_keys,
+    evaluate,
+    load_shard_keys,
+)
 
 
 def _write_shard(tmp_path: Path, planes: np.ndarray) -> Path:
@@ -86,3 +97,105 @@ def test_shard_mode_reports_metadata_size_mismatch(tmp_path, capsys):
     keys = load_shard_keys([d])
     assert len(keys) == 2  # file size wins over the wrong metadata
     assert "file size implies" in capsys.readouterr().err
+
+
+def test_certified_subset_stratifies_by_shard_keys():
+    """ZC-108 / PUZZLE-02: certified_subset must partition across shard keys for stratified sampling."""
+    eval_rows = []
+    # 2 themes (mate, fork), 2 ratings (1200, 1600)
+    for i in range(10):
+        eval_rows.append(
+            {"PuzzleId": f"m12_{i}", "FEN": f"8/8/8/8/8/8/8/K{i}k w - - 0 1", "Themes": "mate mateIn2", "Rating": "1200"}
+        )
+        eval_rows.append(
+            {"PuzzleId": f"m16_{i}", "FEN": f"8/8/8/8/8/8/8/K{i+10}k w - - 0 1", "Themes": "mate mateIn2", "Rating": "1600"}
+        )
+        eval_rows.append(
+            {"PuzzleId": f"f12_{i}", "FEN": f"8/8/8/8/8/8/8/K{i+20}k w - - 0 1", "Themes": "fork middlegame", "Rating": "1200"}
+        )
+        eval_rows.append(
+            {"PuzzleId": f"f16_{i}", "FEN": f"8/8/8/8/8/8/8/K{i+30}k w - - 0 1", "Themes": "fork middlegame", "Rating": "1600"}
+        )
+
+    # Naive slicing [:4] would pick only mate / 1200
+    subset = certified_subset(
+        eval_rows,
+        train_ids=set(),
+        train_fens=set(),
+        max_puzzles=4,
+        shard_keys=["theme", "rating"],
+    )
+    assert len(subset) == 4
+    strata_counts = {}
+    for r in subset:
+        t = r["Themes"].split()[0]
+        rt = r["Rating"]
+        strata_counts[(t, rt)] = strata_counts.get((t, rt), 0) + 1
+
+    assert strata_counts.get(("mate", "1200")) == 1
+    assert strata_counts.get(("mate", "1600")) == 1
+    assert strata_counts.get(("fork", "1200")) == 1
+    assert strata_counts.get(("fork", "1600")) == 1
+
+
+def test_verify_eval_certification_enforces_zero_overlap(tmp_path):
+    """ZC-109 / PUZZLE-05: verify_eval_certification must reject certificates with non-zero overlap."""
+    eval_csv = tmp_path / "eval.csv"
+    eval_csv.write_text("PuzzleId,FEN,Moves,Rating\np1,8/8/8/8/8/8/8/K6k w - - 0 1,a1a2,1500\n", encoding="utf-8")
+    import hashlib
+
+    h = hashlib.sha256(eval_csv.read_bytes()).hexdigest()
+    manifest_path = Path(str(eval_csv) + ".certified.json")
+
+    # Non-zero overlap must fail
+    manifest_data = {
+        "certified": True,
+        "output_sha256": h,
+        "output_row_count": 1,
+        "overlap_in_output": 500,
+        "train_sources": [],
+    }
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+    ok, reasons, _ = verify_eval_certification(eval_csv)
+    assert not ok
+    assert any("Overlap detected" in r for r in reasons)
+
+    # Missing overlap must fail
+    del manifest_data["overlap_in_output"]
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+    ok, reasons, _ = verify_eval_certification(eval_csv)
+    assert not ok
+    assert any("does not record overlap" in r for r in reasons)
+
+    # Zero overlap must pass
+    manifest_data["overlap_in_output"] = 0
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+    ok, reasons, _ = verify_eval_certification(eval_csv)
+    assert ok, reasons
+
+
+def test_multi_ply_continuation_overlap_detection():
+    """ZC-111 / PUZZLE-07: Overlap check must detect transpositions on continuation plies."""
+    eval_rows = [
+        {
+            "PuzzleId": "multi_ply_overlap",
+            "FEN": STARTPOS,
+            "Moves": "e2e4 e7e5",
+            "Rating": "1500",
+        }
+    ]
+    # Training set only contains AFTER_E4, NOT STARTPOS
+    train_ids = set()
+    train_fens = {position_key(AFTER_E4)}
+
+    # Root FEN alone does not match train_fens
+    assert position_key(STARTPOS) not in train_fens
+
+    # evaluate() must catch that ply 1 reaches a training FEN!
+    stats = evaluate(eval_rows, train_ids, train_fens)
+    assert stats["fen"] == 1
+    assert stats["either"] == 1
+
+    # certified_subset() must drop this contaminated puzzle!
+    subset = certified_subset(eval_rows, train_ids, train_fens, max_puzzles=10)
+    assert len(subset) == 0

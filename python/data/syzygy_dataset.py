@@ -66,7 +66,7 @@ class SyzygyPositionSample:
         wdl_target: np.ndarray,
         optimal_action_indices: List[int],
         optimal_policy_target: Optional[np.ndarray] = None,
-        ply: int = 50,
+        ply: int = 80,
         game_id: int = 0,
         dtz_target: Optional[int] = None,
     ) -> None:
@@ -122,11 +122,18 @@ class SyzygySupervisionGenerator:
             return (has_no_castling and piece_count <= self.max_pieces), piece_count
 
     def has_dtz(self) -> bool:
-        """Return True only if genuine DTZ (.rtbz) table files are loaded."""
+        """Return True only if genuine DTZ (.rtbz) table files are loaded (ZC-070)."""
         if self.tb is None:
             return False
-        # python-chess Tablebase stores loaded DTZ tables in _dtz dict
-        return bool(getattr(self.tb, "_dtz", {}))
+        # python-chess Tablebase exposes the public attribute `dtz`
+        dtz_tables = getattr(self.tb, "dtz", None)
+        if dtz_tables is None:
+            dtz_tables = getattr(self.tb, "_dtz", None)
+        if dtz_tables is None:
+            return False
+        if isinstance(dtz_tables, (dict, list, set)):
+            return len(dtz_tables) > 0
+        return bool(dtz_tables)
 
     def probe_dtz(self, board: chess.Board) -> Optional[int]:
         """Probe raw Syzygy DTZ (distance-to-zero) value.
@@ -269,8 +276,11 @@ class SyzygySupervisionGenerator:
             return None
 
         if ply is None:
-            # Read ply from FEN/fullmove number instead of hard-coding 50
-            ply = board.fullmove_number * 2 - (1 if board.turn == chess.WHITE else 0)
+            # Audit ZC-013: synthetic endgame positions commonly default to fullmove=1.
+            # Downstream training pipelines filter plies >= 10, silently discarding endgame
+            # positions if ply < 10. Assign a representative late-game ply count (>= 80).
+            fen_ply = board.fullmove_number * 2 - (1 if board.turn == chess.WHITE else 0)
+            ply = max(80, fen_ply)
 
         raw_wdl, outcome_class, wdl_target, move_scores = res
         if not move_scores:
@@ -288,24 +298,24 @@ class SyzygySupervisionGenerator:
         planes = zeropawn_cpp.encode_state(cpp_game)
 
         optimal_indices = []
+        encoded_optimal_moves = []
         for m in optimal_moves:
             try:
                 idx = zeropawn_cpp.move_to_index(cpp_game, m.uci())
                 if 0 <= idx < NUM_ACTIONS:
                     optimal_indices.append(idx)
+                    encoded_optimal_moves.append(m)
             except Exception:
                 pass
 
         if not optimal_indices:
-            # Fallback to any legal move
-            legal_ucis = cpp_game.legal_moves_uci()
-            if not legal_ucis:
-                return None
-            idx = zeropawn_cpp.move_to_index(cpp_game, legal_ucis[0])
-            optimal_indices = [idx]
+            # Audit ZC-072: If translating optimal tablebase moves to action indices fails,
+            # do NOT fall back to an arbitrary legal move (which could be an immediate blunder
+            # labeled as optimal policy). Reject the invalid sample instead.
+            return None
 
         primary_best_move_idx = optimal_indices[0]
-        primary_best_move_uci = optimal_moves[0].uci()
+        primary_best_move_uci = encoded_optimal_moves[0].uci()
 
         # Probe DTZ target if available (preserves distance-to-zero targets)
         dtz_target = self.probe_dtz(board)
@@ -514,6 +524,7 @@ class SyzygySupervisionGenerator:
                     "plies.bin",
                     "value_targets.bin",
                     "policy_targets.bin",
+                    "stm.bin",
                 ):
                     p = s_dir / f_name
                     if p.is_file():
@@ -584,6 +595,9 @@ class SyzygySupervisionGenerator:
             dtz_targets_path = split_dir / "dtz_targets.bin"
             dtz_mm = np.memmap(dtz_targets_path, dtype=np.float32, mode="w+", shape=(num,))
 
+        stm_path = split_dir / "stm.bin"
+        stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="w+", shape=(num,))
+
         for i, s in enumerate(samples):
             planes_mm[i] = s.planes
             moves_mm[i] = np.int16(s.best_move_idx)
@@ -596,6 +610,7 @@ class SyzygySupervisionGenerator:
                 if s.optimal_policy_target is not None
                 else np.zeros(NUM_ACTIONS, dtype=np.float32)
             )
+            stm_mm[i] = np.uint8(1 if s.fen.split(' ')[1] == 'w' else 0)
             if dtz_mm is not None:
                 dtz_mm[i] = np.float32(s.dtz_target) if s.dtz_target is not None else np.nan
 
@@ -606,6 +621,7 @@ class SyzygySupervisionGenerator:
         plies_mm.flush()
         val_targets_mm.flush()
         policy_targets_mm.flush()
+        stm_mm.flush()
         if dtz_mm is not None:
             dtz_mm.flush()
 

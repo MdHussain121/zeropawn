@@ -98,8 +98,10 @@ class ResumeProvenance:
     detail: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        from python.common.artifacts import to_repo_relative
+
         return {
-            "path": str(self.path),
+            "path": to_repo_relative(self.path),
             "sha256": self.sha256,
             "registry_entry_id": self.registry_entry_id,
             "registry_status": self.registry_status,
@@ -137,6 +139,8 @@ def build_run_manifest(
     git_commit: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Assemble the run manifest written when an opening-policy run starts."""
+    from python.common.artifacts import to_repo_relative
+
     manifest: Dict[str, Any] = {
         "manifest_version": MANIFEST_VERSION,
         "kind": MANIFEST_KIND,
@@ -147,7 +151,7 @@ def build_run_manifest(
         "config": config,
         "dataset_identity": dataset_identity,
         "resume_checkpoint": resume_provenance.to_dict() if resume_provenance else None,
-        "output": {"dir": str(Path(output_dir))},
+        "output": {"dir": to_repo_relative(output_dir)},
     }
     return manifest
 
@@ -381,7 +385,21 @@ def validate_manifest_for_resume(
         )
 
     previous_identity = previous_manifest.get("dataset_identity") or {}
-    if dict(previous_identity) != dict(dataset_identity):
+    from python.common.artifacts import to_repo_relative
+
+    def _norm_identity(ident_map: Mapping[str, Any]) -> dict[str, Any]:
+        res = {}
+        for k, v in ident_map.items():
+            if isinstance(v, Mapping):
+                v_copy = dict(v)
+                if "data_dir" in v_copy and v_copy["data_dir"]:
+                    v_copy["data_dir"] = to_repo_relative(v_copy["data_dir"])
+                res[k] = v_copy
+            else:
+                res[k] = v
+        return res
+
+    if _norm_identity(previous_identity) != _norm_identity(dataset_identity):
         diff = _describe_mapping_diff(previous_identity, dataset_identity)
         raise OpeningRunProvenanceError(
             f"Refusing to resume from {manifest_dir}: the previous run's dataset identity "

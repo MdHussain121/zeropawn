@@ -1,0 +1,107 @@
+# Subagent Fixer Brief: Work Package WP-C5
+Working Directory: c:\Users\moham\Music\chess\chess-rl
+Output Report File: audit-fixes/reports/WP-C5.md
+
+## Instructions for Fixer Subagent
+1. You own ONLY the files associated with your package. Do NOT edit any files outside your ownership.
+2. For EACH issue assigned below:
+   a. FIRST reproduce or confirm the issue still exists at the locus specified. If it is already fixed or false positive, report that with evidence.
+   b. Make the minimal correct fix for the root cause. No refactors, no unrelated cleanups, no scope creep.
+   c. Follow existing code style and conventions.
+   d. Run relevant tests / lint / build for the files touched.
+3. Write your report to audit-fixes/reports/WP-C5.md with:
+   - Per issue: ID, status (fixed / false_positive / needs_human), files touched, diff summary, explanation of why this resolves the root cause, and verification evidence.
+4. Reply with a short summary when done.
+
+## Assigned Issues Detail:
+
+### Issue ZC-024: `validate_warm_start` accepts registered checkpoint with mismatched SHA-256
+- **Severity**: Critical
+- **Locus**: python/model/checkpoint_registry.py:120-135
+- **Section/Aliases**: CKPT / CKPT-01
+
+### ZC-024 — `validate_warm_start` accepts registered checkpoint with mismatched SHA-256
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** CKPT
+- **Locus** `python/model/checkpoint_registry.py:120-135`
+- **Invariant** Checkpoint loaders must verify cryptographic hashes against registry digests before accepting warm-start weights.
+- **Reproduction** Modify weights in `models/checkpoints_scaled/best_model.pt` so its hash changes. Call `validate_warm_start()`. The function matches the checkpoint filename in the registry and returns valid, ignoring that the actual file hash on disk differs from the recorded SHA-256.
+- **Why tests miss it** Tests verify registry matching using uncorrupted fixture files.
+- **Fix** Compute `hashlib.sha256(open(path, 'rb').read()).hexdigest()` and assert equality with `entry["sha256"]`.
+- **Merged from** CKPT-01
+
+---
+
+### Issue ZC-028: Crashed Stockfish subprocess loops on broken pipes, awarding 100% false wins
+- **Severity**: Critical
+- **Locus**: python/eval/match_runner.py:210-230
+- **Section/Aliases**: MATCH / MATCH-01
+
+- **ZC-028**: Abort evaluation matches on Stockfish subprocess failure instead of awarding 100% false forfeit wins.
+
+---
+
+### Issue ZC-029: Paired opening match with capped game scores uncompleted pair asymmetrically
+- **Severity**: Critical
+- **Locus**: python/eval/match_runner.py:280-295
+- **Section/Aliases**: MATCH / STATS / MATCH-02, STATS-05
+
+- **ZC-029**: Score capped games symmetrically in opening pairs or discard uncompleted pairs.
+
+---
+
+### Issue ZC-030: `compute_sprt_llr` divides by hardcoded $\sigma^2 = 0.25$, inflating games 3.8x
+- **Severity**: Critical
+- **Locus**: python/eval/sprt.py:65-80
+- **Section/Aliases**: STATS / STATS-01
+
+- **ZC-030 / ZC-031**: Fix SPRT variance formula to use empirical score variance $\sigma^2$ reflecting true draw rates, and raise sample caps.
+
+---
+
+### Issue ZC-031: SPRT promotion gate with `--max-games 200` has <0.5% power to detect +30 Elo
+- **Severity**: Critical
+- **Locus**: scripts/run_sprt.py:110-125
+- **Section/Aliases**: STATS / STATS-02
+
+### ZC-031 — SPRT promotion gate with `--max-games 200` has <0.5% power to detect +30 Elo
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** STATS
+- **Locus** `scripts/run_sprt.py:110-125`
+- **Invariant** Promotion gates must operate with sufficient statistical power ($\ge 80\%$) to detect targeted Elo improvements.
+- **Reproduction** Run SPRT with $H_0 = 0, H_1 = +30$ Elo, $\alpha = 0.05, \beta = 0.05$, and `--max-games 200`. In a high-draw regime (74% draws), reaching the upper decision threshold $+2.94$ requires an average of 650 to 900 games. At 200 games, the probability of reaching the upper threshold is $<0.5\%$, virtually guaranteeing that genuine +30 Elo candidates fail promotion.
+- **Why tests miss it** Tests verify mathematical correctness of formulas, not statistical power curves under sample caps.
+- **Fix** Increase `--max-games` to 1000 for $\pm 30$ Elo SPRT gates, or use a calibrated pentanomial model.
+- **Merged from** STATS-02
+
+---
+
+### Issue ZC-032: Default puzzle benchmark CSV has 83.4% training overlap
+- **Severity**: Critical
+- **Locus**: python/eval/puzzles.py:85-102
+- **Section/Aliases**: PUZZLE / PUZZLE-03
+
+### ZC-032 — Default puzzle benchmark CSV has 83.4% training overlap
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** PUZZLE
+- **Locus** `python/eval/puzzles.py:85-102`
+- **Invariant** Standard puzzle benchmark fixtures must be strictly disjoint from training datasets.
+- **Reproduction** Compare `lichess_puzzles_1000_1200_1600.csv` with `tactics_train_300k.csv`. Exactly 834 of the 1,000 puzzles are present in the training set because `check_puzzle_overlap.py` checked pre-move FENs (ZC-010). Furthermore, 61.5% of puzzles in the CSV have Lichess ratings above 1600, invalidating the 1000-1600 rating tier label.
+- **Why tests miss it** Overlap tests invoked the broken `check_puzzle_overlap.py` script which reported 0% overlap.
+- **Fix** Generate a new benchmark dataset from Lichess puzzles published after the training cutoff date and verify disjointness using post-move FENs.
+- **Merged from** PUZZLE-03
+
+---
+
+### Issue ZC-033: Multi-ply puzzles award solve credit on first move only
+- **Severity**: Critical
+- **Locus**: python/eval/puzzles.py:145-160
+- **Section/Aliases**: PUZZLE / PUZZLE-04
+
+### ZC-033 — Multi-ply puzzles award solve credit on first move only
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** PUZZLE
+- **Locus** `python/eval/puzzles.py:145-160`
+- **Invariant** Multi-ply tactical puzzles must be solved through all player moves to be awarded solve credit.
+- **Reproduction** Evaluate a 3-move puzzle in `puzzles.py`. Line 152 checks if the engine plays the correct first move. If correct, it increments `solved += 1` and breaks, never simulating the opponent's reply or requiring the engine to find the subsequent tactical moves.
+- **Why tests miss it** Benchmark summary statistics only count total solved puzzles.
+- **Fix** Loop through all player plies in the puzzle sequence; increment `solved` only if the engine selects the correct move at every player turn.
+- **Merged from** PUZZLE-04
+
+---

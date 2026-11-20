@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import chess
 import pytest
 
@@ -9,47 +11,93 @@ from python.data.opening_corpus import OpeningCorpus
 from python.data.stockfish_soundness import StockfishSoundnessEvaluator
 
 
+class _MockStockfishProcess:
+    """Mock Stockfish process returning scripted UCI output lines."""
+
+    def __init__(self, responses: list[list[str]] | None = None):
+        self.responses = list(responses or [])
+        self.current_response: list[str] = []
+        self._line_queue = MagicMock()
+        self._line_queue.empty.return_value = True
+
+    def flush_queue(self):
+        self.current_response = []
+
+    def _send_cmd(self, cmd: str):
+        if cmd.startswith("go ") and self.responses:
+            self.current_response = list(self.responses.pop(0))
+
+    def _readline(self, timeout: float = 0.2) -> str | None:
+        if self.current_response:
+            return self.current_response.pop(0)
+        return None
+
+    def is_alive(self) -> bool:
+        return True
+
+    def recover_from_timeout(self):
+        pass
+
+
 def test_perspective_normalization_mock():
-    """Verify that child evaluation is correctly inverted to the moving player's perspective."""
-    # When mover plays candidate move m, child has opponent to move.
-    # If child is evaluated at +150 cp (favorable to opponent), mover score is -150 cp (unsound).
-    # If child is evaluated at -50 cp (unfavorable to opponent), mover score is +50 cp (sound).
-    evaluator = StockfishSoundnessEvaluator(cache_path=None)
+    """Verify that child evaluation is correctly inverted to the moving player's perspective.
 
-    # Test mock cache injection
+    Tests Stockfish stdout line parsing and perspective arithmetic through
+    evaluate_candidate_move, rather than injecting pre-inverted scores into cache (ZC-139).
+    """
+    evaluator = StockfishSoundnessEvaluator(cache_path=None, allowable_drop_cp=30.0)
     parent = chess.Board()
-    move = chess.Move.from_uci("e2e4")
-    cache_key = f"{parent.epd(en_passant='pawns')}_e2e4_{evaluator.nodes}"
+    move_e4 = chess.Move.from_uci("e2e4")
 
-    # Invert logic verification:
-    # Say child evaluation was -40 cp -> mover evaluation is +40 cp (sound >= -30 cp)
-    evaluator._cache_result(cache_key, cp=40.0, mate=None, sound=True)
-    cp, mate, sound = evaluator.evaluate_candidate_move(parent, move)
+    # When mover plays e4, child is opponent's turn.
+    # Case 1: Child evaluated at -40 cp (unfavorable to opponent).
+    # Mover evaluation must be negated to +40 cp (sound >= -30 cp drop from 0.0).
+    mock_proc = _MockStockfishProcess([
+        ["info depth 10 score cp -40 nodes 1000 pv e7e5", "bestmove e7e5"],
+        ["info depth 10 score cp 200 nodes 1000 pv h7h5", "bestmove h7h5"],
+    ])
+    evaluator._evaluator = mock_proc
+
+    cp, mate, sound = evaluator.evaluate_candidate_move(parent, move_e4, parent_eval_cp=0.0)
     assert cp == 40.0
+    assert mate is None
     assert sound is True
 
-    # Say child evaluation was +200 cp -> mover evaluation is -200 cp (unsound < -30 cp)
+    # Case 2: Child evaluated at +200 cp (favorable to opponent).
+    # Mover evaluation must be negated to -200 cp (unsound: drop = 200 cp > 30 cp).
     move_h4 = chess.Move.from_uci("h2h4")
-    cache_key_h4 = f"{parent.epd(en_passant='pawns')}_h2h4_{evaluator.nodes}"
-    evaluator._cache_result(cache_key_h4, cp=-200.0, mate=None, sound=False)
-    cp_h4, mate_h4, sound_h4 = evaluator.evaluate_candidate_move(parent, move_h4)
+    cp_h4, mate_h4, sound_h4 = evaluator.evaluate_candidate_move(parent, move_h4, parent_eval_cp=0.0)
     assert cp_h4 == -200.0
+    assert mate_h4 is None
     assert sound_h4 is False
 
 
 def test_mate_score_handling():
-    """Verify mate score normalization for decisive wins and losses."""
-    evaluator = StockfishSoundnessEvaluator(cache_path=None)
+    """Verify mate score normalization for decisive wins and losses through evaluate_candidate_move."""
+    evaluator = StockfishSoundnessEvaluator(cache_path=None, allowable_drop_cp=30.0)
     parent = chess.Board()
     move = chess.Move.from_uci("e2e4")
 
-    # Mover delivers mate: mate = +1
-    key_win = f"{parent.epd(en_passant='pawns')}_e2e4_{evaluator.nodes}"
-    evaluator._cache_result(key_win, cp=10000.0, mate=1, sound=True)
-    cp, mate, sound = evaluator.evaluate_candidate_move(parent, move)
-    assert cp == 10000.0
-    assert mate == 1
-    assert sound is True
+    # Mover mates opponent in 2 moves: child has score mate -2 (opponent gets mated).
+    # Mover mate must be -(-2) = +2, score +10000 cp, sound=True.
+    mock_proc = _MockStockfishProcess([
+        ["info depth 5 score mate -2 nodes 500 pv e7e5", "bestmove e7e5"],
+        ["info depth 5 score mate 3 nodes 500 pv e7e5", "bestmove e7e5"],
+    ])
+    evaluator._evaluator = mock_proc
+
+    cp_win, mate_win, sound_win = evaluator.evaluate_candidate_move(parent, move, parent_eval_cp=0.0)
+    assert cp_win == 10000.0
+    assert mate_win == 2
+    assert sound_win is True
+
+    # Opponent mates mover in 3 moves: child has score mate 3 (opponent delivers mate).
+    # Mover mate must be -(3) = -3, score -10000 cp, sound=False.
+    move_h4 = chess.Move.from_uci("h2h4")
+    cp_loss, mate_loss, sound_loss = evaluator.evaluate_candidate_move(parent, move_h4, parent_eval_cp=0.0)
+    assert cp_loss == -10000.0
+    assert mate_loss == -3
+    assert sound_loss is False
 
 
 def test_union_qualification_rule():
@@ -92,3 +140,56 @@ def test_union_qualification_rule():
     pos.moves["a2a3"].stockfish_cp = -150.0
     corpus.update_qualification_status()
     assert pos.moves["a2a3"].qualification == "rejected"
+
+
+def test_zc065_score_drop_soundness():
+    """ZC-065: Soundness must be measured by parent position score drop rather than static zero."""
+    evaluator = StockfishSoundnessEvaluator(cache_path=None, allowable_drop_cp=50.0)
+    board = chess.Board()
+    move = chess.Move.from_uci("e2e4")
+
+    # In a winning position (+800 cp), a move dropping to +300 cp is a 500 cp blunder -> UNSOUND
+    with pytest.MonkeyPatch.context() as mp:
+        # Mock child evaluation to return -300 cp (opponent perspective => mover has +300 cp)
+        mp.setattr(evaluator, "_evaluate_fen", lambda fen, nodes, timeout=15.0: (-300.0, None))
+        cp, mate, is_sound = evaluator.evaluate_candidate_move(board, move, parent_eval_cp=800.0)
+        assert cp == 300.0
+        assert is_sound is False
+
+    # In a disadvantageous position (-150 cp), best move maintaining -150 cp (drop = 0 cp) -> SOUND
+    evaluator.cache.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        # Mock child evaluation to return +150 cp (opponent perspective => mover has -150 cp)
+        mp.setattr(evaluator, "_evaluate_fen", lambda fen, nodes, timeout=15.0: (150.0, None))
+        cp, mate, is_sound = evaluator.evaluate_candidate_move(board, move, parent_eval_cp=-150.0)
+        assert cp == -150.0
+        assert is_sound is True
+
+
+def test_zc066_failed_evaluation_leaves_move_pending():
+    """ZC-066: Failed or timed-out evaluation returns None and leaves move pending, not rejected."""
+    evaluator = StockfishSoundnessEvaluator(cache_path=None)
+    board = chess.Board()
+    move = chess.Move.from_uci("e2e4")
+
+    # 1. evaluate_candidate_move returns (None, None, None) on failure
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(evaluator, "_evaluate_fen", lambda fen, nodes, timeout=15.0: (None, None))
+        cp, mate, is_sound = evaluator.evaluate_candidate_move(board, move, parent_eval_cp=0.0)
+        assert cp is None
+        assert mate is None
+        assert is_sound is None
+
+    # 2. evaluate_corpus_positions leaves failed moves as pending
+    corpus = OpeningCorpus(min_game_frequency=5)
+    corpus.add_position_move(board, move, game_id="g1", source="test")
+    pos = corpus.get_or_create_position(board)
+    assert not pos.moves["e2e4"].stockfish_evaluated
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(evaluator, "_evaluate_fen", lambda fen, nodes, timeout=15.0: (None, None))
+        evaluator.evaluate_corpus_positions(corpus, max_positions=1)
+
+    # Move must NOT be marked evaluated, and qualification must remain pending
+    assert not pos.moves["e2e4"].stockfish_evaluated
+    assert pos.moves["e2e4"].qualification == "pending"

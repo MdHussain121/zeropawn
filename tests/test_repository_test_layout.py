@@ -28,19 +28,12 @@ def _root_level_tests() -> list[str]:
 
 
 def test_every_test_file_lives_under_tests():
-    """No ``test_*.py`` may sit in the repository root."""
+    """No ``test_*.py`` may sit in the repository root (ZC-142)."""
     stray = _root_level_tests()
-
-    if stray:
-        pytest.skip(
-            "the repository root still holds the user owned test file(s) "
-            f"{stray}: they hard-code an absolute path and run GPU code at "
-            "import time.  They must be relocated under tests/ (and their "
-            "absolute path resolved relative to the repository root) - the "
-            "deletion of a user file needs an explicit confirmation."
-        )
-
-    assert stray == []
+    assert stray == [], (
+        f"The repository root holds stray test file(s) {stray}. "
+        "Every test file must live under tests/."
+    )
 
 
 def test_the_known_root_tests_are_still_documented():

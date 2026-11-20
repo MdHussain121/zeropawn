@@ -14,7 +14,8 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from typing import Any, Tuple
+import time
+from typing import Any, Optional, Tuple
 import numpy as np
 
 from python.selfplay.ipc import SharedMemoryPool
@@ -32,6 +33,7 @@ class ShmInferenceClient:
         request_queue: Any,
         completion_event: Any,
         slot_range: range,
+        default_timeout: float = 60.0,
     ) -> None:
         self.worker_id = worker_id
         self.shm_pool = shm_pool
@@ -40,16 +42,19 @@ class ShmInferenceClient:
         self.slot_range = slot_range
         self.slots = list(slot_range)
         self.req_counter = 0
+        self.default_timeout = default_timeout
         self._lock = threading.Lock()
 
     def evaluate_leaves(
         self,
         states: np.ndarray,
+        timeout: Optional[float] = None,
     ) -> Tuple[np.ndarray, np.ndarray, int]:
         """Submit leaf states to inference server and return (policy, wdl, model_version).
 
         Args:
             states: (N, C, H, W) numpy array of states.
+            timeout: Optional wait timeout in seconds (defaults to self.default_timeout).
 
         Returns:
             Tuple of:
@@ -57,6 +62,9 @@ class ShmInferenceClient:
                 wdl_logits: (N, 3)
                 model_version: int
         """
+        if timeout is None:
+            timeout = self.default_timeout
+
         num_states = states.shape[0]
         if num_states > len(self.slots):
             raise ValueError(
@@ -73,24 +81,59 @@ class ShmInferenceClient:
             # 1. Zero-copy write states into worker's shared memory input slice
             self.shm_pool.inputs[assigned_slots] = states
 
-            # 2. Put request to server
+            # 2. Increment request counter, initialize slot req_ids, and put request to server
             self.req_counter += 1
+            current_req_id = self.req_counter
+            if hasattr(self.shm_pool, "req_ids"):
+                self.shm_pool.req_ids[assigned_slots] = 0
+
             self.completion_event.clear()
+            put_timeout = min(5.0, timeout)
             try:
                 self.request_queue.put(
-                    (self.worker_id, assigned_slots, self.req_counter), timeout=5
+                    (self.worker_id, assigned_slots, current_req_id), timeout=put_timeout
                 )
             except queue.Full as e:
-                raise TimeoutError("request_queue.put timed out after 5s") from e
+                raise TimeoutError(f"request_queue.put timed out after {put_timeout}s") from e
 
-            # 3. Wait for inference server completion event
-            if not self.completion_event.wait(timeout=60):
-                raise TimeoutError("Timed out waiting for inference completion")
+            # 3. Wait for inference server completion event with transaction alignment (ZC-080)
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                if not self.completion_event.wait(timeout=remaining):
+                    raise TimeoutError(
+                        f"Timed out waiting for inference completion after {timeout}s"
+                    )
 
-            # 4. Read outputs from shared memory
+                self.completion_event.clear()
+
+                if hasattr(self.shm_pool, "req_ids"):
+                    resp_req_id = int(self.shm_pool.req_ids[assigned_slots[0]])
+                    if resp_req_id != current_req_id:
+                        logger.warning(
+                            "Worker %s discarding mismatched response req_id %d (expected %d)",
+                            self.worker_id,
+                            resp_req_id,
+                            current_req_id,
+                        )
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for inference completion for req_id {current_req_id} after {timeout}s"
+                            )
+                        continue
+
+                break
+
+            # 4. Check for server-side error sentinel (ZC-082)
+            model_version = int(self.shm_pool.versions[assigned_slots[0]])
+            if model_version < 0:
+                raise RuntimeError(
+                    f"Inference server encountered an error (model_version={model_version})"
+                )
+
+            # 5. Read outputs from shared memory
             policy_logits = np.copy(self.shm_pool.policy[assigned_slots])
             wdl_logits = np.copy(self.shm_pool.wdl[assigned_slots])
-            model_version = int(self.shm_pool.versions[assigned_slots[0]])
 
         return policy_logits, wdl_logits, model_version
 
@@ -104,6 +147,12 @@ class DirectInferenceClient:
     def evaluate_leaves(
         self,
         states: np.ndarray,
+        timeout: Optional[float] = None,
     ) -> Tuple[np.ndarray, np.ndarray, int]:
         """Directly call server predict_batch."""
-        return self.server.predict_batch(states)
+        policy, wdl, version = self.server.predict_batch(states)
+        if version < 0:
+            raise RuntimeError(
+                f"Inference server encountered an error (model_version={version})"
+            )
+        return policy, wdl, version

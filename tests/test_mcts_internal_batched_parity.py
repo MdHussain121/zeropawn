@@ -643,3 +643,24 @@ def test_sa401_many_small_batches_stay_exact():
     prod = zeropawn_cpp.MCTS(_prod_cfg(3)).search(game.clone(), 47, eval_fn, batch_fn)
     ref = ref_mcts.reference_internal_batched_search(game.clone(), 47, eval_fn, _ref_cfg(), 3)
     _assert_parity(prod, ref, 47, 3, game.legal_actions(), game.num_actions())
+
+
+def test_zc144_reference_mcts_never_evaluates_terminal_state():
+    """ZC-144: reference_internal_batched_search must not invoke eval_fn on terminal states."""
+    game = zeropawn_cpp.Connect4()
+    # Play moves so col 0 has 3 pieces for player 1, col 1 has 3 pieces for player 2
+    for _ in range(3):
+        game.apply_action(0)  # P1
+        game.apply_action(1)  # P2
+    # Next move by P1 in col 0 wins immediately (terminal)
+
+    def strict_eval_fn(sim):
+        if sim.is_terminal():
+            raise RuntimeError("Evaluation function invoked on terminal state (ZC-144 violation)!")
+        k = sim.num_actions()
+        return [1.0 / k] * k, 0.0
+
+    # Search with B=4 so rollouts expand into terminal state within a batch
+    ref = ref_mcts.reference_internal_batched_search(game.clone(), 20, strict_eval_fn, _ref_cfg(), 4)
+    assert ref[0] == 0  # Winning move must be chosen
+    assert ref[1] > 0.0  # Positive root value from winning rollout

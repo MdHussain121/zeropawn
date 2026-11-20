@@ -62,6 +62,17 @@ def load_baselines() -> Dict[str, Any]:
     return {}
 
 
+def get_designated_baseline_path(repo_root: Optional[Union[str, Path]] = None) -> Path:
+    """Resolve default baseline checkpoint strictly from checkpoint_registry.json (ZC-104).
+
+    Raises DefaultCheckpointError if missing or disqualified.
+    """
+    from python.model.checkpoint_registry import resolve_default_checkpoint
+
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parent.parent.parent
+    return resolve_default_checkpoint(repo_root=root).path
+
+
 def get_baseline_for_model(
     model_name_or_path: Union[str, Path, None],
     default: Optional[float] = DEFAULT_BASELINE,
@@ -69,17 +80,21 @@ def get_baseline_for_model(
     """Get recorded baseline solve rate (%) for a specific model checkpoint.
 
     Lookup precedence:
-    1. SHA-256 hash match (full 64-char or 8-char short hash) if file exists on disk.
-    2. Exact filename match (e.g. 'best_model.pt'). If the local file exists, verifies
+    1. If model_name_or_path is None, resolves strictly from checkpoint_registry.json designated baseline.
+    2. SHA-256 hash match (full 64-char or 8-char short hash) if file exists on disk.
+    3. Exact filename match (e.g. 'best_model.pt'). If the local file exists, verifies
        that the recorded 'sha256' matches the actual file hash. If the record lacks a
        hash or has a mismatched hash, the baseline is rejected and default is returned.
-    3. Stem match with .pt or without .pt (for mock/unhashed names when file does not exist).
-    4. Falls back to default (None by default).
+    4. Stem match with .pt or without .pt (for mock/unhashed names when file does not exist).
+    5. Falls back to default (None by default).
     """
     if model_name_or_path is None:
-        return default
-
-    p = Path(model_name_or_path)
+        try:
+            p = get_designated_baseline_path()
+        except Exception:
+            return default
+    else:
+        p = Path(model_name_or_path)
     baselines = load_baselines()
     if not baselines:
         return default

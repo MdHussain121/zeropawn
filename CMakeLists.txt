@@ -21,17 +21,13 @@ if(MINGW)
     set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${_STATIC_FLAGS}")
 endif()
 
-# ── Options ──────────────────────────────────────────────────────────
-option(ZEROPAWN_BUILD_TESTS   "Build C++ tests"          ON)
-option(ZEROPAWN_BUILD_PYTHON  "Build pybind11 module"    ON)
-
 # Backward-compatibility for legacy option names. The value is dereferenced in
 # a message so CMake records the -D flag as used (remediation F-16: a bare
 # if(DEFINED ...) check leaves "manually-specified variables were not used"
 # warnings under CMake 4). Prefer the ZEROPAWN_* flags in new recipes.
 if(DEFINED CHESSRL_BUILD_TESTS)
     if(NOT DEFINED ZEROPAWN_BUILD_TESTS)
-        set(ZEROPAWN_BUILD_TESTS ${CHESSRL_BUILD_TESTS})
+        set(ZEROPAWN_BUILD_TESTS ${CHESSRL_BUILD_TESTS} CACHE BOOL "Build C++ tests" FORCE)
         message(STATUS "Legacy flag CHESSRL_BUILD_TESTS=${CHESSRL_BUILD_TESTS} mapped to ZEROPAWN_BUILD_TESTS (use ZEROPAWN_BUILD_TESTS instead)")
     else()
         message(STATUS "Ignoring legacy CHESSRL_BUILD_TESTS=${CHESSRL_BUILD_TESTS}; ZEROPAWN_BUILD_TESTS is set")
@@ -39,12 +35,16 @@ if(DEFINED CHESSRL_BUILD_TESTS)
 endif()
 if(DEFINED CHESSRL_BUILD_PYTHON)
     if(NOT DEFINED ZEROPAWN_BUILD_PYTHON)
-        set(ZEROPAWN_BUILD_PYTHON ${CHESSRL_BUILD_PYTHON})
+        set(ZEROPAWN_BUILD_PYTHON ${CHESSRL_BUILD_PYTHON} CACHE BOOL "Build pybind11 module" FORCE)
         message(STATUS "Legacy flag CHESSRL_BUILD_PYTHON=${CHESSRL_BUILD_PYTHON} mapped to ZEROPAWN_BUILD_PYTHON (use ZEROPAWN_BUILD_PYTHON instead)")
     else()
         message(STATUS "Ignoring legacy CHESSRL_BUILD_PYTHON=${CHESSRL_BUILD_PYTHON}; ZEROPAWN_BUILD_PYTHON is set")
     endif()
 endif()
+
+# ── Options ──────────────────────────────────────────────────────────
+option(ZEROPAWN_BUILD_TESTS   "Build C++ tests"          ON)
+option(ZEROPAWN_BUILD_PYTHON  "Build pybind11 module"    ON)
 
 # ── Fetch pybind11 ───────────────────────────────────────────────────
 if(ZEROPAWN_BUILD_PYTHON)

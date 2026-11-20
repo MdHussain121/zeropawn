@@ -145,14 +145,14 @@ importable module. Its contract notes are preserved here; the stub is
 removed. The API signatures remain discoverable in the pybind11 bindings
 (`cpp/src/bindings.cpp`).
 
-- **En-passant FEN policy:** `ChessGame.get_fen()` records the EP square
-  after every double pawn push (classic FEN). This differs from
-  python-chess's default `en_passant="legal"`; compare FENs across the
-  boundary with `en_passant="fen"`. (Distinct from plane 16 above, which is
-  written only when an EP capture is actually legal.)
-- **Zobrist hashing:** the raw EP square is hashed even when no legal EP
-  capture exists (phantom EP). Internally consistent; do not use native
-  hashes as cross-library (polyglot-style) position identity.
+- **En-passant FEN & hashing policy:** ZeroPawn uses one canonical en-passant
+  convention everywhere: the EP square exists in `ChessGame.get_fen()`, the
+  Zobrist hash (`board_.hash()`), and plane 16 if and only if an en-passant
+  capture is fully legal for the side to move (`isEpSquareValid`). All move
+  application uses `makeMove<true>` and FEN loading validates EP, ensuring
+  play-reached and FEN-loaded positions share identical FEN, hash, and plane
+  encodings, matching python-chess's default (legal-EP) convention. Phantom EP
+  squares are never recorded in FEN or hashed.
 - **Repetition / draws:** `is_repetition(count)` counts *prior* occurrences
   of the current position, so the threefold rule is `is_repetition(2)`.
   `is_game_over()` auto-draws at threefold repetition, the 50-move clock

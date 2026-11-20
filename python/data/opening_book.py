@@ -172,6 +172,30 @@ class OpeningBook:
         key = self._canonical_key(board_or_fen)
         return key in self.positions and bool(self.positions[key].get("moves"))
 
+    def check_epd_overlap(self, epd_path: Union[str, Path]) -> Dict[str, Any]:
+        """Audit helper (ZC-015): measure overlap between book positions and an EPD evaluation suite."""
+        epd_p = Path(epd_path)
+        if not epd_p.is_file():
+            raise FileNotFoundError(f"EPD suite not found at {epd_p}")
+        total = 0
+        overlapping = set()
+        with open(epd_p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                fen = line.split(";")[0].strip()
+                total += 1
+                if self.is_in_book(fen):
+                    overlapping.add(fen)
+        pct = (100.0 * len(overlapping) / total) if total > 0 else 0.0
+        return {
+            "total_epd_positions": total,
+            "overlapping_positions": len(overlapping),
+            "overlap_percent": pct,
+            "overlapping_fens": list(overlapping),
+        }
+
     def _canonical_key(self, board_or_fen: Union[chess.Board, str, Any]) -> str:
         """Extract canonical position key from chess.Board, FEN string, or C++ ChessGame."""
         if isinstance(board_or_fen, chess.Board):
@@ -200,9 +224,13 @@ class OpeningBook:
             return board, ply
         raise TypeError(f"Unsupported board representation: {type(board_or_fen)}")
 
-    def get_move(self, board_or_fen: Union[chess.Board, str, Any]) -> Optional[chess.Move]:
+    def get_move(
+        self,
+        board_or_fen: Union[chess.Board, str, Any],
+        rng: Optional[random.Random] = None,
+    ) -> Optional[chess.Move]:
         """Look up opening move and return a python-chess Move (or None)."""
-        res = self.lookup(board_or_fen)
+        res = self.lookup(board_or_fen, rng=rng)
         if res is None:
             return None
         chosen_uci, _ = res
@@ -212,6 +240,7 @@ class OpeningBook:
         self,
         board_or_fen: Union[chess.Board, str, Any],
         current_ply: Optional[int] = None,
+        rng: Optional[random.Random] = None,
     ) -> Optional[Tuple[str, Dict[str, Any]]]:
         """Look up opening move for position.
 
@@ -246,8 +275,8 @@ class OpeningBook:
         if not candidate_moves:
             return None
 
-        # Apply selection policy
-        chosen_uci, chosen_meta = self._select_move(candidate_moves)
+        # Apply selection policy (using per-game/per-caller rng if provided for thread safety)
+        chosen_uci, chosen_meta = self._select_move(candidate_moves, rng=rng)
 
         result_meta = {
             "source": "opening_book",
@@ -262,8 +291,10 @@ class OpeningBook:
     def _select_move(
         self,
         candidates: List[Tuple[str, Dict[str, Any]]],
+        rng: Optional[random.Random] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """Select a move from legal candidates according to self.policy."""
+        active_rng = rng if rng is not None else self.rng
         if len(candidates) == 1:
             return candidates[0]
 
@@ -282,7 +313,7 @@ class OpeningBook:
             return candidates_sorted[0]
 
         if policy == "uniform":
-            return self.rng.choice(candidates)
+            return active_rng.choice(candidates)
 
         if policy == "score":
             # Softmax over Stockfish scores
@@ -296,7 +327,7 @@ class OpeningBook:
             exp_scores = [math.exp(s - max_s) for s in scores]
             total_exp = sum(exp_scores)
             weights = [s / total_exp for s in exp_scores]
-            return self.rng.choices(candidates, weights=weights, k=1)[0]
+            return active_rng.choices(candidates, weights=weights, k=1)[0]
 
         if policy == "weighted_blend":
             # 50% frequency weight, 50% score weight
@@ -311,12 +342,12 @@ class OpeningBook:
             norm_scores = [s / tot_exp for s in exp_scores]
 
             blended_weights = [0.5 * nf + 0.5 * ns for nf, ns in zip(norm_freqs, norm_scores)]
-            return self.rng.choices(candidates, weights=blended_weights, k=1)[0]
+            return active_rng.choices(candidates, weights=blended_weights, k=1)[0]
 
         # Default: frequency-weighted selection
         freqs = [float(ev.get("frequency", 1)) for _, ev in candidates]
         tot_f = sum(freqs)
         if tot_f <= 0:
-            return self.rng.choice(candidates)
+            return active_rng.choice(candidates)
         weights = [f / tot_f for f in freqs]
-        return self.rng.choices(candidates, weights=weights, k=1)[0]
+        return active_rng.choices(candidates, weights=weights, k=1)[0]

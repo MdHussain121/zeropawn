@@ -170,3 +170,33 @@ def test_wilson_interval_basics():
     assert wilson_interval(0, 0) == (0.0, 0.0, 0.0)
     p, lo, hi = wilson_interval(10, 10)
     assert lo > 0.0 and hi <= 100.0  # never degenerate
+
+
+def test_sprt_early_stopping_unadjusted_flag_and_conservative_bound():
+    """ZC-107 / STATS-04: Early-stopped SPRT flags unadjusted estimates and provides conservative lower bound."""
+    # 0 games: not early stopped
+    r_zero = compute_sprt_llr(0, 0, 0)
+    assert r_zero["unadjusted_early_stopping_estimate"] is False
+    assert r_zero["conservative_lower_bound"] is None
+
+    # Intermediate / CONTINUE: not early stopped
+    r_cont = compute_sprt_llr(25, 50, 25)
+    assert r_cont["decision"] == "CONTINUE"
+    assert r_cont["unadjusted_early_stopping_estimate"] is False
+    assert r_cont["conservative_lower_bound"] == r_cont["elo_lo"]
+
+    # Early stop on win streak: ACCEPT_H1
+    r_acc = compute_sprt_llr(70, 20, 10)
+    assert r_acc["decision"] == "ACCEPT_H1"
+    assert r_acc["unadjusted_early_stopping_estimate"] is True
+    assert r_acc["conservative_lower_bound"] is not None
+    assert r_acc["conservative_lower_bound"] == r_acc["elo_lo"]
+    # Conservative lower bound should be strictly less than naive sample elo
+    assert r_acc["conservative_lower_bound"] < r_acc["elo_diff"]
+
+    # Early stop on loss streak: REJECT_H1
+    r_rej = compute_sprt_llr(10, 20, 70)
+    assert r_rej["decision"] == "REJECT_H1"
+    assert r_rej["unadjusted_early_stopping_estimate"] is True
+    assert r_rej["conservative_lower_bound"] is not None
+    assert r_rej["conservative_lower_bound"] == r_rej["elo_lo"]

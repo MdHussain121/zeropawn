@@ -302,8 +302,9 @@ def main() -> int:
                         pairs_results[idx].append((a_is_white, a_res))
                     n = done["n"]
                     total = 2 * len(openings)
-                    n_eff = tally["a_wins"] + tally["b_wins"] + tally["draws"]
-                    score = (tally["a_wins"] + 0.5 * tally["draws"]) / n_eff if n_eff else 0.0
+                    total_draws = tally["draws"] + tally["capped"]
+                    n_eff = tally["a_wins"] + tally["b_wins"] + total_draws
+                    score = (tally["a_wins"] + 0.5 * total_draws) / n_eff if n_eff else 0.0
                     print(
                         f"Progress {n:3d}/{total} | A: +{tally['a_wins']} ={tally['draws']} "
                         f"-{tally['b_wins']} (capped={tally['capped']}, fail={tally['failures']}) | "
@@ -313,18 +314,27 @@ def main() -> int:
             print("Interrupted; partial tally returned")
 
     n = done["n"]
-    n_eff = tally["a_wins"] + tally["b_wins"] + tally["draws"]
-    score = (tally["a_wins"] + 0.5 * tally["draws"]) / n_eff if n_eff else 0.0
-    elo_diff, lo, hi = trinomial_ci_95(tally["a_wins"], tally["b_wins"], tally["draws"])
+    total_draws = tally["draws"] + tally["capped"]
+    n_eff = tally["a_wins"] + tally["b_wins"] + total_draws
+    score = (tally["a_wins"] + 0.5 * total_draws) / n_eff if n_eff else 0.0
+    elo_diff, lo, hi = trinomial_ci_95(tally["a_wins"], tally["b_wins"], total_draws)
 
-    # Compute paired opening statistics
+    # Compute paired opening statistics (ZC-102: capped draws explicitly scored as 0.5)
     pair_scores: list[tuple[float, float]] = []
     for idx, games in pairs_results.items():
         if len(games) == 2:
             w_score = None
             b_score = None
             for a_white, res in games:
-                score_val = 1.0 if res == "win" else (0.5 if res == "draw" else 0.0)
+                if res in ("win", "1-0") or (isinstance(res, str) and "1-0" in res and "0-1" not in res):
+                    score_val = 1.0
+                elif res in ("loss", "0-1") or (isinstance(res, str) and "0-1" in res and "1-0" not in res):
+                    score_val = 0.0
+                elif res in ("draw", "capped", "1/2-1/2", "*") or (isinstance(res, str) and "1/2" in res):
+                    score_val = 0.5
+                else:
+                    # Default draw for capped / inconclusive outcomes (ZC-102)
+                    score_val = 0.5
                 if a_white:
                     w_score = score_val
                 else:

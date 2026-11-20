@@ -229,11 +229,22 @@ class InferenceServer:
         ``reload_failure_count`` record why.  ``_hot_reload_and_report`` is
         the loud wrapper used by the serving loop.
         """
-        if sync_event is not None and self.stream is not None:
-            try:
-                self.stream.wait_event(sync_event)
-            except Exception as e:
-                logger.debug("wait_event failed on stream: %s", e)
+        curr_stream = (
+            torch.cuda.current_stream(self.device)
+            if (self.device.type == "cuda" and torch.cuda.is_available())
+            else None
+        )
+        if sync_event is not None:
+            if curr_stream is not None:
+                try:
+                    curr_stream.wait_event(sync_event)
+                except Exception as e:
+                    logger.debug("wait_event failed on current stream: %s", e)
+            if self.stream is not None:
+                try:
+                    self.stream.wait_event(sync_event)
+                except Exception as e:
+                    logger.debug("wait_event failed on stream: %s", e)
 
         logger.info(f"Loading checkpoint from {path}...")
         try:
@@ -322,20 +333,30 @@ class InferenceServer:
         the reason; the caller (RLTrainer.push_weights) fail-closes on the
         version delta so trainer and server weights never diverge.
         """
-        if sync_event is not None and self.stream is not None:
-            try:
-                self.stream.wait_event(sync_event)
-            except Exception as e:
-                logger.debug("wait_event failed on stream: %s", e)
+        curr_stream = (
+            torch.cuda.current_stream(self.device)
+            if (self.device.type == "cuda" and torch.cuda.is_available())
+            else None
+        )
+        if sync_event is not None:
+            if curr_stream is not None:
+                try:
+                    curr_stream.wait_event(sync_event)
+                except Exception as e:
+                    logger.debug("wait_event failed on current stream: %s", e)
+            if self.stream is not None:
+                try:
+                    self.stream.wait_event(sync_event)
+                except Exception as e:
+                    logger.debug("wait_event failed on stream: %s", e)
 
-        # Audit RL-39: the dev_state transfer, load_state_dict copy_ kernels
-        # and the channels_last conversion above run on the caller's current
-        # stream (the trainer's train stream during a weight push). The
-        # pre-push sync_event only orders work submitted before this call, so
-        # record a completion event for the copies themselves and make the
-        # serving stream wait on it BEFORE the swap publishes new_model —
-        # otherwise a concurrent forward pass could read parameters while
-        # train-stream copy kernels are still writing them.
+        # Audit RL-39 / ZC-019: the dev_state transfer, load_state_dict copy_
+        # kernels and the channels_last conversion run on the caller's current
+        # stream (e.g. stream 0 during a weight push). We must ensure the
+        # current stream waits on sync_event before extracting parameters, and
+        # record a completion event for the copies so the serving stream
+        # waits on it BEFORE the swap publishes new_model — preventing any
+        # concurrent forward pass or copy kernel from racing.
         copy_done_event = None
         try:
             cur_blocks = getattr(self.model, "num_blocks", 12)
@@ -351,7 +372,7 @@ class InferenceServer:
                 new_model = new_model.to(memory_format=torch.channels_last)
             if self.device.type == "cuda" and torch.cuda.is_available():
                 copy_done_event = torch.cuda.Event()
-                copy_done_event.record()
+                copy_done_event.record(curr_stream)
         except Exception as e:
             logger.exception("Failed to load state_dict weights; keeping old weights")
             return self._record_reload_failure("<state_dict push>", "invalid state dict", str(e))
@@ -536,8 +557,7 @@ def run_inference_server_process(
     max_wait_sec = max_wait_ms / 1000.0
 
     try:
-        pending_requests: List[Tuple[int, List[int], int]] = []  # (worker_id, slot_indices, req_id)
-        pending_slots: List[int] = []
+        pending_requests: List[Dict[str, Any]] = []
         first_arrival_time: Optional[float] = None
 
         while not stop_event.is_set():
@@ -560,7 +580,7 @@ def run_inference_server_process(
 
             # Compute remaining wait timeout
             timeout = None
-            if pending_slots:
+            if pending_requests and first_arrival_time is not None:
                 elapsed = time.monotonic() - first_arrival_time
                 timeout = max(0.0, max_wait_sec - elapsed)
             else:
@@ -578,32 +598,63 @@ def run_inference_server_process(
                 if any(not 0 <= int(s) < capacity for s in slot_list):
                     logger.warning("Slot indices out of bounds [0, %s); ignoring", capacity)
                     continue
-                if not pending_slots:
+                if not pending_requests:
                     first_arrival_time = time.monotonic()
-                pending_requests.append((worker_id, slot_list, req_id))
-                pending_slots.extend(slot_list)
-                if len(pending_slots) > max_batch_size:
-                    logger.warning(
-                        "pending_slots %d exceeds max_batch_size %d; forcing flush",
-                        len(pending_slots),
-                        max_batch_size,
-                    )
+                pending_requests.append(
+                    {
+                        "worker_id": worker_id,
+                        "slot_indices": slot_list,
+                        "req_id": req_id,
+                        "unprocessed_slots": list(slot_list),
+                    }
+                )
             except queue.Empty:
                 pass
 
             # Determine whether to execute batch
+            total_pending_slots = sum(len(r["unprocessed_slots"]) for r in pending_requests)
             should_run = False
-            if pending_slots:
-                elapsed = time.monotonic() - first_arrival_time
-                if len(pending_slots) >= min_batch_size:
+            if pending_requests:
+                elapsed = (
+                    time.monotonic() - first_arrival_time
+                    if first_arrival_time is not None
+                    else 0.0
+                )
+                if total_pending_slots >= min_batch_size:
                     should_run = True
                 elif elapsed >= max_wait_sec:
                     should_run = True
 
-            if should_run and pending_slots:
-                # Slice up to max_batch_size slots (cap batch at max_batch_size)
-                current_batch_slots = pending_slots[:max_batch_size]
-                batch_size = len(current_batch_slots)
+            if should_run and pending_requests:
+                current_batch_slots: List[int] = []
+                requests_in_batch: List[Tuple[Dict[str, Any], int]] = []
+                remaining_capacity = max_batch_size
+
+                for req in pending_requests:
+                    unprocessed = req["unprocessed_slots"]
+                    if not unprocessed:
+                        continue
+
+                    if len(unprocessed) <= remaining_capacity:
+                        current_batch_slots.extend(unprocessed)
+                        requests_in_batch.append((req, len(unprocessed)))
+                        remaining_capacity -= len(unprocessed)
+                    else:
+                        # Request exceeds remaining capacity.
+                        # Chunk requests larger than max_batch_size (ZC-083) or when batch is empty:
+                        if len(unprocessed) > max_batch_size or not current_batch_slots:
+                            chunk_size = min(len(unprocessed), remaining_capacity)
+                            chunk = unprocessed[:chunk_size]
+                            current_batch_slots.extend(chunk)
+                            requests_in_batch.append((req, chunk_size))
+                            remaining_capacity -= chunk_size
+                        break
+
+                    if remaining_capacity <= 0:
+                        break
+
+                if not current_batch_slots:
+                    continue
 
                 # Extract input tensor slice from shared memory
                 try:
@@ -615,14 +666,44 @@ def run_inference_server_process(
                     logger.exception("CUDA OOM in predict_batch; emptying cache")
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-                    # Error sentinel so workers do not hang
+
+                    # ZC-081: Drain the entire pending queue and signal error sentinels to all queued requests
+                    drained_from_queue: List[Tuple[int, Any, int]] = []
+                    stop_received = False
+                    while True:
+                        try:
+                            msg = request_queue.get_nowait()
+                            if msg is None or msg == "STOP":
+                                stop_received = True
+                                break
+                            drained_from_queue.append(msg)
+                        except queue.Empty:
+                            break
+
                     shm_pool.versions[current_batch_slots] = -1
-                    for worker_id, _, _ in pending_requests:
-                        if worker_id in worker_events:
-                            worker_events[worker_id].set()
+
+                    for req in pending_requests:
+                        w_id = req["worker_id"]
+                        s_idx = req["slot_indices"]
+                        r_id = req["req_id"]
+                        shm_pool.versions[s_idx] = -1
+                        if hasattr(shm_pool, "req_ids"):
+                            shm_pool.req_ids[s_idx] = r_id
+                        if w_id in worker_events:
+                            worker_events[w_id].set()
+
+                    for w_id, s_indices, r_id in drained_from_queue:
+                        s_list = list(s_indices)
+                        shm_pool.versions[s_list] = -1
+                        if hasattr(shm_pool, "req_ids"):
+                            shm_pool.req_ids[s_list] = r_id
+                        if w_id in worker_events:
+                            worker_events[w_id].set()
+
                     pending_requests = []
-                    pending_slots = []
                     first_arrival_time = None
+                    if stop_received:
+                        break
                     continue
 
                 # Write results back to shared memory
@@ -630,30 +711,33 @@ def run_inference_server_process(
                 shm_pool.wdl[current_batch_slots] = w_np
                 shm_pool.versions[current_batch_slots] = version
 
-                # Determine which worker requests are fulfilled
-                completed_workers = set()
-                remaining_requests = []
-                remaining_slots = []
-                slots_handled = 0
+                # Advance unprocessed slots and signal completed workers (ZC-080, ZC-083)
+                for req, slots_count in requests_in_batch:
+                    req["unprocessed_slots"] = req["unprocessed_slots"][slots_count:]
+                    if not req["unprocessed_slots"]:
+                        # All slots for this request have been evaluated
+                        if hasattr(shm_pool, "req_ids"):
+                            shm_pool.req_ids[req["slot_indices"]] = req["req_id"]
+                        w_id = req["worker_id"]
+                        if w_id in worker_events:
+                            worker_events[w_id].set()
 
-                for worker_id, req_slots, req_id in pending_requests:
-                    # Check if all slots for this request were evaluated
-                    if slots_handled + len(req_slots) <= batch_size:
-                        completed_workers.add(worker_id)
-                        slots_handled += len(req_slots)
-                    else:
-                        remaining_requests.append((worker_id, req_slots, req_id))
-                        remaining_slots.extend(req_slots)
-
-                pending_requests = remaining_requests
-                pending_slots = remaining_slots
-                first_arrival_time = time.monotonic() if pending_slots else None
-
-                # Signal completed workers
-                for worker_id in completed_workers:
-                    worker_events[worker_id].set()
+                pending_requests = [r for r in pending_requests if r["unprocessed_slots"]]
+                first_arrival_time = time.monotonic() if pending_requests else None
 
     finally:
+        for req in pending_requests:
+            try:
+                w_id = req["worker_id"]
+                s_idx = req["slot_indices"]
+                r_id = req["req_id"]
+                shm_pool.versions[s_idx] = -1
+                if hasattr(shm_pool, "req_ids"):
+                    shm_pool.req_ids[s_idx] = r_id
+                if w_id in worker_events:
+                    worker_events[w_id].set()
+            except Exception:
+                pass
         if shm_pool.is_creator:
             shm_pool.cleanup()
         else:

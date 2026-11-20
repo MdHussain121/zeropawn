@@ -112,8 +112,15 @@ def load_real_val_positions(
         n_samples = int(val_planes_file.stat().st_size / (19 * 8 * 8 * 4))
 
     m = np.memmap(val_planes_file, dtype=np.float32, mode="r", shape=(n_samples, 19, 8, 8))
-    subset = np.array(m[: min(num_positions, n_samples)], dtype=np.float32)
+    n_loaded = min(num_positions, n_samples)
+    subset = np.array(m[:n_loaded], dtype=np.float32)
     print(f"Loaded {len(subset)} real positions from human validation dataset: {val_planes_file}")
+
+    stm_file = Path(val_data_path) / "stm.bin"
+    stm_arr: Optional[np.ndarray] = None
+    if stm_file.exists():
+        stm_m = np.memmap(stm_file, dtype=np.uint8, mode="r", shape=(n_samples,))
+        stm_arr = np.array(stm_m[:n_loaded], dtype=np.uint8)
 
     piece_map = {
         0: chess.PAWN,
@@ -125,29 +132,54 @@ def load_real_val_positions(
     }
     decoded: List[Tuple[np.ndarray, List[int]]] = []
 
-    for i in range(num_positions):
+    for i in range(len(subset)):
         p = subset[i]
+        is_white = bool(stm_arr[i] == 1) if stm_arr is not None else True
         b = chess.Board(None)
+        b.turn = chess.WHITE if is_white else chess.BLACK
+        own_color = chess.WHITE if is_white else chess.BLACK
+        opp_color = chess.BLACK if is_white else chess.WHITE
+
         for pt in range(6):
             for r in range(8):
+                board_r = r if is_white else (7 - r)
                 for c in range(8):
                     if p[pt, r, c] == 1.0:
-                        b.set_piece_at(chess.square(c, r), chess.Piece(piece_map[pt], chess.WHITE))
+                        b.set_piece_at(chess.square(c, board_r), chess.Piece(piece_map[pt], own_color))
                     if p[pt + 6, r, c] == 1.0:
-                        b.set_piece_at(chess.square(c, r), chess.Piece(piece_map[pt], chess.BLACK))
-        b.turn = chess.WHITE
+                        b.set_piece_at(chess.square(c, board_r), chess.Piece(piece_map[pt], opp_color))
+
         cr = ""
-        if p[12, 0, 0] == 1.0:
-            cr += "K"
-        if p[13, 0, 0] == 1.0:
-            cr += "Q"
-        if p[14, 0, 0] == 1.0:
-            cr += "k"
-        if p[15, 0, 0] == 1.0:
-            cr += "q"
+        if is_white:
+            if p[12, 0, 0] == 1.0:
+                cr += "K"
+            if p[13, 0, 0] == 1.0:
+                cr += "Q"
+            if p[14, 0, 0] == 1.0:
+                cr += "k"
+            if p[15, 0, 0] == 1.0:
+                cr += "q"
+        else:
+            if p[14, 0, 0] == 1.0:
+                cr += "K"
+            if p[15, 0, 0] == 1.0:
+                cr += "Q"
+            if p[12, 0, 0] == 1.0:
+                cr += "k"
+            if p[13, 0, 0] == 1.0:
+                cr += "q"
         if not cr:
             cr = "-"
         b.set_castling_fen(cr)
+
+        # En passant plane
+        if p[16].sum() > 0:
+            ep_rows, ep_cols = np.where(p[16] == 1.0)
+            if len(ep_rows) > 0:
+                board_ep_r = int(ep_rows[0]) if is_white else (7 - int(ep_rows[0]))
+                board_ep_c = int(ep_cols[0])
+                b.ep_square = chess.square(board_ep_c, board_ep_r)
+
         fen = b.fen()
         g = zeropawn_cpp.ChessGame(fen)
         legal_actions = g.legal_actions()

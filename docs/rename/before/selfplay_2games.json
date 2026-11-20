@@ -1,0 +1,18 @@
+[
+  {
+    "game_id": 101,
+    "plies": 15,
+    "result": "1/2-1/2",
+    "num_positions": 15,
+    "full_searches": 8,
+    "fast_searches": 7
+  },
+  {
+    "game_id": 102,
+    "plies": 15,
+    "result": "1/2-1/2",
+    "num_positions": 15,
+    "full_searches": 8,
+    "fast_searches": 7
+  }
+]

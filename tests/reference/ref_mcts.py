@@ -325,11 +325,11 @@ def reference_internal_batched_search(
                 cand["parent"].children[cand["idx"]] = _build_node(
                     cand["sim"], policy, val, False, cfg
                 )
+        # Terminal / non-eval leaves: construct node without invoking eval_fn (ZC-144)
         for cand in candidates:
             if not cand["needs_eval"] and cand["parent"] is not None:
-                policy, val = eval_fn(cand["sim"])
                 cand["parent"].children[cand["idx"]] = _build_node(
-                    cand["sim"], policy, val, False, cfg
+                    cand["sim"], [], cand["leaf_val"], False, cfg
                 )
         for cand in candidates:
             _backup(cand["path"], cand["leaf_val"], vl_unit)

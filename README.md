@@ -161,17 +161,17 @@ When launching the engine without an explicit `--checkpoint` flag, ZeroPawn reso
 
 ### Downloading Official Checkpoints
 
-Use the built-in CLI to download or verify release checkpoints:
+Use the built-in CLI to download or verify release checkpoints (non-designated release assets require `--allow-superseded`):
 
 ```bash
-# 1. Download the Fine-Tuned Model (Strongest, recommended for play):
-zeropawn models download --model finetuned
+# 1. Download the Fine-Tuned Model:
+zeropawn models download --model finetuned --allow-superseded
 
 # 2. Download the Scaled Baseline Model:
-zeropawn models download --model scaled
+zeropawn models download --model scaled --allow-superseded
 
 # 3. Download both models simultaneously:
-zeropawn models download --model both
+zeropawn models download --model both --allow-superseded
 
 # 4. Verify SHA-256 integrity of local checkpoints:
 zeropawn models download --verify-only

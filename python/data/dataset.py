@@ -19,7 +19,7 @@ from torch.utils.data import Dataset
 
 from python.constants import NUM_ACTIONS, PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE
-from python.data.dataset_contract import MASK_PACKED_BYTES
+from python.data.dataset_contract import MASK_PACKED_BYTES, ROLE_SYZYGY, classify_role
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,23 @@ def determine_is_tactical(
     if metadata and isinstance(metadata, dict):
         if "is_tactical" in metadata and metadata["is_tactical"] is not None:
             return bool(metadata["is_tactical"])
+        if "is_tactics" in metadata and metadata["is_tactics"] is not None:
+            return bool(metadata["is_tactics"])
+
+        dataset_type = str(metadata.get("dataset_type", "")).strip().lower()
+        if dataset_type:
+            if (
+                dataset_type in ("tactics", "puzzles", "puzzle", "policy_tactics")
+                or dataset_type.startswith("tactic")
+                or dataset_type.startswith("puzzle")
+            ):
+                return True
+            if (
+                dataset_type in ("master", "game", "games", "opening", "syzygy")
+                or dataset_type.startswith("master")
+                or dataset_type.startswith("game")
+            ):
+                return False
 
         kind = str(metadata.get("kind", "")).strip().lower()
         if kind:
@@ -126,8 +143,8 @@ def _validate_meta(metadata: Dict[str, Any]) -> tuple[int, tuple[int, ...]]:
         num_samples = int(metadata["num_samples"])
     except (KeyError, TypeError, ValueError) as e:
         raise ValueError(f"Invalid dataset metadata num_samples: {e}") from e
-    if not 1 <= num_samples <= 1_000_000_000:
-        raise ValueError(f"num_samples {num_samples} out of range [1, 1e9]")
+    if not 0 <= num_samples <= 1_000_000_000:
+        raise ValueError(f"num_samples {num_samples} out of range [0, 1e9]")
     planes_shape = tuple(metadata.get("planes_shape", list(PLANES_SHAPE)))
     if tuple(planes_shape) != PLANES_SHAPE:
         raise ValueError(f"planes_shape must be {list(PLANES_SHAPE)}, got {list(planes_shape)}")
@@ -152,15 +169,26 @@ def _outcome_to_value_target(outcomes: np.ndarray, is_syzygy: bool) -> np.ndarra
     WDL loss masks them. This is the single source of truth for both loaders;
     the GPU chunk loop previously applied the Syzygy mapping unconditionally,
     decoding 3-class draws as wins (mover-relative semantics, Stage A §3.3).
+    Corrupt or out-of-domain outcome values immediately raise ValueError (ZC-006).
     """
     outcomes = np.asarray(outcomes)
-    targets = np.zeros((outcomes.shape[0], 3), dtype=np.float32)
+    mask_unavailable = outcomes == OUTCOME_UNAVAILABLE
     if is_syzygy:
-        valid = (outcomes != OUTCOME_UNAVAILABLE) & (outcomes <= 4)
+        invalid = (~mask_unavailable) & ((outcomes < 0) | (outcomes > 4))
+        if np.any(invalid):
+            bad_vals = np.unique(outcomes[invalid]).tolist()
+            raise ValueError(f"Corrupt outcome byte(s): {bad_vals}; expected Syzygy 0..4 or 255")
+        valid = ~mask_unavailable
         cls = np.where(outcomes[valid] == 0, 0, np.where(outcomes[valid] == 4, 2, 1))
     else:
-        valid = (outcomes != OUTCOME_UNAVAILABLE) & (outcomes <= 2)
+        invalid = (~mask_unavailable) & ((outcomes < 0) | (outcomes > 2))
+        if np.any(invalid):
+            bad_vals = np.unique(outcomes[invalid]).tolist()
+            raise ValueError(f"Corrupt outcome byte(s): {bad_vals}; expected 0..2 or 255")
+        valid = ~mask_unavailable
         cls = outcomes[valid].astype(np.int64)
+
+    targets = np.zeros((outcomes.shape[0], 3), dtype=np.float32)
     targets[np.nonzero(valid)[0], cls] = 1.0
     return targets
 
@@ -188,18 +216,20 @@ class BinaryChessDataset(Dataset):
         self.data_dir = Path(data_dir)
         meta_path = self.data_dir / "metadata.json"
         if not meta_path.exists():
-            raise FileNotFoundError(f"Dataset metadata not found at {meta_path}")
+            meta_path = self.data_dir / "meta.json"
+        if not meta_path.exists():
+            raise FileNotFoundError(f"Dataset metadata not found at {self.data_dir / 'metadata.json'}")
 
         with open(meta_path, "r", encoding="utf-8") as f:
             self.metadata: Dict[str, Any] = json.load(f)
 
         self.is_tactical = determine_is_tactical(self.data_dir, self.metadata, is_tactical)
-        kind = str(self.metadata.get("kind") or self.metadata.get("source") or "").lower()
-        self.is_syzygy = (
-            kind.startswith("endgame_syzygy")
-            or kind.startswith("syzygy")
-            or "syzygy" in str(self.data_dir).lower()
-        )
+        role = classify_role(self.metadata)
+        if role is not None:
+            self.is_syzygy = (role == ROLE_SYZYGY)
+        else:
+            kind = str(self.metadata.get("kind") or self.metadata.get("source") or "").lower()
+            self.is_syzygy = kind.startswith("endgame_syzygy") or kind.startswith("syzygy")
 
         self.num_samples, self.planes_shape = _validate_meta(self.metadata)
         _check_st_size(
@@ -212,40 +242,49 @@ class BinaryChessDataset(Dataset):
         )
 
         # Open memmap arrays in read-only mode
-        self.planes = np.memmap(
-            self.data_dir / "planes.bin",
-            dtype=np.float32,
-            mode="r",
-            shape=(self.num_samples, *self.planes_shape),
-        )
-        self.moves = np.memmap(
-            self.data_dir / "moves.bin",
-            dtype=np.int16,
-            mode="r",
-            shape=(self.num_samples,),
-        )
-        self.outcomes = np.memmap(
-            self.data_dir / "outcomes.bin",
-            dtype=np.uint8,
-            mode="r",
-            shape=(self.num_samples,),
-        )
-        self.game_ids = np.memmap(
-            self.data_dir / "game_ids.bin",
-            dtype=np.uint64,
-            mode="r",
-            shape=(self.num_samples,),
-        )
-        self.plies = np.memmap(
-            self.data_dir / "plies.bin",
-            dtype=np.int16,
-            mode="r",
-            shape=(self.num_samples,),
-        )
+        if self.num_samples > 0:
+            self.planes = np.memmap(
+                self.data_dir / "planes.bin",
+                dtype=np.float32,
+                mode="r",
+                shape=(self.num_samples, *self.planes_shape),
+            )
+            self.moves = np.memmap(
+                self.data_dir / "moves.bin",
+                dtype=np.int16,
+                mode="r",
+                shape=(self.num_samples,),
+            )
+            self.outcomes = np.memmap(
+                self.data_dir / "outcomes.bin",
+                dtype=np.uint8,
+                mode="r",
+                shape=(self.num_samples,),
+            )
+            self.game_ids = np.memmap(
+                self.data_dir / "game_ids.bin",
+                dtype=np.uint64,
+                mode="r",
+                shape=(self.num_samples,),
+            )
+        else:
+            self.planes = np.array([], dtype=np.float32)
+            self.moves = np.array([], dtype=np.int16)
+            self.outcomes = np.array([], dtype=np.uint8)
+            self.game_ids = np.array([], dtype=np.uint64)
+        if self.num_samples > 0:
+            self.plies = np.memmap(
+                self.data_dir / "plies.bin",
+                dtype=np.int16,
+                mode="r",
+                shape=(self.num_samples,),
+            )
+        else:
+            self.plies = np.array([], dtype=np.int16)
 
         # Optional Stockfish blended value targets: (N, 3) float32
         val_targets_path = self.data_dir / "value_targets.bin"
-        if val_targets_path.exists():
+        if val_targets_path.exists() and self.num_samples > 0:
             _check_st_size(val_targets_path, self.num_samples * 3 * 4)
             self.value_targets = np.memmap(
                 val_targets_path,
@@ -274,7 +313,7 @@ class BinaryChessDataset(Dataset):
 
         # Optional full policy probability targets: (N, 4672) float32
         policy_targets_path = self.data_dir / "policy_targets.bin"
-        if policy_targets_path.exists():
+        if policy_targets_path.exists() and self.num_samples > 0:
             self.policy_targets = np.memmap(
                 policy_targets_path,
                 dtype=np.float32,
@@ -286,7 +325,7 @@ class BinaryChessDataset(Dataset):
 
         # Optional DTZ distance-to-zero targets: (N,) float32
         dtz_targets_path = self.data_dir / "dtz_targets.bin"
-        if dtz_targets_path.exists():
+        if dtz_targets_path.exists() and self.num_samples > 0:
             dtz_mm = np.memmap(
                 dtz_targets_path,
                 dtype=np.float32,
@@ -313,7 +352,7 @@ class BinaryChessDataset(Dataset):
         self.masks = None
         masks_path = self.data_dir / "masks.bin"
         packed_bytes = (NUM_ACTIONS + 7) // 8
-        if masks_path.exists():
+        if masks_path.exists() and self.num_samples > 0:
             _check_st_size(masks_path, self.num_samples * packed_bytes)
             self.masks = np.memmap(
                 masks_path,
@@ -344,7 +383,9 @@ class BinaryChessDataset(Dataset):
         sample: dict[str, Any] = {
             "planes": torch.from_numpy(planes_np),
             "move": torch.tensor(move, dtype=torch.long),
-            "outcome": torch.tensor(-1 if is_tac else outcome, dtype=torch.long),
+            "outcome": torch.tensor(
+                -1 if outcome == OUTCOME_UNAVAILABLE else outcome, dtype=torch.long
+            ),
             "game_id": torch.tensor(game_id_val, dtype=torch.int64),
             # Stored ply passes through for every row (SLQ-06): supervision is
             # decided by the WDL loss mask (ply >= 10 and target sum > 0) and the
@@ -509,6 +550,58 @@ class SourceAwareCombinedDataset(Dataset):
             generator=generator,
         )
 
+    collate_fn = staticmethod(lambda batch: source_aware_collate_fn(batch))
+
+
+def source_aware_collate_fn(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+    """Harmonize heterogeneous dataset dictionary keys into unified batch tensors (ZC-099).
+
+    Ensures:
+    - 'move' is present in all samples (derived from 'target_move' or argmax of 'policy_target' if missing)
+    - 'policy_target' is present in all samples if present in any sample (converted from one-hot 'move' if missing)
+    - 'target_move' is mapped to 'move'
+    - 'legal_mask' and 'is_tactical' are harmonized across samples if present in any sample
+    """
+    if not batch:
+        return {}
+
+    harmonized = []
+    has_policy_target = any("policy_target" in s for s in batch)
+    has_legal_mask = any("legal_mask" in s for s in batch)
+    has_is_tactical = any("is_tactical" in s for s in batch)
+
+    for item in batch:
+        s = dict(item)
+        if "target_move" in s and "move" not in s:
+            s["move"] = s.pop("target_move")
+        elif "target_move" in s:
+            s.pop("target_move", None)
+
+        if "move" not in s and "policy_target" in s:
+            pt = s["policy_target"]
+            s["move"] = torch.as_tensor(pt.argmax().item(), dtype=torch.long)
+
+        if has_policy_target:
+            if "policy_target" not in s or s["policy_target"] is None:
+                m = int(s.get("move", 0))
+                pt = torch.zeros(NUM_ACTIONS, dtype=torch.float32)
+                if 0 <= m < NUM_ACTIONS:
+                    pt[m] = 1.0
+                s["policy_target"] = pt
+            elif not isinstance(s["policy_target"], torch.Tensor):
+                s["policy_target"] = torch.as_tensor(s["policy_target"], dtype=torch.float32)
+
+        if has_legal_mask and "legal_mask" not in s:
+            s["legal_mask"] = torch.ones(NUM_ACTIONS, dtype=torch.bool)
+
+        if has_is_tactical and "is_tactical" not in s:
+            s["is_tactical"] = torch.tensor(False, dtype=torch.bool)
+
+        harmonized.append(s)
+
+    from torch.utils.data import default_collate
+    return default_collate(harmonized)
+
 
 def seed_worker(worker_id: int) -> None:
     """DataLoader ``worker_init_fn``: derive each worker's RNGs from the loader.
@@ -554,6 +647,7 @@ class GpuResidentDataLoader:
         tactics_ratio: Optional[float] = None,
         tactics_dir: Optional[Union[str, Path]] = None,
         seed: Optional[int] = None,
+        model_vram_requirement: Optional[float] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.batch_size = batch_size
@@ -576,18 +670,20 @@ class GpuResidentDataLoader:
 
         meta_path = self.data_dir / "metadata.json"
         if not meta_path.exists():
-            raise FileNotFoundError(f"Dataset metadata not found at {meta_path}")
+            meta_path = self.data_dir / "meta.json"
+        if not meta_path.exists():
+            raise FileNotFoundError(f"Dataset metadata not found at {self.data_dir / 'metadata.json'}")
 
         with open(meta_path, "r", encoding="utf-8") as f:
             metadata: Dict[str, Any] = json.load(f)
 
         self.is_tactical = determine_is_tactical(self.data_dir, metadata, None)
-        kind = str(metadata.get("kind") or metadata.get("source") or "").lower()
-        self.is_syzygy = (
-            kind.startswith("endgame_syzygy")
-            or kind.startswith("syzygy")
-            or "syzygy" in str(self.data_dir).lower()
-        )
+        role = classify_role(metadata)
+        if role is not None:
+            self.is_syzygy = (role == ROLE_SYZYGY)
+        else:
+            kind = str(metadata.get("kind") or metadata.get("source") or "").lower()
+            self.is_syzygy = kind.startswith("endgame_syzygy") or kind.startswith("syzygy")
 
         self.num_samples, self.planes_shape = _validate_meta(metadata)
 
@@ -627,6 +723,9 @@ class GpuResidentDataLoader:
                 shape=(self.num_samples, MASK_PACKED_BYTES),
             )
 
+        targets_m: Optional[np.memmap] = None
+        outcomes_m: Optional[Union[np.ndarray, np.memmap]] = None
+
         val_targets_path = self.data_dir / "value_targets.bin"
         if val_targets_path.exists():
             targets_m = np.memmap(
@@ -636,29 +735,27 @@ class GpuResidentDataLoader:
                 shape=(self.num_samples, 3),
             )
             self._memmaps.append(targets_m)
-        else:
-            targets_m = None
-            outcomes_path = self.data_dir / "outcomes.bin"
-            if outcomes_path.exists():
-                outcomes_m = np.memmap(
-                    outcomes_path,
-                    dtype=np.uint8,
-                    mode="r",
-                    shape=(self.num_samples,),
-                )
-            elif self.is_tactical:
-                # Tactical shards may legitimately ship without outcome labels;
-                # treat every row as value-unavailable in memory. The source
-                # tree is never written (audit V-1, data-integrity F-series).
-                outcomes_m = np.full(self.num_samples, OUTCOME_UNAVAILABLE, dtype=np.uint8)
-            else:
-                raise FileNotFoundError(
-                    f"Dataset is missing outcomes.bin and metadata does not declare it "
-                    f"tactical: {self.data_dir}. "
-                    "The loader will not synthesize labels or write to the dataset."
-                )
-            if isinstance(outcomes_m, np.memmap):
-                self._memmaps.append(outcomes_m)
+
+        outcomes_path = self.data_dir / "outcomes.bin"
+        if outcomes_path.exists():
+            outcomes_m = np.memmap(
+                outcomes_path,
+                dtype=np.uint8,
+                mode="r",
+                shape=(self.num_samples,),
+            )
+            self._memmaps.append(outcomes_m)
+        elif self.is_tactical:
+            # Tactical shards may legitimately ship without outcome labels;
+            # treat every row as value-unavailable in memory. The source
+            # tree is never written (audit V-1, data-integrity F-series).
+            outcomes_m = np.full(self.num_samples, OUTCOME_UNAVAILABLE, dtype=np.uint8)
+        elif targets_m is None:
+            raise FileNotFoundError(
+                f"Dataset is missing outcomes.bin and metadata does not declare it "
+                f"tactical: {self.data_dir}. "
+                "The loader will not synthesize labels or write to the dataset."
+            )
 
         # Value-target availability is decided in memory only (audit V-1): the
         # former branch reopened the master outcomes.bin in "r+" mode and
@@ -683,10 +780,19 @@ class GpuResidentDataLoader:
         t_masks_m: Optional[np.memmap] = None
         if self.tactics_dir is not None and self.tactics_dir.exists() and self.tactics_dir.is_dir():
             t_meta_path = self.tactics_dir / "metadata.json"
+            if not t_meta_path.exists():
+                t_meta_path = self.tactics_dir / "meta.json"
+            t_is_syzygy = False
             if t_meta_path.exists():
                 with open(t_meta_path, "r", encoding="utf-8") as f:
                     t_metadata: Dict[str, Any] = json.load(f)
                 tactics_n, _ = _validate_meta(t_metadata)
+                t_role = classify_role(t_metadata)
+                if t_role is not None:
+                    t_is_syzygy = (t_role == ROLE_SYZYGY)
+                else:
+                    t_kind = str(t_metadata.get("kind") or t_metadata.get("source") or "").lower()
+                    t_is_syzygy = t_kind.startswith("endgame_syzygy") or t_kind.startswith("syzygy")
             else:
                 t_planes_path = self.tactics_dir / "planes.bin"
                 t_moves_path = self.tactics_dir / "moves.bin"
@@ -725,7 +831,7 @@ class GpuResidentDataLoader:
                         np.memmap(t_targets_path, dtype=np.float32, mode="r", shape=(tactics_n, 3))
                     )
                 elif t_outcomes_m is not None:
-                    t_targets_arr = _outcome_to_value_target(np.asarray(t_outcomes_m), False)
+                    t_targets_arr = _outcome_to_value_target(np.asarray(t_outcomes_m), t_is_syzygy)
                 else:
                     t_targets_arr = np.zeros((tactics_n, 3), dtype=np.float32)
 
@@ -777,8 +883,15 @@ class GpuResidentDataLoader:
         if tactics_ratio is not None:
             if not (0.0 <= tactics_ratio <= 1.0):
                 raise ValueError(f"tactics_ratio must be between 0.0 and 1.0, got {tactics_ratio}")
-            if outcomes_m is not None:
-                # Combined (after concat) or master outcomes, already in memory.
+            if tactics_n > 0:
+                # Concatenated tactics from tactics_dir
+                tactics_mask = np.zeros(self.num_samples, dtype=bool)
+                tactics_mask[master_n:] = True
+            elif self.is_tactical:
+                # Entire dataset is declared tactical
+                tactics_mask = np.ones(self.num_samples, dtype=bool)
+            elif outcomes_m is not None:
+                # Combined or master outcomes: check unavailable sentinel
                 outcomes_arr = np.asarray(outcomes_m, dtype=np.uint8)
                 tactics_mask = outcomes_arr == OUTCOME_UNAVAILABLE
             else:
@@ -874,23 +987,37 @@ class GpuResidentDataLoader:
                     else torch.cuda.current_device()
                 )
                 free_bytes, total_bytes = torch.cuda.mem_get_info(dev_idx)
-                # Adaptive headroom calculation:
-                # Model (8.6M bf16: ~17MB) + Gradients (~17MB) + AdamW states (fp32: ~69MB)
-                # + Micro-batch 64 forward activations (~30MB) + PyTorch workspace (~350MB).
-                # Real PyTorch training consumption is ~450-500 MB.
-                # Default 750 MB headroom is safe and prevents unnecessary RAM spillover on 8GB GPUs.
-                # Can be overridden via ZEROPAWN_HEADROOM_MB (e.g. ZEROPAWN_HEADROOM_MB=600).
+                # Adaptive headroom calculation (audit ZC-061):
+                # Require at least max(4.0, 2.5 * model_vram_requirement) GB of free VRAM headroom
+                # to account for PyTorch context overhead (~1GB) and backward pass activation buffers (~3GB).
+                model_req = (
+                    model_vram_requirement if model_vram_requirement is not None else 1.0
+                )
+                min_headroom_gb = max(4.0, 2.5 * model_req)
+                min_headroom_bytes = int(min_headroom_gb * 1e9)
+
                 env_headroom = os.environ.get("ZEROPAWN_HEADROOM_MB")
                 if env_headroom is not None:
                     try:
                         headroom_bytes = int(float(env_headroom) * 1e6)
                     except ValueError:
-                        headroom_bytes = int(0.75 * 1e9)
+                        headroom_bytes = min_headroom_bytes
                 else:
-                    headroom_bytes = int(0.75 * 1e9)
+                    headroom_bytes = min_headroom_bytes
 
-                budget_bytes = max(int(0.2 * 1e9), free_bytes - headroom_bytes)
-            self.gpu_capacity = min(self.num_samples, budget_bytes // bytes_per_sample)
+                if free_bytes <= headroom_bytes:
+                    budget_bytes = 0
+                    logger.info(
+                        "Insufficient free VRAM headroom (free: %.2f GB, required: %.2f GB). "
+                        "GPU residency disabled; all samples will reside in host RAM.",
+                        free_bytes / 1e9,
+                        headroom_bytes / 1e9,
+                    )
+                else:
+                    budget_bytes = free_bytes - headroom_bytes
+            self.gpu_capacity = (
+                min(self.num_samples, budget_bytes // bytes_per_sample) if budget_bytes > 0 else 0
+            )
         else:
             # On CPU device, all tensors reside in host memory
             self.gpu_capacity = 0

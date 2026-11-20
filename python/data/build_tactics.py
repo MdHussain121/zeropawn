@@ -325,15 +325,28 @@ def _write_split_from_records(
                     # packed legal mask (masked policy loss) and the side to
                     # move (held-out STM resolution; the 19-plane encoder is
                     # side-relative).
+                    legal_mask = compute_legal_mask(game)
+                    stm_val = 1 if game.side_to_move() else 0
+                    game.make_move_uci(sol_move)
+                    move_idx_in_line += 1
+                    current_seq += 1
+                    # Mate contract (audit SLQ-06, ZC-009): resolve checkmate
+                    # status BEFORE appending row to disk chunk buffer so that
+                    # chunk flushes never write outcome 255 for checkmate rows.
+                    is_mate = game.is_checkmate()
+                    outcome = 0 if is_mate else OUTCOME_UNAVAILABLE
+                    ply = 10 if is_mate else 0
+                    if is_mate:
+                        n_mate += 1
                     row = PositionData(
                         planes=planes,
                         move_idx=move_idx,
-                        outcome=OUTCOME_UNAVAILABLE,
+                        outcome=outcome,
                         game_id=rec.gid,
-                        ply=0,
+                        ply=ply,
                         pos_hash=0,
-                        legal_mask=compute_legal_mask(game),
-                        stm=1 if game.side_to_move() else 0,
+                        legal_mask=legal_mask,
+                        stm=stm_val,
                     )
                     chunk.append(row)
                     n_rows += 1
@@ -349,19 +362,14 @@ def _write_split_from_records(
                             f_stm=f_stm,
                         )
                         chunk.clear()
-                game.make_move_uci(sol_move)
-                move_idx_in_line += 1
-                current_seq += 1
-                # Mate contract (audit SLQ-06, builder side): when the solver
-                # move delivers checkmate the outcome IS available and must
-                # not be silently discarded — label the row as a mover-relative
-                # win at ply 10 so the trainer's WDL mask (ply >= 10 and non-zero
-                # target) supervises the value head. The line ends at mate.
-                if row is not None and game.is_checkmate():
-                    row.outcome = 0
-                    row.ply = 10
-                    n_mate += 1
-                    break
+                    if is_mate:
+                        break
+                else:
+                    game.make_move_uci(sol_move)
+                    move_idx_in_line += 1
+                    current_seq += 1
+                    if game.is_checkmate():
+                        break
         if chunk:
             _flush_positions_chunk(
                 chunk, f_planes, f_moves, f_outcomes, f_gids, f_plies, f_masks=f_masks, f_stm=f_stm

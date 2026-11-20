@@ -977,6 +977,12 @@ void test_chess_rules_remediation() {
     std::cout << "[PASS] test_chess_rules_remediation\n";
 }
 
+void test_zc052() {
+    chess::Square sq(chess::Square::underlying::NO_SQ);
+    TEST_CHECK(!sq.is_valid(), "NO_SQ must not be valid");
+    std::cout << "[PASS] test_zc052\n";
+}
+
 int main() {
     test_stub();
     test_board_basics();
@@ -996,6 +1002,7 @@ int main() {
     test_abort_fn_stops_search();
     test_mcts_config_validation();
     test_chess_rules_remediation();
+    test_zc052();
     std::cout << "\nAll C++ tests passed successfully.\n";
     return 0;
 }

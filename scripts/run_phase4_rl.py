@@ -66,7 +66,7 @@ from python.selfplay.worker import SavedPosition, GameSummary, SelfPlayWorker
 from python.selfplay.replay_buffer import ReplayBuffer
 from python.selfplay.metrics import MetricsTracker, query_gpu_metrics, query_process_memory
 from python.train.train_rl import RLTrainer
-from python.eval.puzzles import PuzzleEvaluator, load_puzzles
+from python.eval.puzzles import PuzzleEvaluator, load_puzzles, select_puzzle_subset
 from python.eval.match_runner import MatchRunner, eval_config_hash
 from python.common.progress import ProgressReporter
 from python.common.progress import (
@@ -588,6 +588,8 @@ class Phase4Orchestrator:
 
         self.human_data_dir = str(human_data_dir) if human_data_dir else None
         self.stop_event = threading.Event()
+        self._watchdog_tripped = False
+        self._watchdog_reason = ""
         self.start_time = time.time()
         self.last_eval_time = self.start_time
 
@@ -988,6 +990,7 @@ class Phase4Orchestrator:
             ledger["seed"] = self.seed
             ledger["active_checkpoint"] = str(resume_checkpoint)
             self.trainer.run_metadata = ledger
+            self._resume_run_state(resume_checkpoint)
         else:
             # Warm start (or cold start): the weights already came in via the
             # inference server and RL counters are fresh at 0. The warm-start
@@ -1030,6 +1033,71 @@ class Phase4Orchestrator:
         # Load puzzles
         self.puzzles = load_puzzles(self.puzzle_csv_path)
         logger.info(f"Loaded {len(self.puzzles)} fixed Lichess puzzles for 6-hour evaluation.")
+
+        # Bootstrap best_eval.pt for fresh / warm runs under SPRT (ZC-089)
+        best_eval_path = self.checkpoint_dir / "best_eval.pt"
+        if not best_eval_path.is_file():
+            if active_checkpoint and Path(active_checkpoint).is_file():
+                try:
+                    import shutil
+
+                    shutil.copyfile(active_checkpoint, best_eval_path)
+                    logger.info("[BOOTSTRAP] Copied warm-start baseline to %s", best_eval_path)
+                except Exception as exc:
+                    logger.warning("[BOOTSTRAP] Failed to copy warm-start baseline: %s", exc)
+            elif not is_resuming:
+                try:
+                    import shutil
+
+                    step0_ckpt = self.checkpoint_dir / "phase4_ckpt_v0_step0.pt"
+                    self.trainer.save_checkpoint(step0_ckpt)
+                    shutil.copyfile(step0_ckpt, best_eval_path)
+                    logger.info(
+                        "[BOOTSTRAP] Saved step 0 checkpoint and initialized baseline at %s",
+                        best_eval_path,
+                    )
+                except Exception as exc:
+                    logger.warning("[BOOTSTRAP] Failed to bootstrap initial step 0 baseline: %s", exc)
+
+    def _resume_run_state(self, checkpoint_path: Union[str, Path]) -> None:
+        """Restore run orchestration state (e.g. baseline puzzle rate) on resume (ZC-088)."""
+        restored_rate = None
+        ledger = getattr(self.trainer, "run_metadata", {}) or {}
+        if isinstance(ledger, dict) and ledger.get("baseline_puzzle_rate") is not None:
+            try:
+                restored_rate = float(ledger["baseline_puzzle_rate"])
+            except (ValueError, TypeError):
+                pass
+
+        if restored_rate is None:
+            try:
+                ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+                if isinstance(ckpt, dict):
+                    if ckpt.get("baseline_puzzle_rate") is not None:
+                        restored_rate = float(ckpt["baseline_puzzle_rate"])
+                    elif isinstance(ckpt.get("run_metadata"), dict):
+                        m_rate = ckpt["run_metadata"].get("baseline_puzzle_rate")
+                        if m_rate is not None:
+                            restored_rate = float(m_rate)
+            except Exception:
+                pass
+
+        if restored_rate is None and self.eval_csv_path.exists():
+            try:
+                with open(self.eval_csv_path, "r", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    next(reader, None)  # header
+                    first_row = next(reader, None)
+                    if first_row and len(first_row) > 5:
+                        restored_rate = float(first_row[5])
+            except Exception:
+                pass
+
+        if restored_rate is not None:
+            self._baseline_puzzle_rate = restored_rate
+            if hasattr(self, "trainer") and hasattr(self.trainer, "run_metadata") and isinstance(self.trainer.run_metadata, dict):
+                self.trainer.run_metadata["baseline_puzzle_rate"] = float(restored_rate)
+            logger.info(f"[RESUME] Restored baseline puzzle solve rate: {self._baseline_puzzle_rate:.4f}")
 
     @property
     def _warm_start_info(self) -> Optional[dict]:
@@ -1103,6 +1171,44 @@ class Phase4Orchestrator:
             if not acceptable:
                 rejected.append(f"{f.name}: {reject_reason}")
                 continue
+
+            # Reject checkpoints marked failed, cancelled, or corrupted (ZC-087)
+            run_state = info.get("run_state")
+            if run_state is not None and str(run_state).lower() in (
+                "failed",
+                "cancelled",
+                "canceled",
+                "corrupted",
+                "safety_stop",
+            ):
+                rejected.append(f"{f.name}: run_state={run_state!r} (failed/cancelled run)")
+                continue
+
+            # Check if run_manifest.json marks the run as failed/cancelled (ZC-087)
+            manifest_path = f.parent / "run_manifest.json"
+            if manifest_path.is_file():
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as mf:
+                        mdata = json.load(mf)
+                    mstatus = (
+                        mdata.get("status")
+                        or mdata.get("final_status")
+                        or mdata.get("run_state")
+                    )
+                    if mstatus and str(mstatus).lower() in (
+                        "failed",
+                        "cancelled",
+                        "canceled",
+                        "corrupted",
+                        "safety_stop",
+                    ):
+                        if not info.get("run_id") or info.get("run_id") == mdata.get("run_id"):
+                            rejected.append(
+                                f"{f.name}: run_manifest status={mstatus!r} (failed/cancelled run)"
+                            )
+                            continue
+                except Exception:
+                    pass
             ckpt_type = info.get("checkpoint_type")
             if ckpt_type is not None and ckpt_type != "rl":
                 rejected.append(
@@ -1568,6 +1674,23 @@ class Phase4Orchestrator:
                     f"puzzle solve rate {puzzle_rate:.3f} below baseline retention "
                     f"({baseline:.3f} - band {retention_band:.3f})",
                 )
+        # Elo CI lower bound requirement (ZC-091):
+        # A candidate model improvement must be statistically significant. If Elo CI lower bound
+        # is present, it must be strictly positive (> 0).
+        elo_lo = match_res.get("elo_ci_lower", match_res.get("elo_lo"))
+        if elo_lo is None:
+            ci = match_res.get("elo_ci") or match_res.get("elo_ci_95")
+            if isinstance(ci, (list, tuple)) and len(ci) >= 1:
+                elo_lo = ci[0]
+        if elo_lo is None and "elo_diff" in match_res and "elo_margin" in match_res:
+            elo_lo = match_res["elo_diff"] - match_res["elo_margin"]
+
+        if elo_lo is not None and isinstance(elo_lo, (int, float)):
+            if elo_lo <= 0:
+                return (
+                    False,
+                    f"Elo 95% CI lower bound {elo_lo:.1f} <= 0 (improvement not statistically significant)",
+                )
         return True, f"{games} games, engine score {score:.3f}"
 
     def _run_promotion_sprt(self, candidate_ckpt: Path, openings: int) -> tuple[str, str]:
@@ -1585,10 +1708,17 @@ class Phase4Orchestrator:
         baseline_label = "best_eval"
         if not base_path.exists():
             ws = str(getattr(self, "_active_checkpoint_path", "") or "")
-            if not ws or ws == "random_init":
-                return "UNAVAILABLE", "no best_eval and no warm-start baseline to test against"
-            base_path = Path(ws)
-            baseline_label = "warm-start"
+            if ws and ws != "random_init" and Path(ws).exists():
+                base_path = Path(ws)
+                baseline_label = "warm-start"
+            else:
+                # Bootstrap step 0 checkpoint if best_eval.pt is missing (ZC-089)
+                step0_ckpt = self.checkpoint_dir / "phase4_ckpt_v0_step0.pt"
+                if not step0_ckpt.is_file():
+                    self.trainer.save_checkpoint(step0_ckpt)
+                shutil.copyfile(step0_ckpt, self.checkpoint_dir / "best_eval.pt")
+                base_path = self.checkpoint_dir / "best_eval.pt"
+                baseline_label = "bootstrap-step0"
         if not base_path.exists():
             return "UNAVAILABLE", f"baseline checkpoint missing: {base_path}"
 
@@ -1703,7 +1833,7 @@ class Phase4Orchestrator:
         logger.info(
             f"[EVAL CYCLE] Evaluating {len(self.puzzles) if not max_puzzles else max_puzzles} puzzles..."
         )
-        puzzles_to_run = self.puzzles[:max_puzzles] if max_puzzles else self.puzzles
+        puzzles_to_run = select_puzzle_subset(self.puzzles, max_puzzles)
         evaluator = PuzzleEvaluator(
             model=self.trainer.model, device=self.device, puzzles=puzzles_to_run
         )
@@ -1740,6 +1870,8 @@ class Phase4Orchestrator:
             # run start (or --skip-baseline-eval absent) this IS the warm
             # start's supervised strength.
             self._baseline_puzzle_rate = solve_rate
+            if hasattr(self.trainer, "run_metadata") and isinstance(self.trainer.run_metadata, dict):
+                self.trainer.run_metadata["baseline_puzzle_rate"] = float(solve_rate)
             logger.info(f"[EVAL CYCLE] Baseline puzzle rate anchored at {solve_rate:.4f}")
 
         # Persist the completed puzzle phase BEFORE the potentially long engine
@@ -2513,6 +2645,10 @@ class Phase4Orchestrator:
                         self._warnings = getattr(self, "_warnings", 0) + 1
                     except AttributeError:
                         pass
+                    self._watchdog_tripped = True
+                    self._watchdog_reason = msg
+                    self._status_for_checkpoint = "SAFETY_STOP"
+                    self._exit_reason = "safety"
                     self.stop_event.set()
                     return
                 if free_bytes < self._watchdog_free_ram_bytes:
@@ -2534,6 +2670,10 @@ class Phase4Orchestrator:
                         self._warnings = getattr(self, "_warnings", 0) + 1
                     except AttributeError:
                         pass
+                    self._watchdog_tripped = True
+                    self._watchdog_reason = msg
+                    self._status_for_checkpoint = "SAFETY_STOP"
+                    self._exit_reason = "safety"
                     self.stop_event.set()
                     return
             except Exception as exc:
@@ -2550,79 +2690,79 @@ class Phase4Orchestrator:
         can map legacy codes. Never raises for run-level outcomes.
         """
         try:
-            self._known_ckpt_names = {
-                p.name for p in self.checkpoint_dir.iterdir() if p.suffix == ".pt"
-            }
-        except OSError:
-            self._known_ckpt_names = set()
-        self._last_push_version = int(getattr(self.server, "model_version", 0) or 0)
-        self._write_run_manifest(resuming_from=getattr(self, "_resumed_from", None))
-        self._print_startup_banner()
-        self._event(
-            "START",
-            f"run_id={self.run_id} buffer_id={getattr(self.buffer, 'buffer_id', '?')}",
-            f"self-play workers={self.num_concurrent_games} "
-            f"buffer_cap={self.buffer.capacity} "
-            f"base_lr={self.base_lr} min_lr={self.min_lr} "
-            f"tactical_mix={self.tactical_mix} "
-            f"policy_target_temp={self.policy_target_temp} "
-            f"entropy_bonus={self.entropy_bonus}",
-        )
-        logger.info("Starting Phase 4 self-play worker threads...")
-        self.worker.start()
-
-        # Task 5: launch memory-safety watchdog in a daemon thread
-        _wd = threading.Thread(target=self._run_watchdog, name="memory-watchdog", daemon=True)
-        _wd.start()
-        logger.info("Memory-safety watchdog thread started.")
-
-        # Check if baseline evaluation (Cycle 0) was already recorded in eval_history.csv
-        has_baseline_eval = False
-        latest_solve_rate = None
-        target_games = 2 if self.is_verify_mode else 100
-        if self.eval_csv_path.exists():
-            with open(self.eval_csv_path, "r", encoding="utf-8") as f:
-                reader = csv.reader(f)
-                next(reader, None)
-                for row in reader:
-                    if row and len(row) > 13:
-                        try:
-                            if int(row[13]) == target_games:
-                                has_baseline_eval = True
-                                latest_solve_rate = float(row[5])
-                        except (ValueError, IndexError):
-                            pass
-        if latest_solve_rate is not None:
-            self.puzzle_solve_history.append(latest_solve_rate)
-
-        if not has_baseline_eval:
-            if self.skip_baseline_eval:
-                self._event(
-                    "EVAL_SKIP", "baseline Evaluation Cycle 0 skipped per --skip-baseline-eval"
-                )
-                logger.info(
-                    "Skipping baseline Evaluation Cycle 0 per user directive (--skip-baseline-eval). Proceeding directly to continuous self-play and training."
-                )
-            else:
-                self._event(
-                    "EVAL_START",
-                    # Audit RL-27: report the model version actually being
-                    # evaluated (v0 was only correct for a random-init run).
-                    f"baseline Evaluation Cycle 0 (Model v{self.server.model_version})",
-                )
-                if self.is_verify_mode:
-                    self.run_eval_cycle(max_puzzles=10, match_openings=1)
-                else:
-                    self.run_eval_cycle(max_puzzles=1000, match_openings=self.eval_openings)
-        else:
-            self._event("EVAL_SKIP", "baseline Cycle 0 already in eval_history.csv; continuing")
-            logger.info(
-                "Baseline Evaluation Cycle 0 already recorded in eval_history.csv. Proceeding directly to continuous self-play and training."
+            try:
+                self._known_ckpt_names = {
+                    p.name for p in self.checkpoint_dir.iterdir() if p.suffix == ".pt"
+                }
+            except OSError:
+                self._known_ckpt_names = set()
+            self._last_push_version = int(getattr(self.server, "model_version", 0) or 0)
+            self._write_run_manifest(resuming_from=getattr(self, "_resumed_from", None))
+            self._print_startup_banner()
+            self._event(
+                "START",
+                f"run_id={self.run_id} buffer_id={getattr(self.buffer, 'buffer_id', '?')}",
+                f"self-play workers={self.num_concurrent_games} "
+                f"buffer_cap={self.buffer.capacity} "
+                f"base_lr={self.base_lr} min_lr={self.min_lr} "
+                f"tactical_mix={self.tactical_mix} "
+                f"policy_target_temp={self.policy_target_temp} "
+                f"entropy_bonus={self.entropy_bonus}",
             )
+            logger.info("Starting Phase 4 self-play worker threads...")
+            self.worker.start()
 
-        self.last_eval_time = time.time()
+            # Task 5: launch memory-safety watchdog in a daemon thread
+            _wd = threading.Thread(target=self._run_watchdog, name="memory-watchdog", daemon=True)
+            _wd.start()
+            logger.info("Memory-safety watchdog thread started.")
 
-        try:
+            # Check if baseline evaluation (Cycle 0) was already recorded in eval_history.csv
+            has_baseline_eval = False
+            latest_solve_rate = None
+            target_games = 2 if self.is_verify_mode else 100
+            if self.eval_csv_path.exists():
+                with open(self.eval_csv_path, "r", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    next(reader, None)
+                    for row in reader:
+                        if row and len(row) > 13:
+                            try:
+                                if int(row[13]) == target_games:
+                                    has_baseline_eval = True
+                                    latest_solve_rate = float(row[5])
+                            except (ValueError, IndexError):
+                                pass
+            if latest_solve_rate is not None:
+                self.puzzle_solve_history.append(latest_solve_rate)
+
+            if not has_baseline_eval:
+                if self.skip_baseline_eval:
+                    self._event(
+                        "EVAL_SKIP", "baseline Evaluation Cycle 0 skipped per --skip-baseline-eval"
+                    )
+                    logger.info(
+                        "Skipping baseline Evaluation Cycle 0 per user directive (--skip-baseline-eval). Proceeding directly to continuous self-play and training."
+                    )
+                else:
+                    self._event(
+                        "EVAL_START",
+                        # Audit RL-27: report the model version actually being
+                        # evaluated (v0 was only correct for a random-init run).
+                        f"baseline Evaluation Cycle 0 (Model v{self.server.model_version})",
+                    )
+                    if self.is_verify_mode:
+                        self.run_eval_cycle(max_puzzles=10, match_openings=1)
+                    else:
+                        self.run_eval_cycle(max_puzzles=1000, match_openings=self.eval_openings)
+            else:
+                self._event("EVAL_SKIP", "baseline Cycle 0 already in eval_history.csv; continuing")
+                logger.info(
+                    "Baseline Evaluation Cycle 0 already recorded in eval_history.csv. Proceeding directly to continuous self-play and training."
+                )
+
+            self.last_eval_time = time.time()
+
             # Seed buffer with positions before training loop
             min_fill = (
                 self.min_buffer_fill
@@ -2638,6 +2778,8 @@ class Phase4Orchestrator:
                 f"Awaiting initial buffer positions ({target_fill} required, currently {len(self.buffer)}) "
                 f"before training loop..."
             )
+            buffer_wait_start = time.time()
+            buffer_wait_timeout = 600.0
             while len(self.buffer) < target_fill and not self.stop_event.is_set():
                 now = time.time()
                 if (now - self.start_time) >= self.max_duration_sec:
@@ -2651,9 +2793,26 @@ class Phase4Orchestrator:
                     self._exit_reason = "ok"
                     return 0
 
+                if (now - buffer_wait_start) >= buffer_wait_timeout:
+                    raise TimeoutError(
+                        f"Replay buffer failed to populate: timed out after {buffer_wait_timeout:.0f}s "
+                        f"with only {len(self.buffer)}/{target_fill} positions"
+                    )
+
                 # Live status line during buffer fill wait (10 s cadence inside)
                 self._maybe_status()
                 time.sleep(0.5)
+
+            if getattr(self, "_watchdog_tripped", False):
+                raise SafetyTriggerException(
+                    f"Watchdog memory safety abort: {getattr(self, '_watchdog_reason', '')}"
+                )
+
+            if len(self.buffer) < target_fill:
+                if self.stop_event.is_set():
+                    raise RuntimeError(
+                        f"Replay buffer failed to populate: stopped before target fill ({len(self.buffer)}/{target_fill})"
+                    )
 
             self._event(
                 "BUFFER_READY",
@@ -2787,6 +2946,11 @@ class Phase4Orchestrator:
 
                 time.sleep(0.001)
 
+            if getattr(self, "_watchdog_tripped", False):
+                raise SafetyTriggerException(
+                    f"Watchdog memory safety abort: {getattr(self, '_watchdog_reason', '')}"
+                )
+
         except SafetyTriggerException as ste:
             self._status_for_checkpoint = "SAFETY_STOP"
             self.stop()
@@ -2812,13 +2976,19 @@ class Phase4Orchestrator:
         except Exception as e:
             return self._handle_unexpected_error(e)
         else:
+            if getattr(self, "_watchdog_tripped", False):
+                self._status_for_checkpoint = "SAFETY_STOP"
+                self.stop()
+                self._print_summary("FAILED")
+                self._exit_reason = "safety"
+                return 1
             self._status_for_checkpoint = "SUCCESS"
             self.stop()
             self._print_summary("SUCCESS")
             self._exit_reason = "ok"
             return 0
         finally:
-            self.stop()
+            self.shutdown()
 
     def _handle_unexpected_error(self, e: Exception) -> int:
         """Clean up after an unhandled exception and report it (always logs the traceback)."""
@@ -3040,6 +3210,10 @@ class Phase4Orchestrator:
             logger.info("Post-run cleanup: %s", report)
         except (OSError, ValueError) as e:
             logger.debug("post-run cleanup skipped: %s", e)
+
+    def shutdown(self) -> None:
+        """Alias for stop() to cleanly shut down worker threads and save checkpoint (ZC-090)."""
+        self.stop()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3442,7 +3616,10 @@ def main() -> None:
             require_certified_eval=args.require_certified_eval,
             allow_unverified_promotion=args.allow_unverified_promotion,
         )
-        sys.exit(orchestrator.run())
+        try:
+            sys.exit(orchestrator.run())
+        finally:
+            orchestrator.shutdown()
     else:
         orchestrator = Phase4Orchestrator(
             max_hours=args.max_hours,
@@ -3497,7 +3674,10 @@ def main() -> None:
             require_certified_eval=args.require_certified_eval,
             allow_unverified_promotion=args.allow_unverified_promotion,
         )
-        sys.exit(orchestrator.run())
+        try:
+            sys.exit(orchestrator.run())
+        finally:
+            orchestrator.shutdown()
 
 
 if __name__ == "__main__":

@@ -114,8 +114,12 @@ def run_paced_combined(concurrency: int = 6, duration_sec: float = 60.0):
             time.sleep(0.02)
             continue
 
+        if torch.cuda.is_available() and device == "cuda":
+            torch.cuda.synchronize()
         t0 = time.perf_counter()
         trainer.train_step()
+        if torch.cuda.is_available() and device == "cuda":
+            torch.cuda.synchronize()
         train_active_time += time.perf_counter() - t0
         total_train_steps += 1
 

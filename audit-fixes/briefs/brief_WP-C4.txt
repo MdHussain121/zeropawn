@@ -1,0 +1,132 @@
+# Subagent Fixer Brief: Work Package WP-C4
+Working Directory: c:\Users\moham\Music\chess\chess-rl
+Output Report File: audit-fixes/reports/WP-C4.md
+
+## Instructions for Fixer Subagent
+1. You own ONLY the files associated with your package. Do NOT edit any files outside your ownership.
+2. For EACH issue assigned below:
+   a. FIRST reproduce or confirm the issue still exists at the locus specified. If it is already fixed or false positive, report that with evidence.
+   b. Make the minimal correct fix for the root cause. No refactors, no unrelated cleanups, no scope creep.
+   c. Follow existing code style and conventions.
+   d. Run relevant tests / lint / build for the files touched.
+3. Write your report to audit-fixes/reports/WP-C4.md with:
+   - Per issue: ID, status (fixed / false_positive / needs_human), files touched, diff summary, explanation of why this resolves the root cause, and verification evidence.
+4. Reply with a short summary when done.
+
+## Assigned Issues Detail:
+
+### Issue ZC-002: Connect4 plane 2 constant 1.0f carries zero turn info
+- **Severity**: Critical
+- **Locus**: python/model/connect4_net.py:48-52
+- **Section/Aliases**: C4 / C4-01
+
+### ZC-002 — Connect4 plane 2 constant 1.0f carries zero turn info
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** C4
+- **Locus** `python/model/connect4_net.py:48-52`
+- **Invariant** Feature planes representing side to move must distinguish Player 1 from Player 2.
+- **Reproduction** Inspect `encode_board` in Connect4 encoder. Plane 0 represents Player 1 pieces, Plane 1 represents Player 2 pieces, and Plane 2 is set to constant `1.0f` on every single turn regardless of whose turn it is. The network has no indicator of current turn.
+- **Why tests miss it** Self-play games alternate turns naturally; the network relies on piece count parity in planes 0 and 1 as an accidental side-channel.
+- **Fix** Set Plane 2 to `1.0f` when Player 1 to move and `0.0f` (or `-1.0f`) when Player 2 to move.
+- **Merged from** C4-01
+
+---
+
+### Issue ZC-016: Opening policy training trains on synthetic draw targets at ply $\ge 10$
+- **Severity**: Critical
+- **Locus**: python/train/train_opening_policy.py:88-102
+- **Section/Aliases**: BOOK / BOOK-02
+
+### ZC-016 — Opening policy training trains on synthetic draw targets at ply $\ge 10$
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** BOOK
+- **Locus** `python/train/train_opening_policy.py:88-102`
+- **Invariant** Training value targets must reflect actual game results or calibrated engine scores.
+- **Reproduction** Run `train_opening_policy.py` on opening lines extending beyond ply 10. Lines 95-98 assign `value_target = 0.0` (draw) to all positions beyond ply 10 without masking the value loss, forcing the neural network to believe all deep opening positions are dead draws.
+- **Why tests miss it** Tests verify that opening policy loss decreases without checking value head predictions.
+- **Fix** Mask value head loss entirely during opening policy training or load true game results from PGN metadata.
+- **Merged from** BOOK-02
+
+---
+
+### Issue ZC-017: Label smoothing leaks 99% probability mass to illegal moves in opening training
+- **Severity**: Critical
+- **Locus**: python/train/train_opening_policy.py:210-224
+- **Section/Aliases**: BOOK / BOOK-05
+
+### ZC-017 — Label smoothing leaks 99% probability mass to illegal moves in opening training
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** BOOK
+- **Locus** `python/train/train_opening_policy.py:210-224`
+- **Invariant** Label smoothing over the 4,672-wide action space must distribute smoothing mass strictly over legal moves.
+- **Reproduction** In `train_opening_policy.py`, apply label smoothing `$\epsilon = 0.10$`. The smoothing distributes probability uniformly across all 4,672 actions. In a position with 30 legal moves, `$\frac{4642}{4672} \times 0.10 \approx 0.0993$` (99.3% of the smoothing mass) is assigned to illegal moves, heavily penalizing legal moves.
+- **Why tests miss it** Cross-entropy loss converges because the target move receives the remaining mass.
+- **Fix** Normalize label smoothing over the legal move mask: `target = (1 - eps) * one_hot + eps * (legal_mask / legal_mask.sum())`.
+- **Merged from** BOOK-05
+
+---
+
+### Issue ZC-020: Policy entropy bonus masked by MCTS `visits > 0`, penalizing sharp play
+- **Severity**: Critical
+- **Locus**: python/train/train_rl.py:320-335
+- **Section/Aliases**: RL / RL-01
+
+- **ZC-020**: Recompute RL policy entropy regularization across all legal moves rather than visited moves.
+
+### Phase 2: Before Long Training Runs
+
+---
+
+### Issue ZC-023: Supervised label smoothing 0.05 leaks 99.25% mass to illegal actions
+- **Severity**: Critical
+- **Locus**: python/train/train_supervised.py:410-428
+- **Section/Aliases**: SL / SL-01
+
+- **ZC-023 / ZC-017**: Enforce legal move masking in supervised and opening label smoothing.
+
+---
+
+### Issue ZC-025: `train_supervised` saves final checkpoint before stamping `completed`
+- **Severity**: Critical
+- **Locus**: python/train/train_supervised.py:1280-1295
+- **Section/Aliases**: CKPT / CKPT-02
+
+### ZC-025 — `train_supervised` saves final checkpoint before stamping `completed`
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** CKPT
+- **Locus** `python/train/train_supervised.py:1280-1295`
+- **Invariant** Final checkpoint artifacts must reflect the completed run state.
+- **Reproduction** Complete a supervised training run. Inspect metadata inside `latest_checkpoint.pt`. The checkpoint was saved at line 1282, immediately before `run_state = "completed"` was assigned at line 1288. As a result, the saved checkpoint permanently records `run_state="running"`, causing downstream validation tools to treat it as an unfinalized artifact.
+- **Why tests miss it** Tests check that the checkpoint file exists on disk, not that internal metadata records `completed`.
+- **Fix** Update `run_state = "completed"` and inject it into checkpoint metadata prior to invoking `save_checkpoint`.
+- **Merged from** CKPT-02
+
+---
+
+### Issue ZC-026: `learn_from_mistakes.py` trains on benchmark positions
+- **Severity**: Critical
+- **Locus**: python/train/learn_from_mistakes.py:88-102
+- **Section/Aliases**: AUX / AUX-01
+
+### ZC-026 — `learn_from_mistakes.py` trains on benchmark positions
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** AUX
+- **Locus** `python/train/learn_from_mistakes.py:88-102`
+- **Invariant** Auxiliary mistake-learning scripts must exclude benchmark evaluation puzzles from training candidate pools.
+- **Reproduction** Run `scripts/learn_from_mistakes.py`. The script ingests puzzle failures from evaluation logs and trains the network directly on the failed benchmark puzzle positions. This contaminates the benchmark, turning subsequent evaluation improvements into memorization artifacts.
+- **Why tests miss it** Test scripts assert loss decreases on the training batch.
+- **Fix** Enforce an explicit quarantine check excluding any puzzle present in `eval_puzzles.csv` or `certified_benchmark.csv`.
+- **Merged from** AUX-01
+
+---
+
+### Issue ZC-027: `MistakeLearner` computes `tensor(nan)` when all targets are `-100`
+- **Severity**: Critical
+- **Locus**: python/train/learn_from_mistakes.py:165-178
+- **Section/Aliases**: AUX / AUX-02
+
+### ZC-027 — `MistakeLearner` computes `tensor(nan)` when all targets are `-100`
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** AUX
+- **Locus** `python/train/learn_from_mistakes.py:165-178`
+- **Invariant** Loss functions with masked samples must handle batches with zero valid targets without emitting NaNs.
+- **Reproduction** Pass a batch to `MistakeLearner` where all puzzle positions have solved status (all target indices masked to `-100`). PyTorch's `F.cross_entropy` with `reduction="mean"` divides by zero valid elements, returning `tensor(nan)`. The optimizer updates weights with NaNs, permanently destroying network weights.
+- **Why tests miss it** Fixture batches always contain at least one valid mistake target.
+- **Fix** Check `(targets != -100).sum() > 0`; if zero, return `torch.tensor(0.0, requires_grad=True)`.
+- **Merged from** AUX-02
+
+---

@@ -534,6 +534,17 @@ class BenchmarkRunner:
                     if worker is not None:
                         worker.aggregator.get_window_queue_wait_ms()
                         prev_sims = worker.live_simulations
+                        # Reset aggregator telemetry counters so warmup phase does not skew counted metrics (ZC-148)
+                        agg = worker.aggregator
+                        agg.flush_timeout_count = 0
+                        agg.flush_capacity_count = 0
+                        agg.total_gil_eval_sec = 0.0
+                        agg.total_gil_wait_sec = 0.0
+                        agg.total_gil_dispatch_sec = 0.0
+                        agg.total_eval_calls = 0
+                        agg.inference_failure_count = 0
+                        agg.failed_flushes = 0
+                        agg.failed_eval_requests = 0
                     prev_positions = positions_generated[0]
                     prev_games = games_completed[0]
                     if trainer is not None:
@@ -752,7 +763,8 @@ class BenchmarkRunner:
             t_dispatch = agg.total_gil_dispatch_sec
             t_wait = agg.total_gil_wait_sec
             t_gil = t_eval + t_dispatch
-            wall_sec = max(1e-6, time.time() - trial_start)
+            meas_start = counted_start if (counted_start is not None) else trial_start
+            wall_sec = max(1e-6, time.time() - meas_start)
             gil_fraction = (t_gil / wall_sec) * 100.0
             total_flushes = agg.flush_timeout_count + agg.flush_capacity_count
             timeout_share = (agg.flush_timeout_count / max(1, total_flushes)) * 100.0

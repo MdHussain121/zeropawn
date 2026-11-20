@@ -341,13 +341,19 @@ def test_cleanup_sweeps_only_released_lock_sentinels(tmp_path):
     # A lock sentinel with a fresh mtime is never removed.
     lock_file = artifact.with_name(artifact.name + ".lock")
     lock_file.write_bytes(b"")
+    owner_file = artifact.with_name(artifact.name + ".lock.owner")
+    owner_file.write_text('{"pid": 1234, "time": 0}')
     with artifact_lock(artifact, timeout=0.0, owner="live"):
         assert sweep_stale_lock_files(artifact) == 0
     # Even released, a *fresh* sentinel is left alone (it may belong to a writer
     # that is just about to acquire it).
     assert sweep_stale_lock_files(artifact) == 0
-    # Age it past the threshold: now it is provably stale and swept.
+    # Age it past the threshold: now the owner sidecar is provably stale and swept,
+    # while the .lock file is kept intact to maintain mutual exclusion (ZC-129).
+    owner_file = artifact.with_name(artifact.name + ".lock.owner")
+    owner_file.write_text('{"pid": 1234, "time": 0}')
     old = lock_file.stat().st_mtime - 3600
     os.utime(lock_file, (old, old))
     assert sweep_stale_lock_files(artifact) == 1
-    assert not lock_file.exists()
+    assert not owner_file.exists()
+    assert lock_file.exists()

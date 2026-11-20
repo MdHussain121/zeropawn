@@ -338,6 +338,8 @@ def compute_sprt_llr(
             "lower_bound": lower_bound,
             "upper_bound": upper_bound,
             "decision": "CONTINUE",
+            "unadjusted_early_stopping_estimate": False,
+            "conservative_lower_bound": None,
         }
 
     s0 = elo_to_score(elo0)
@@ -364,6 +366,7 @@ def compute_sprt_llr(
 
     lo_elo, hi_elo = agresti_caffo_elo_ci(wins, draws, losses, confidence=1.0 - alpha)
     elo_diff = score_to_elo(score)
+    is_early_stopped = decision in ("ACCEPT_H1", "REJECT_H1")
 
     return {
         "n": n,
@@ -378,6 +381,8 @@ def compute_sprt_llr(
         "lower_bound": lower_bound,
         "upper_bound": upper_bound,
         "decision": decision,
+        "unadjusted_early_stopping_estimate": is_early_stopped,
+        "conservative_lower_bound": lo_elo,
     }
 
 

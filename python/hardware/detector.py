@@ -164,8 +164,9 @@ def _query_nvidia_smi() -> Dict[str, Any]:
             if len(parts) >= 2:
                 try:
                     p_val = float(parts[0])
-                    # On laptop GPUs, nvidia-smi power.draw can report milliwatts when idle (e.g. 590.0 mW = 0.59W)
-                    if p_val > 150.0:
+                    # On laptop GPUs or certain tools, power.draw can report milliwatts when idle (e.g. 5000 mW = 5.0W).
+                    # Values <= 1000 are already in Watts (e.g. 250W under load for an RTX 4090, ZC-131).
+                    if p_val > 1000.0:
                         p_val = p_val / 1000.0
                     res["power_w"] = p_val
                     res["temp_c"] = float(parts[1])

@@ -164,11 +164,18 @@ class WorkerBatchAggregator:
         max_batch_size: int = 64,
         max_wait_ms: float = 2.0,
         pipelined: bool = False,
+        deterministic: bool = False,
     ) -> None:
         self.client = client
-        self.max_batch_size = max_batch_size
-        self.max_wait_sec = max_wait_ms / 1000.0
-        self.pipelined = pipelined
+        self.deterministic = deterministic
+        if self.deterministic:
+            self.max_batch_size = 1
+            self.max_wait_sec = 0.0
+            self.pipelined = False
+        else:
+            self.max_batch_size = max_batch_size
+            self.max_wait_sec = max_wait_ms / 1000.0
+            self.pipelined = pipelined
         self.lock = threading.Lock()
         self.pending: List[Tuple[np.ndarray, List[Any], threading.Event]] = []
         self.cond = threading.Condition(self.lock)
@@ -205,6 +212,23 @@ class WorkerBatchAggregator:
         else:
             # ChessGame
             state = zeropawn_cpp.encode_state(game)
+
+        if self.deterministic:
+            states = np.expand_dims(state, axis=0)
+            with self.lock:
+                p_logits, w_logits, version = self.client.evaluate_leaves(states)
+                self.last_model_version = version
+                p_logits = p_logits.astype(np.float32)
+                w_logits = w_logits.astype(np.float32)
+                w_max = np.max(w_logits, axis=-1, keepdims=True)
+                w_exp = np.exp(w_logits - w_max)
+                w_probs = w_exp / np.sum(w_exp, axis=-1, keepdims=True)
+                p_max = np.max(p_logits, axis=-1, keepdims=True)
+                p_exp = np.exp(p_logits - p_max)
+                p_probs = p_exp / np.sum(p_exp, axis=-1, keepdims=True)
+                scalar_val = float(w_probs[0, 0] - w_probs[0, 2])
+                policy = np.ascontiguousarray(p_probs[0], dtype=np.float32)
+                return policy, scalar_val
 
         res_box: List[Any] = [None, None, None]  # [policy, scalar_val, error]
         evt = threading.Event()
@@ -514,6 +538,33 @@ class WorkerBatchAggregator:
     def stop(self) -> None:
         self.running = False
         if self.pipelined:
+            # Drain and fail any pending batches in gpu_queue so waiters don't hang (audit ZC-078)
+            while True:
+                try:
+                    batch = self.gpu_queue.get_nowait()
+                except (queue.Empty, AttributeError):
+                    break
+                if batch is not None:
+                    self._fail_batch(
+                        batch,
+                        InferenceError("WorkerBatchAggregator stopped before evaluation completed"),
+                    )
+                self.gpu_queue.task_done()
+
+            # Drain and fail any pending packages in delivery_queue
+            while True:
+                try:
+                    pkg = self.delivery_queue.get_nowait()
+                except (queue.Empty, AttributeError):
+                    break
+                if pkg is not None:
+                    batch = pkg[0]
+                    self._fail_batch(
+                        batch,
+                        InferenceError("WorkerBatchAggregator stopped before evaluation completed"),
+                    )
+                self.delivery_queue.task_done()
+
             try:
                 self.gpu_queue.put_nowait(None)
             except Exception:
@@ -815,6 +866,7 @@ class SelfPlayGame:
         self.would_have_resigned = False
         self.would_have_resigned_side_white: Optional[bool] = None
         self.moves_uci: List[str] = []
+        self._last_model_version = getattr(self.aggregator, "last_model_version", 0)
 
     def play_game(self) -> Tuple[List[SavedPosition], GameSummary]:
         """Play the full game to completion, resignation, or shutdown abort."""
@@ -906,6 +958,13 @@ class SelfPlayGame:
                 self.on_sims(num_sims)
 
             # 3. MCTS Search (respect configured search_mode)
+            # Purge MCTS neural evaluation cache if model weights updated (ZC-138)
+            current_model_version = getattr(self.aggregator, "last_model_version", 0)
+            if current_model_version > self._last_model_version:
+                if hasattr(self.mcts, "clear"):
+                    self.mcts.clear()
+                self._last_model_version = current_model_version
+
             if self.search_mode == "batched" and hasattr(self.mcts, "search_batched"):
                 # Legacy batched entry point (audit H-1): the binding requires
                 # four arguments — (game, sims, batch_size, batch_evaluator) —
@@ -1202,11 +1261,17 @@ class SelfPlayWorker:
         book_path: Optional[str] = None,
         book_policy: str = "weighted_blend",
         book_max_ply: int = 30,
+        deterministic: bool = False,
     ) -> None:
+        self.deterministic = deterministic
         self.search_mode = search_mode
         self.seed = seed
         self.worker_id = worker_id
         self.client = client
+        if self.deterministic:
+            num_concurrent_games = 1
+            if hasattr(client, "server") and hasattr(client.server, "use_bfloat16"):
+                client.server.use_bfloat16 = False
         self.max_wait_ms = max_wait_ms
         self.pipelined = pipelined
         from python.eval.match_runner import check_search_mode
@@ -1255,9 +1320,10 @@ class SelfPlayWorker:
 
         self.aggregator = WorkerBatchAggregator(
             client=client,
-            max_batch_size=num_concurrent_games,
-            max_wait_ms=self.max_wait_ms,
-            pipelined=self.pipelined,
+            max_batch_size=1 if self.deterministic else num_concurrent_games,
+            max_wait_ms=0.0 if self.deterministic else self.max_wait_ms,
+            pipelined=False if self.deterministic else self.pipelined,
+            deterministic=self.deterministic,
         )
 
         self.running = False
@@ -1432,7 +1498,14 @@ class SelfPlayWorker:
                 self.total_simulations += summary.total_simulations
 
             if self.position_sink is not None:
-                self.position_sink(positions, summary)
+                try:
+                    self.position_sink(positions, summary)
+                except Exception:
+                    logger.exception(
+                        "Worker %d game %d position_sink callback raised exception; keeping game runner alive",
+                        self.worker_id,
+                        game_id,
+                    )
 
     def start(self) -> None:
         """Start batch aggregator and all concurrent game threads."""
@@ -1446,17 +1519,22 @@ class SelfPlayWorker:
             self.search_mode,
         )
         self.running = True
-        if self.aggregator.pipelined:
-            self.threads.extend(self.aggregator.start_pipelined_workers())
-
-        disp_thread = threading.Thread(target=self.aggregator.dispatcher_loop, daemon=True)
-        disp_thread.start()
-        self.threads.append(disp_thread)
-
-        for _ in range(self.num_concurrent_games):
+        if self.deterministic:
             t = threading.Thread(target=self._game_runner_loop, daemon=True)
             t.start()
             self.threads.append(t)
+        else:
+            if self.aggregator.pipelined:
+                self.threads.extend(self.aggregator.start_pipelined_workers())
+
+            disp_thread = threading.Thread(target=self.aggregator.dispatcher_loop, daemon=True)
+            disp_thread.start()
+            self.threads.append(disp_thread)
+
+            for _ in range(self.num_concurrent_games):
+                t = threading.Thread(target=self._game_runner_loop, daemon=True)
+                t.start()
+                self.threads.append(t)
 
     def stop(self) -> None:
         """Signal all threads to stop.

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from python.data.dataset_contract import sha256_file
 
@@ -62,6 +62,16 @@ def verify_eval_certification(
             actual_rows = max(0, sum(1 for _ in f) - 1)
         if actual_rows != recorded_rows:
             reasons.append(f"eval CSV row count {actual_rows} != certified {recorded_rows}")
+
+    # ZC-109 / PUZZLE-05: Enforce zero overlap with training data
+    overlap = data.get("overlap_in_output")
+    if overlap is None:
+        overlap = data.get("overlap_count")
+    if overlap is None:
+        reasons.append("manifest does not record overlap count (missing overlap_in_output / overlap_count)")
+    elif overlap != 0:
+        reasons.append(f"Certification failed: Overlap detected ({overlap} overlapping positions)")
+
     for source in data.get("train_sources", []):
         raw_path = source.get("path", "")
         src_path = Path(raw_path)
@@ -84,3 +94,166 @@ def verify_eval_certification(
         elif sha256_file(src_path) != src_hash:
             reasons.append(f"training source {src_path} changed since certification")
     return (not reasons), reasons, data
+
+
+def position_key(fen: str) -> str:
+    """Position identity: piece placement, side to move, castling, en passant.
+
+    Halfmove clock and fullmove number are excluded because they do not change the
+    position's identity for training/evaluation contamination purposes.
+    """
+    fields = fen.strip().split()
+    if len(fields) < 4:
+        return fen.strip()
+    placement, side, castling, ep = fields[0], fields[1], fields[2], fields[3]
+    if ep == "-":
+        ep = ""
+    return f"{placement} {side} {castling} {ep}"
+
+
+def get_puzzle_fens(row: dict[str, str]) -> list[str]:
+    """Generate and return canonical FENs for every position along the puzzle solution move path."""
+    fen = row.get("FEN")
+    if not fen:
+        return []
+    fens = [fen]
+    moves_str = row.get("Moves")
+    if not moves_str:
+        return fens
+
+    # Primary: python-chess generates both legal-ep and standard FEN representations
+    try:
+        import chess
+
+        board = chess.Board(fen)
+        for m in moves_str.strip().split():
+            try:
+                mv = chess.Move.from_uci(m)
+                if mv in board.legal_moves:
+                    board.push(mv)
+                    fen_ep = board.fen(en_passant="fen")
+                    fens.append(fen_ep)
+                    fen_std = board.fen()
+                    if fen_std != fen_ep:
+                        fens.append(fen_std)
+                else:
+                    break
+            except Exception:
+                break
+        return fens
+    except Exception:
+        pass
+
+    # Fallback to zeropawn_cpp if python-chess is not available
+    try:
+        import zeropawn_cpp
+
+        game = zeropawn_cpp.ChessGame(fen)
+        for m in moves_str.strip().split():
+            if not game.is_legal(m):
+                break
+            game.make_move_uci(m)
+            fens.append(game.get_fen())
+        return fens
+    except Exception:
+        pass
+    return fens
+
+
+def _extract_key_val(row: dict[str, str], key: str) -> str:
+    k_lower = key.lower()
+    val = ""
+    if key in row:
+        val = row[key]
+    else:
+        for rk, rv in row.items():
+            if rk.lower() == k_lower:
+                val = rv
+                break
+            if k_lower == "theme" and rk.lower() in ("themes", "theme"):
+                val = rv
+                break
+    val_str = str(val).strip()
+    if k_lower in ("theme", "themes") and " " in val_str:
+        return val_str.split()[0]
+    return val_str
+
+
+def certified_subset(
+    eval_rows: Sequence[dict[str, str]],
+    train_ids: set[str],
+    train_fens: set[str],
+    max_puzzles: int | None = None,
+    min_rating: int | None = None,
+    max_rating: int | None = None,
+    shard_keys: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Non-overlapping puzzles, deterministically sampled and stratified across shard keys."""
+    candidates: list[dict[str, str]] = []
+    for row in eval_rows:
+        if row.get("PuzzleId") and row["PuzzleId"] in train_ids:
+            continue
+        puzzle_fens = get_puzzle_fens(row)
+        if any(position_key(f) in train_fens for f in puzzle_fens):
+            continue
+        try:
+            rating = int(float(row.get("Rating", "")))
+        except (TypeError, ValueError):
+            continue
+        if min_rating is not None and rating < min_rating:
+            continue
+        if max_rating is not None and rating > max_rating:
+            continue
+        candidates.append(row)
+
+    # Deterministic order: by rating then puzzle id, so the selection is reproducible.
+    candidates.sort(key=lambda r: (int(float(r["Rating"])), r.get("PuzzleId", "")))
+
+    if max_puzzles is None or len(candidates) <= max_puzzles:
+        return candidates
+
+    # ZC-108 / PUZZLE-02: Partition across shard keys to preserve stratified sampling
+    if shard_keys:
+        strata: dict[tuple[str, ...], list[dict[str, str]]] = {}
+        for row in candidates:
+            s_key = tuple(_extract_key_val(row, k) for k in shard_keys)
+            strata.setdefault(s_key, []).append(row)
+
+        total_candidates = len(candidates)
+        # Largest remainder method for proportional allocation
+        allocations: dict[tuple[str, ...], int] = {}
+        remainders: list[tuple[float, tuple[str, ...]]] = []
+        allocated_total = 0
+
+        for s_key, s_rows in strata.items():
+            quota = max_puzzles * (len(s_rows) / float(total_candidates))
+            base = min(len(s_rows), int(quota))
+            allocations[s_key] = base
+            allocated_total += base
+            remainders.append((quota - base, s_key))
+
+        remainder_slots = max_puzzles - allocated_total
+        remainders.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        for _, s_key in remainders:
+            if remainder_slots <= 0:
+                break
+            if allocations[s_key] < len(strata[s_key]):
+                allocations[s_key] += 1
+                remainder_slots -= 1
+
+        selected: list[dict[str, str]] = []
+        for s_key in sorted(strata.keys()):
+            s_rows = strata[s_key]
+            n_s = allocations.get(s_key, 0)
+            if n_s >= len(s_rows):
+                selected.extend(s_rows)
+            elif n_s > 0:
+                step = len(s_rows) / float(n_s)
+                selected.extend([s_rows[int(i * step)] for i in range(n_s)])
+
+        selected.sort(key=lambda r: (int(float(r["Rating"])), r.get("PuzzleId", "")))
+        return selected
+
+    step = len(candidates) / float(max_puzzles)
+    return [candidates[int(i * step)] for i in range(max_puzzles)]
+

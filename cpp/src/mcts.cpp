@@ -337,6 +337,17 @@ bool MCTS::advance_root(int my_action, int opp_action, const Game& new_state) {
     // 5. Safe re-rooting: extract grandchild and safely release unreachable tree
     std::unique_ptr<Node> new_root = std::move(child->children[opp_idx]);
     std::fill(new_root->virtual_losses.begin(), new_root->virtual_losses.end(), 0);
+    
+    // Apply noise to new root if needed (ZC-044)
+    if (config_.add_noise && new_root->legal_actions.size() > 0) {
+        std::vector<float> noise;
+        sample_dirichlet(static_cast<int>(new_root->legal_actions.size()), config_.dirichlet_alpha, noise);
+        float eps = config_.dirichlet_weight;
+        for (size_t i = 0; i < new_root->priors.size(); ++i) {
+            new_root->priors[i] = (1.0f - eps) * new_root->priors[i] + eps * noise[i];
+        }
+    }
+
     safe_delete_tree(root_);
     root_ = std::move(new_root);
     int retained = 0;
@@ -381,6 +392,17 @@ bool MCTS::advance_root(int action, const Game& new_state) {
 
     std::unique_ptr<Node> new_root = std::move(root_->children[idx]);
     std::fill(new_root->virtual_losses.begin(), new_root->virtual_losses.end(), 0);
+
+    // Apply noise to new root if needed (ZC-044)
+    if (config_.add_noise && new_root->legal_actions.size() > 0) {
+        std::vector<float> noise;
+        sample_dirichlet(static_cast<int>(new_root->legal_actions.size()), config_.dirichlet_alpha, noise);
+        float eps = config_.dirichlet_weight;
+        for (size_t i = 0; i < new_root->priors.size(); ++i) {
+            new_root->priors[i] = (1.0f - eps) * new_root->priors[i] + eps * noise[i];
+        }
+    }
+
     safe_delete_tree(root_);
     root_ = std::move(new_root);
     int retained = 0;
@@ -392,6 +414,16 @@ bool MCTS::advance_root(int action, const Game& new_state) {
 }
 
 SearchResult MCTS::search(const Game& root_state, int num_simulations, const Evaluator& evaluator, const BatchEvaluator& batch_evaluator, const AbortFn& abort_fn) {
+    if (is_searching_) {
+        throw std::runtime_error("MCTS re-entrancy not allowed");
+    }
+    is_searching_ = true;
+    struct Guard {
+        MCTS* mcts;
+        Guard(MCTS* m) : mcts(m) {}
+        ~Guard() { mcts->is_searching_ = false; }
+    } g(this);
+
     SearchResult result;
     result.action_visits.resize(root_state.num_actions(), 0.0f);
     result.batch_size = config_.batch_size;

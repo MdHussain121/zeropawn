@@ -53,9 +53,9 @@ def play_selfplay_game(
     model.eval()
     game = zeropawn_cpp.Connect4()
     cfg = zeropawn_cpp.MCTSConfig()
-    cfg.c_puct = 2.0
+    cfg.c_puct = 1.0
     cfg.add_noise = True
-    cfg.dirichlet_alpha = 0.8  # Higher for Connect 4 (7 actions)
+    cfg.dirichlet_alpha = 1.0  # Appropriate for Connect 4 (7 actions)
     cfg.dirichlet_weight = 0.25
     cfg.seed = random.randint(1, 1000000)
     mcts = zeropawn_cpp.MCTS(cfg)

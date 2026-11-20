@@ -34,25 +34,62 @@ for _candidate in reversed(_build_candidates):
             sys.path.remove(str(_candidate))
         sys.path.insert(0, str(_candidate))
 
-# On Windows with MinGW, add the compiler bin dir so libwinpthread-1.dll can be found
+# On Windows with MinGW, discover runtime DLL directories portably (ZC-145)
 if sys.platform == "win32":
+    import shutil
+    import subprocess
+
+    _dll_dirs: list[Path] = []
+
+    # 1. Dynamically locate compiler bin directory via gcc / g++ (ZC-145)
+    for _tool in ("gcc", "g++"):
+        _tool_path = shutil.which(_tool)
+        if _tool_path:
+            _bin_dir = Path(_tool_path).resolve().parent
+            _dll_dirs.append(_bin_dir)
+            try:
+                # Query gcc for program directory via -print-prog-name
+                _prog = subprocess.check_output(
+                    [_tool, "-print-prog-name=gcc"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                ).strip()
+                if _prog and Path(_prog).is_file():
+                    _dll_dirs.append(Path(_prog).resolve().parent)
+                # Query gcc for runtime library locations (e.g. libwinpthread-1.dll)
+                _lib = subprocess.check_output(
+                    [_tool, "-print-file-name=libwinpthread-1.dll"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                ).strip()
+                if _lib and Path(_lib).is_file():
+                    _dll_dirs.append(Path(_lib).resolve().parent)
+            except Exception:
+                pass
+            break
+
+    # 2. Portable well-known MinGW / MSYS2 / Chocolatey install roots
     _local_app = os.environ.get("LOCALAPPDATA", "")
-    _compiler_dirs = [
-        (
-            Path(_local_app)
-            / "Microsoft"
-            / "WinGet"
-            / "Packages"
-            / "BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe"
-            / "mingw64"
-            / "bin"
-        )
-        if _local_app
-        else None,
-        Path("C:/mingw64/bin"),
+    _well_known = [
         Path("C:/msys64/mingw64/bin"),
+        Path("C:/mingw64/bin"),
+        Path("C:/ProgramData/chocolatey/bin"),
     ]
-    for _cdir in _compiler_dirs:
+    if _local_app:
+        _winget_pkgs = Path(_local_app) / "Microsoft" / "WinGet" / "Packages"
+        if _winget_pkgs.is_dir():
+            for _p in _winget_pkgs.glob("*WinLibs*"):
+                _cand_bin = _p / "mingw64" / "bin"
+                if _cand_bin.is_dir():
+                    _well_known.append(_cand_bin)
+
+    for _d in _well_known:
+        if _d.is_dir() and _d not in _dll_dirs:
+            _dll_dirs.append(_d)
+
+    for _cdir in _dll_dirs:
         if _cdir and _cdir.is_dir():
             try:
                 os.add_dll_directory(str(_cdir))
@@ -60,15 +97,6 @@ if sys.platform == "win32":
                 pass
             if str(_cdir) not in os.environ.get("PATH", ""):
                 os.environ["PATH"] = f"{_cdir};{os.environ.get('PATH', '')}"
-            break
-# Sibling repository build directories (for worktrees)
-_main_candidates = [
-    _repo_root.parent / "chess-rl" / "build" / "cpp",
-    _repo_root.parent / "chess-rl" / "build_zeropawn" / "cpp",
-]
-for _candidate in reversed(_main_candidates):
-    if _candidate.is_dir() and str(_candidate) not in sys.path:
-        sys.path.append(str(_candidate))
 
 
 # Lazy fixture for zeropawn_cpp extension

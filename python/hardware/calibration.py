@@ -31,6 +31,19 @@ class CalibrationReport:
     skipped: bool = False
     warnings: List[str] = dataclasses.field(default_factory=list)
 
+    @property
+    def cpu_infer_latencies_ms(self) -> Dict[int, float]:
+        val = self.cpu_infer_latency_ms if self.cpu_infer_latency_ms is not None else 0.0
+        return {1: val}
+
+    @property
+    def cpu_latencies_ms(self) -> Dict[int, float]:
+        return self.cpu_infer_latencies_ms
+
+    @property
+    def gpu_infer_latencies_ms(self) -> Dict[int, float]:
+        return self.gpu_infer_latency_ms
+
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
 
@@ -40,6 +53,8 @@ def run_calibration(
     skip: bool = False,
     test_batch_sizes: Sequence[int] = (32, 64, 128, 256),
     max_duration_sec: Optional[float] = None,
+    num_filters: int = 128,
+    num_blocks: int = 12,
 ) -> CalibrationReport:
     """Execute bounded hardware calibration under a strict time budget.
 
@@ -68,7 +83,7 @@ def run_calibration(
     # 1. CPU Inference Timing
     try:
         if time.time() < deadline:
-            cpu_model = ChessNet(in_channels=NUM_PLANES, num_filters=64, num_blocks=4).cpu()
+            cpu_model = ChessNet(in_channels=NUM_PLANES, num_filters=num_filters, num_blocks=num_blocks).cpu()
             cpu_model.eval()
             dummy_cpu = torch.zeros((4, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=torch.float32)
             # Warm-up
@@ -89,7 +104,7 @@ def run_calibration(
     if torch.cuda.is_available():
         try:
             if time.time() < deadline:
-                gpu_model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12).cuda()
+                gpu_model = ChessNet(in_channels=NUM_PLANES, num_filters=num_filters, num_blocks=num_blocks).cuda()
                 gpu_model = gpu_model.to(memory_format=torch.channels_last)
                 gpu_model.eval()
 
@@ -102,6 +117,13 @@ def run_calibration(
                     vram_ok = False
                     warnings.append("GPU VRAM allocation headroom constraint detected")
 
+                # Check bf16 support before benchmarking (ZC-132)
+                cuda_dtype = (
+                    torch.bfloat16
+                    if (hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
+                    else torch.float16
+                )
+
                 for bs in test_batch_sizes:
                     if time.time() >= deadline:
                         break
@@ -110,10 +132,10 @@ def run_calibration(
                     )
                     dummy_gpu = dummy_gpu.to(memory_format=torch.channels_last)
 
-                    # Warm-up with bfloat16
+                    # Warm-up with supported precision
                     with (
                         torch.inference_mode(),
-                        torch.autocast(device_type="cuda", dtype=torch.bfloat16),
+                        torch.autocast(device_type="cuda", dtype=cuda_dtype),
                     ):
                         _ = gpu_model(dummy_gpu)
                     torch.cuda.synchronize()
@@ -122,7 +144,7 @@ def run_calibration(
                     iters = 3
                     with (
                         torch.inference_mode(),
-                        torch.autocast(device_type="cuda", dtype=torch.bfloat16),
+                        torch.autocast(device_type="cuda", dtype=cuda_dtype),
                     ):
                         for _ in range(iters):
                             _ = gpu_model(dummy_gpu)

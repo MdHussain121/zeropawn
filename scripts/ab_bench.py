@@ -43,9 +43,6 @@ BASE_ARGS = [
 ]
 
 CHANGES = [
-    ("flush-s0", {}, {"flush-slack": "0"}),
-    ("flush-s1", {}, {"flush-slack": "1"}),
-    ("flush-s2", {}, {"flush-slack": "2"}),
     ("time-05", {"max-wait-ms": "1.5"}, {"max-wait-ms": "0.5"}),
     ("time-30", {"max-wait-ms": "1.5"}, {"max-wait-ms": "3.0"}),
 ]
@@ -81,29 +78,32 @@ def run_one(out_dir: Path, tag: str, extra: dict) -> dict:
         "tail": cp.stdout[-1500:] if cp.stdout else "",
         "stderr_tail": cp.stderr[-500:] if cp.stderr else "",
     }
-    try:
-        summ = json.loads((rundir / "selfplay_summary.json").read_text())
-        ts = summ["trial_summaries"][0]
-        rec["summary"] = {
-            k: ts.get(k)
-            for k in (
-                "sims_per_sec",
-                "avg_batch_size",
-                "inference_latency_ms",
-                "queue_wait_time_ms",
-                "gpu_util_pct",
-                "gpu_clock_mhz",
-                "power_w",
-                "temp_c",
-                "games_per_hour",
-                "positions_per_hour",
-                "free_ram_mb",
-            )
-        }
-        rows = list(__import__("csv").DictReader(open(rundir / "selfplay_trial_1.csv")))
-        rec["counted_rows"] = sum(1 for r in rows if r["phase"] == "counted")
-    except Exception as e:
-        rec["summary_error"] = str(e)
+    if cp.returncode != 0:
+        rec["summary_error"] = f"bench_selfplay failed with exit code {cp.returncode}: {cp.stderr.strip() if cp.stderr else ''}"
+    else:
+        try:
+            summ = json.loads((rundir / "selfplay_summary.json").read_text())
+            ts = summ["trial_summaries"][0]
+            rec["summary"] = {
+                k: ts.get(k)
+                for k in (
+                    "sims_per_sec",
+                    "avg_batch_size",
+                    "inference_latency_ms",
+                    "queue_wait_time_ms",
+                    "gpu_util_pct",
+                    "gpu_clock_mhz",
+                    "power_w",
+                    "temp_c",
+                    "games_per_hour",
+                    "positions_per_hour",
+                    "free_ram_mb",
+                )
+            }
+            rows = list(__import__("csv").DictReader(open(rundir / "selfplay_trial_1.csv")))
+            rec["counted_rows"] = sum(1 for r in rows if r["phase"] == "counted")
+        except Exception as e:
+            rec["summary_error"] = str(e)
     done_marker.write_text(json.dumps(rec, indent=1))
     return rec
 

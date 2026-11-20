@@ -37,6 +37,7 @@ from python.selfplay.replay_buffer import ReplayBuffer
 from python.selfplay.metrics import MetricsTracker, query_gpu_metrics, query_process_memory
 from python.train.train_rl import RLTrainer
 from python.cli.common import setup_logging
+from scripts.run_phase4_rl import pacing_target_step
 from python.common.progress import (
     Heartbeat,
     banner,
@@ -68,11 +69,13 @@ class SoakTestOrchestrator:
         log_dir: str = "runs/soak_test",
         checkpoint_path: str = "models/checkpoints_scaled/best_model.pt",
         human_data_dir: str = "data/dataset_scaled/train",
+        max_reuse_ratio: int = 8,
     ) -> None:
         self.max_hours = max_hours
         self.max_duration_sec = max_hours * 3600.0
         self.log_interval_sec = log_interval_sec
         self.num_concurrent_games = num_concurrent_games
+        self.max_reuse_ratio = max_reuse_ratio
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
         self.checkpoint_dir = Path(checkpoint_dir)
@@ -144,6 +147,7 @@ class SoakTestOrchestrator:
             resign_threshold=-0.9,
             consecutive_resign_moves=4,
             disable_resign_prob=0.10,
+            allow_resignation=True,
             position_sink=sink,
         )
 
@@ -327,6 +331,14 @@ class SoakTestOrchestrator:
                     emit_report(event_line("STOP", f"target {self.max_hours:.1f}h reached"))
                     break
 
+                # Pacing gate: avoid runaway training steps that starve self-play workers
+                target_max_step = pacing_target_step(
+                    self.buffer.total_added, self.trainer.batch_size, self.max_reuse_ratio
+                )
+                if self.trainer.step_num > target_max_step:
+                    time.sleep(0.02)
+                    continue
+
                 # Execute RL training step
                 train_metrics = self.trainer.train_step()
                 step = train_metrics["step"]
@@ -395,6 +407,12 @@ def main() -> None:
         help="Replay buffer capacity (default 500,000)",
     )
     parser.add_argument(
+        "--max-reuse-ratio",
+        type=int,
+        default=8,
+        help="Maximum sample reuse ratio for trainer pacing (default 8)",
+    )
+    parser.add_argument(
         "--test-verify",
         action="store_true",
         help="Run a quick 30-second verification of the soak logging pipeline",
@@ -408,6 +426,7 @@ def main() -> None:
             log_interval_sec=5.0,
             num_concurrent_games=8,
             buffer_capacity=10_000,
+            max_reuse_ratio=args.max_reuse_ratio,
         )
         orchestrator.run()
     else:
@@ -416,6 +435,7 @@ def main() -> None:
             log_interval_sec=args.interval_sec,
             num_concurrent_games=args.concurrent_games,
             buffer_capacity=args.buffer_capacity,
+            max_reuse_ratio=args.max_reuse_ratio,
         )
         orchestrator.run()
 

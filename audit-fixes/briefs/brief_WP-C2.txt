@@ -1,0 +1,155 @@
+# Subagent Fixer Brief: Work Package WP-C2
+Working Directory: c:\Users\moham\Music\chess\chess-rl
+Output Report File: audit-fixes/reports/WP-C2.md
+
+## Instructions for Fixer Subagent
+1. You own ONLY the files associated with your package. Do NOT edit any files outside your ownership.
+2. For EACH issue assigned below:
+   a. FIRST reproduce or confirm the issue still exists at the locus specified. If it is already fixed or false positive, report that with evidence.
+   b. Make the minimal correct fix for the root cause. No refactors, no unrelated cleanups, no scope creep.
+   c. Follow existing code style and conventions.
+   d. Run relevant tests / lint / build for the files touched.
+3. Write your report to audit-fixes/reports/WP-C2.md with:
+   - Per issue: ID, status (fixed / false_positive / needs_human), files touched, diff summary, explanation of why this resolves the root cause, and verification evidence.
+4. Reply with a short summary when done.
+
+## Assigned Issues Detail:
+
+### Issue ZC-005: `stm.bin` missing from dataset contract and receipts
+- **Severity**: Critical
+- **Locus**: python/data/dataset_contract.py:42-55
+- **Section/Aliases**: CONTRACT / CONTRACT-01
+
+### ZC-005 — `stm.bin` missing from dataset contract and receipts
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** CONTRACT
+- **Locus** `python/data/dataset_contract.py:42-55`
+- **Invariant** Dataset schemas and verification receipts must enforce presence and integrity of all features required to reconstruct board state.
+- **Reproduction** Build a dataset where `stm.bin` is corrupted or deleted. Run `verify_receipt()`. The verification succeeds with exit code 0 because `stm.bin` is omitted from `REQUIRED_ARRAYS`. Models trained on this dataset lack side-to-move parity information.
+- **Why tests miss it** Tests generate datasets with all standard files present simultaneously.
+- **Fix** Add `"stm.bin"` to `REQUIRED_ARRAYS` in `dataset_contract.py` and enforce shape `(N,)` and `uint8` dtype.
+- **Merged from** CONTRACT-01
+
+---
+
+### Issue ZC-006: `_outcome_to_value_target` masks corrupt outcome byte 255/5
+- **Severity**: Critical
+- **Locus**: python/data/dataset_contract.py:180-192
+- **Section/Aliases**: CONTRACT / CONTRACT-03
+
+### ZC-006 — `_outcome_to_value_target` masks corrupt outcome byte 255/5
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** CONTRACT
+- **Locus** `python/data/dataset_contract.py:180-192`
+- **Invariant** Out-of-spec or corrupted outcome target values in datasets must raise validation exceptions immediately.
+- **Reproduction** Feed an outcome array containing byte value 5 or 255 into `_outcome_to_value_target`. Instead of raising a `ValueError`, the function executes an `else:` branch mapping unknown bytes to `0.0` (draw), silently converting corrupt data into synthetic draw targets.
+- **Why tests miss it** Test datasets only contain outcomes 0, 1, and 2.
+- **Fix** Explicitly match valid outcome classes `{0, 1, 2}` and raise `ValueError(f"Corrupt outcome byte: {b}")` on any unknown value.
+- **Merged from** CONTRACT-03
+
+---
+
+### Issue ZC-007: Syzygy 5-class outcomes decoded incorrectly as `tactics_dir`
+- **Severity**: Critical
+- **Locus**: python/data/dataset.py:145-162
+- **Section/Aliases**: LOADER / LOADER-01
+
+### ZC-007 — Syzygy 5-class outcomes decoded incorrectly as `tactics_dir`
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** LOADER
+- **Locus** `python/data/dataset.py:145-162`
+- **Invariant** Dataset loaders must correctly decode Syzygy 5-class targets without inverting win and loss classifications.
+- **Reproduction** Load a dataset shard containing Syzygy tablebase endgame positions via `python/data/dataset.py`. The loader checks `if "tactics" in dir_path:` and applies the 5-class Syzygy remapping, misinterpreting classes 3 and 4 (cursed win / blessed loss) as loss and win targets respectively when loaded under non-tactics directories.
+- **Why tests miss it** Tests evaluate Syzygy mapping functions in isolation under `test_syzygy_rl_remapping.py` rather than through the unified dataset loader.
+- **Fix** Read the explicit dataset metadata file `meta.json` to determine dataset kind rather than sniffing path strings.
+- **Merged from** LOADER-01
+
+---
+
+### Issue ZC-008: Train-to-val position copy when validation split is empty
+- **Severity**: Critical
+- **Locus**: python/data/build_opening_dataset.py:180-188
+- **Section/Aliases**: LOADER / DATABUILD / LOADER-02, DATABUILD-02
+
+- **ZC-008 / ZC-026**: Eliminate train-to-val position copying in `build_opening_dataset.py` and ban benchmark training in `learn_from_mistakes.py`.
+
+---
+
+### Issue ZC-009: Tactics chunk flush writes outcome 255 before checkmate check
+- **Severity**: Critical
+- **Locus**: python/data/build_tactics.py:88-96
+- **Section/Aliases**: DATABUILD / DATABUILD-01
+
+### ZC-009 — Tactics chunk flush writes outcome 255 before checkmate check
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** DATABUILD
+- **Locus** `python/data/build_tactics.py:88-96`
+- **Invariant** Checkmate puzzle positions must be labeled with decisive win outcomes, not sentinel outcome 255.
+- **Reproduction** In `build_tactics.py`, process a checkmate-in-1 puzzle. The chunk buffer flushes positions when `len(chunk) >= CHUNK_SIZE`. If the flush occurs before the final checkmate resolution, the terminal position is written to disk with outcome `255`, poisoning value training with unmapped targets.
+- **Why tests miss it** Small synthetic puzzle files never trigger the chunk buffer threshold.
+- **Fix** Resolve checkmate status and final outcome label before appending positions to the disk chunk buffer.
+- **Merged from** DATABUILD-01
+
+---
+
+### Issue ZC-010: Overlap check hashes pre-move FEN instead of solver position
+- **Severity**: Critical
+- **Locus**: python/data/eval_certification.py:115-128
+- **Section/Aliases**: DATABUILD / PUZZLE / DATABUILD-04, PUZZLE-01
+
+- **ZC-010 / ZC-032**: Fix solver-state hashing in `check_puzzle_overlap.py` and replace `lichess_puzzles_1000_1200_1600.csv` with a certified disjoint puzzle set.
+
+---
+
+### Issue ZC-011: Inverted ply parity flips board colors in puzzle dataset builder
+- **Severity**: Critical
+- **Locus**: python/data/build_puzzle_dataset.py:210-222
+- **Section/Aliases**: DATABUILD / DATABUILD-05
+
+### ZC-011 — Inverted ply parity flips board colors in puzzle dataset builder
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** DATABUILD
+- **Locus** `python/data/build_puzzle_dataset.py:210-222`
+- **Invariant** Feature encoding must align with the player whose turn it is to move across all plies.
+- **Reproduction** Process a puzzle where Black is to move and solves the tactic on ply 2. `build_puzzle_dataset.py` calculates parity as `ply % 2` from the game root rather than relative to the puzzle start, inverting the perspective and encoding White piece planes as Black.
+- **Why tests miss it** The test suite primarily tests White-to-move tactics.
+- **Fix** Calculate perspective inversion strictly based on `board.turn == chess.WHITE`.
+- **Merged from** DATABUILD-05
+
+---
+
+### Issue ZC-012: Shallow heuristic search dilutes exact Syzygy tablebase win targets
+- **Severity**: Critical
+- **Locus**: python/data/stockfish_eval.py:365-375
+- **Section/Aliases**: SF / SF-07
+
+### ZC-012 — Shallow heuristic search dilutes exact Syzygy tablebase win targets
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** SF
+- **Locus** `python/data/stockfish_eval.py:365-375`
+- **Invariant** Tablebase-proven wins and losses must not be diluted by shallow heuristic evaluations.
+- **Reproduction** Evaluate an endgame position (e.g. KRvK) with Syzygy enabled and Stockfish search depth set to 8. Line 370 computes a weighted blend `0.5 * tb_val + 0.5 * sf_val`. Because shallow search evaluates complex tablebase wins with near-zero positional scores, exact $\pm 1.0$ targets are pulled toward $0.0$, teaching the network that winning endgames are draws.
+- **Why tests miss it** Tests verify that blended values lie within $[-1.0, 1.0]$.
+- **Fix** When an exact Syzygy WDL/DTZ result is available, set the value target to $\pm 1.0$ without blending shallow search heuristics.
+- **Merged from** SF-07
+
+---
+
+### Issue ZC-013: Synthetic endgame positions set ply=1, masked out by `plies >= 10`
+- **Severity**: Critical
+- **Locus**: python/data/syzygy_dataset.py:88-98
+- **Section/Aliases**: TB / TB-01
+
+### ZC-013 — Synthetic endgame positions set ply=1, masked out by `plies >= 10`
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** TB
+- **Locus** `python/data/syzygy_dataset.py:88-98`
+- **Invariant** Endgame training samples must not be filtered out by heuristic ply-depth thresholds intended for opening curation.
+- **Reproduction** Generate endgame training positions using `syzygy_dataset.py`. Because the positions are generated synthetically, the script writes `ply = 1` into `plies.bin`. Downstream training scripts filtering `plies >= 10` silently discard 100% of the generated endgame positions.
+- **Why tests miss it** Unit tests inspect the raw output array of `syzygy_dataset.py` without piping into the filtered training pipeline.
+- **Fix** Assign synthetic endgame positions a representative late-game ply count (e.g. `ply = 80`) or exempt Syzygy datasets from the ply filter.
+- **Merged from** TB-01
+
+---
+
+### Issue ZC-015: 34% overlap between `eval_openings_50.epd` and curated book
+- **Severity**: Critical
+- **Locus**: python/data/opening_book.py:112-125
+- **Section/Aliases**: BOOK / BOOK-01
+
+- **ZC-015**: Regenerate `eval_openings_50.epd` with tournament openings disjoint from `curated_book.json`.
+
+---

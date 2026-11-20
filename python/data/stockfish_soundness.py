@@ -32,12 +32,13 @@ DEFAULT_CACHE_PATH = Path("data/openings/stockfish_eval_cache.json")
 
 
 class StockfishSoundnessEvaluator:
-    """Evaluates opening candidate moves against the >= -0.30 pawn soundness criterion."""
+    """Evaluates opening candidate moves against allowable centipawn drop (ZC-065)."""
 
     def __init__(
         self,
         stockfish_path: Union[str, Path] = DEFAULT_STOCKFISH_PATH,
         soundness_threshold_cp: float = -30.0,
+        allowable_drop_cp: float = 50.0,
         nodes: int = 25000,
         threads: int = 2,
         hash_mb: int = 32,
@@ -45,6 +46,7 @@ class StockfishSoundnessEvaluator:
     ) -> None:
         self.stockfish_path = Path(stockfish_path)
         self.soundness_threshold_cp = soundness_threshold_cp
+        self.allowable_drop_cp = allowable_drop_cp
         self.nodes = nodes
         self.threads = threads
         self.hash_mb = hash_mb
@@ -78,7 +80,12 @@ class StockfishSoundnessEvaluator:
                 logger.warning("Failed to save Stockfish cache: %s", e)
 
     def _get_evaluator(self) -> StockfishEvaluator:
-        if self._evaluator is None:
+        if self._evaluator is None or not self._evaluator.is_alive():
+            if self._evaluator is not None:
+                try:
+                    self._evaluator.close()
+                except Exception:
+                    pass
             self._evaluator = StockfishEvaluator(
                 stockfish_path=self.stockfish_path,
                 threads=self.threads,
@@ -86,20 +93,76 @@ class StockfishSoundnessEvaluator:
             )
         return self._evaluator
 
+    def _evaluate_fen(
+        self,
+        fen: str,
+        nodes: int,
+        timeout: float = 15.0,
+    ) -> Tuple[Optional[float], Optional[int]]:
+        """Evaluate a FEN position with Stockfish; returns (cp, mate) from side-to-move perspective."""
+        evaluator = self._get_evaluator()
+        evaluator.flush_queue()
+        evaluator._send_cmd(f"position fen {fen}")
+        evaluator._send_cmd(f"go nodes {nodes}")
+
+        cp: Optional[float] = None
+        mate: Optional[int] = None
+        bestmove_received = False
+        start = time.monotonic()
+
+        while time.monotonic() - start < timeout:
+            if not evaluator.is_alive() and evaluator._line_queue.empty():
+                break
+            remaining = max(0.05, timeout - (time.monotonic() - start))
+            line_str = evaluator._readline(timeout=min(0.2, remaining))
+            if line_str is None:
+                if not evaluator.is_alive() and evaluator._line_queue.empty():
+                    break
+                continue
+            if "score cp" in line_str:
+                parts = line_str.split()
+                try:
+                    idx = parts.index("cp")
+                    cp = float(parts[idx + 1])
+                    mate = None
+                except (ValueError, IndexError):
+                    pass
+            elif "score mate" in line_str:
+                parts = line_str.split()
+                try:
+                    idx = parts.index("mate")
+                    mate = int(parts[idx + 1])
+                    cp = 10000.0 if mate > 0 else -10000.0
+                except (ValueError, IndexError):
+                    pass
+            if line_str.startswith("bestmove"):
+                bestmove_received = True
+                break
+
+        if not bestmove_received:
+            evaluator.recover_from_timeout()
+            return None, None
+
+        return cp, mate
+
     def evaluate_candidate_move(
         self,
         parent_board: chess.Board,
         move: chess.Move,
         nodes: Optional[int] = None,
         timeout: float = 15.0,
-    ) -> Tuple[Optional[float], Optional[int], bool]:
+        parent_eval_cp: Optional[float] = None,
+        retries: int = 1,
+    ) -> Tuple[Optional[float], Optional[int], Optional[bool]]:
         """Evaluate a candidate move from parent_board.
 
         Returns:
             (score_mover_cp, mate_dist_for_mover, is_sound)
             If Stockfish evaluation fails (timeout/crash/no bestmove),
-            score_mover_cp is None, mate_dist_for_mover is None, and
-            is_sound is False. Caching is skipped for failed evaluations.
+            returns (None, None, None) (ZC-066). Caching is skipped for failed evaluations.
+
+            Soundness is defined by centipawn drop relative to parent position:
+            parent_score - child_score <= allowable_drop_cp (ZC-065).
         """
         if move not in parent_board.legal_moves:
             raise ValueError(f"Move {move.uci()} is not legal in {parent_board.fen()}")
@@ -114,10 +177,26 @@ class StockfishSoundnessEvaluator:
             sound = entry["sound"]
             return cp, mate, sound
 
+        # Resolve parent position score for drop measurement (ZC-065)
+        if parent_eval_cp is None:
+            parent_cache_key = f"{parent_board.epd(en_passant='pawns')}_pos_{nodes_budget}"
+            if parent_cache_key in self.cache:
+                parent_eval_cp = self.cache[parent_cache_key]["cp"]
+            else:
+                p_cp, p_mate = None, None
+                for _ in range(retries + 1):
+                    p_cp, p_mate = self._evaluate_fen(parent_board.fen(), nodes=nodes_budget, timeout=timeout)
+                    if p_cp is not None or p_mate is not None:
+                        break
+                if p_cp is None and p_mate is None:
+                    # Failed parent evaluation -> return unknown (ZC-066)
+                    return None, None, None
+                parent_eval_cp = p_cp if p_cp is not None else (10000.0 if p_mate and p_mate > 0 else -10000.0)
+                self._cache_result(parent_cache_key, parent_eval_cp, p_mate, True)
+
         # Construct child board
         child = parent_board.copy(stack=False)
         child.push(move)
-        child_fen = child.fen()
 
         # If child board is checkmate, mover wins immediately!
         if child.is_checkmate():
@@ -130,49 +209,21 @@ class StockfishSoundnessEvaluator:
         if child.is_stalemate() or child.is_insufficient_material():
             cp = 0.0
             mate = None
-            sound = cp >= self.soundness_threshold_cp
+            drop = parent_eval_cp - cp
+            sound = drop <= self.allowable_drop_cp
             self._cache_result(cache_key, cp, mate, sound)
             return cp, mate, sound
 
-        # Query Stockfish on child position
-        evaluator = self._get_evaluator()
-        # Flush any stale output (e.g., leftover bestmove from timeout) before issuing new commands
-        evaluator.flush_queue()
-        evaluator._send_cmd(f"position fen {child_fen}")
-        evaluator._send_cmd(f"go nodes {nodes_budget}")
-
-        child_cp: Optional[float] = None
-        child_mate: Optional[int] = None
-        bestmove_received = False
-        start = time.monotonic()
-
-        while time.monotonic() - start < timeout:
-            line_str = evaluator._readline(timeout=max(0.1, timeout - (time.monotonic() - start)))
-            if line_str is None:
-                break
-            if "score cp" in line_str:
-                parts = line_str.split()
-                try:
-                    idx = parts.index("cp")
-                    child_cp = float(parts[idx + 1])
-                    child_mate = None
-                except (ValueError, IndexError):
-                    pass
-            elif "score mate" in line_str:
-                parts = line_str.split()
-                try:
-                    idx = parts.index("mate")
-                    child_mate = int(parts[idx + 1])
-                except (ValueError, IndexError):
-                    pass
-            if line_str.startswith("bestmove"):
-                bestmove_received = True
+        # Query Stockfish on child position with retry support (ZC-066)
+        child_cp, child_mate = None, None
+        for _ in range(retries + 1):
+            child_cp, child_mate = self._evaluate_fen(child.fen(), nodes=nodes_budget, timeout=timeout)
+            if child_cp is not None or child_mate is not None:
                 break
 
-        # If evaluation failed (timeout/crash/no bestmove), do NOT default to 0.0.
-        # Set failure flag, skip caching, and return a sound=False verdict.
-        if not bestmove_received:
-            return None, None, False
+        # If evaluation failed (timeout/crash/no bestmove), return unknown (ZC-066)
+        if child_cp is None and child_mate is None:
+            return None, None, None
 
         # Convert perspective: mover score is -child score!
         if child_mate is not None:
@@ -180,15 +231,13 @@ class StockfishSoundnessEvaluator:
             # If child has mate in -k, mover mates opponent: mover mate is +k!
             mate_for_mover = -child_mate
             score_mover_cp = 10000.0 if mate_for_mover > 0 else -10000.0
-            is_sound = score_mover_cp >= self.soundness_threshold_cp
         else:
-            if child_cp is None:
-                # Defensive: if no score line was received despite bestmove,
-                # treat as failure rather than defaulting to -0.0.
-                return None, None, False
             mate_for_mover = None
             score_mover_cp = -child_cp
-            is_sound = score_mover_cp >= self.soundness_threshold_cp
+
+        # Measure soundness against parent position evaluation drop (ZC-065)
+        eval_drop = parent_eval_cp - score_mover_cp
+        is_sound = eval_drop <= self.allowable_drop_cp
 
         self._cache_result(cache_key, score_mover_cp, mate_for_mover, is_sound)
         return score_mover_cp, mate_for_mover, is_sound
@@ -223,6 +272,20 @@ class StockfishSoundnessEvaluator:
             board = chess.Board(pos.fen)
             moves_to_eval = list(pos.moves.keys())[:max_moves_per_pos]
 
+            # Pre-evaluate parent board once for the position if any moves need evaluation
+            needs_eval = any(not pos.moves[u].stockfish_evaluated for u in moves_to_eval)
+            parent_eval_cp: Optional[float] = None
+            if needs_eval:
+                nodes_budget = nodes or self.nodes
+                parent_cache_key = f"{board.epd(en_passant='pawns')}_pos_{nodes_budget}"
+                if parent_cache_key in self.cache:
+                    parent_eval_cp = self.cache[parent_cache_key]["cp"]
+                else:
+                    p_cp, p_mate = self._evaluate_fen(board.fen(), nodes=nodes_budget)
+                    if p_cp is not None or p_mate is not None:
+                        parent_eval_cp = p_cp if p_cp is not None else (10000.0 if p_mate and p_mate > 0 else -10000.0)
+                        self._cache_result(parent_cache_key, parent_eval_cp, p_mate, True)
+
             for uci in moves_to_eval:
                 ev = pos.moves[uci]
                 if ev.stockfish_evaluated:
@@ -231,9 +294,16 @@ class StockfishSoundnessEvaluator:
                 try:
                     move = chess.Move.from_uci(uci)
                     if move in board.legal_moves:
-                        cp, mate, is_sound = self.evaluate_candidate_move(board, move, nodes=nodes)
+                        cp, mate, is_sound = self.evaluate_candidate_move(
+                            board, move, nodes=nodes, parent_eval_cp=parent_eval_cp
+                        )
+                        if is_sound is None:
+                            # Evaluation failed/timed out: leave pending, do NOT mark evaluated or rejected (ZC-066)
+                            logger.warning("Failed evaluation for move %s in %s; left pending", uci, pos.fen)
+                            continue
                         ev.stockfish_cp = cp
                         ev.stockfish_mate = mate
+                        ev.stockfish_sound = is_sound
                         ev.stockfish_evaluated = True
                         evaluated_moves += 1
                         if is_sound:

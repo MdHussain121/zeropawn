@@ -28,7 +28,7 @@ from python.hardware.detector import HardwareInfo, detect_hardware
 
 logger = logging.getLogger(__name__)
 
-PROFILE_SCHEMA_VERSION = 2
+PROFILE_SCHEMA_VERSION = 3
 
 
 @dataclasses.dataclass
@@ -56,6 +56,28 @@ class HardwareProfile:
     created_at: str
     hardware_summary: Dict[str, Any]
     workloads: Dict[str, Dict[str, Any]]
+    calibration_report: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    @property
+    def cpu_infer_latencies_ms(self) -> Dict[int, float]:
+        val = self.calibration_report.get("cpu_infer_latency_ms", 0.0)
+        return {1: val if val is not None else 0.0}
+
+    @property
+    def cpu_latencies_ms(self) -> Dict[int, float]:
+        return self.cpu_infer_latencies_ms
+
+    @property
+    def cpu_infer_latency_ms(self) -> Optional[float]:
+        return self.calibration_report.get("cpu_infer_latency_ms")
+
+    @property
+    def gpu_infer_latencies_ms(self) -> Dict[int, float]:
+        return self.calibration_report.get("gpu_infer_latency_ms", {})
+
+    @property
+    def gpu_infer_latency_ms(self) -> Dict[int, float]:
+        return self.gpu_infer_latencies_ms
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -68,6 +90,7 @@ class HardwareProfile:
             created_at=data["created_at"],
             hardware_summary=data["hardware_summary"],
             workloads=data["workloads"],
+            calibration_report=data.get("calibration_report", {}),
         )
 
 
@@ -157,7 +180,7 @@ def calibrate_and_create_profile(
             return cached
 
     logger.info("Running ZeroPawn hardware autotuning calibration (budget: %.1fs)...", budget_sec)
-    run_calibration(budget_sec=budget_sec)
+    report = run_calibration(budget_sec=budget_sec)
     fp = compute_hardware_fingerprint(hw)
 
     workloads: Dict[str, Dict[str, Any]] = {}
@@ -271,6 +294,7 @@ def calibrate_and_create_profile(
             "pytorch": hw.pytorch_version,
         },
         workloads=workloads,
+        calibration_report=report.to_dict(),
     )
     save_profile(profile, path=path)
     logger.info("Saved hardware autotuning profile %s", profile.fingerprint)

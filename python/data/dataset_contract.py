@@ -29,6 +29,7 @@ from python.constants import BOARD_SIZE, NUM_ACTIONS as NUM_ACTIONS, NUM_PLANES 
 # Schema of the binary split arrays (planes/moves/outcomes/game_ids/plies and
 # optional value/policy/dtz targets). Bump when the layout changes.
 SCHEMA_VERSION = "1.1"
+CURRENT_SCHEMA_VERSION = SCHEMA_VERSION
 
 # Version of the validation receipt format written by dataset_validation.py.
 RECEIPT_VERSION = "1.0"
@@ -54,6 +55,9 @@ PLANES_SHAPE = (NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
 # num_samples rows x MASK_PACKED_BYTES uint8 = the exact size of masks.bin.
 MASK_PACKED_BYTES: int = (NUM_ACTIONS + 7) // 8  # 4672 actions -> 584 bytes
 
+# Side-to-move sidecar (audit ZC-005): 1 byte uint8 per sample (1=white, 0=black).
+STM_BYTES_PER_SAMPLE: int = 1
+
 # Required array files for every split (the loader memory-maps all of these
 # unconditionally, so any loadable dataset must carry them).
 REQUIRED_ARRAYS: tuple[str, ...] = (
@@ -62,10 +66,16 @@ REQUIRED_ARRAYS: tuple[str, ...] = (
     "outcomes.bin",
     "game_ids.bin",
     "plies.bin",
+    "stm.bin",
 )
 
-# Optional arrays validated for exact size when present.
-OPTIONAL_ARRAYS: tuple[str, ...] = ("value_targets.bin", "policy_targets.bin", "dtz_targets.bin")
+# Optional arrays validated for exact size when present (includes schema-2 sidecars).
+OPTIONAL_ARRAYS: tuple[str, ...] = (
+    "value_targets.bin",
+    "policy_targets.bin",
+    "dtz_targets.bin",
+    "masks.bin",
+)
 
 # File that binds a build to its source and configuration (written by builders).
 BUILD_RECORD_NAME = "build_record.json"
@@ -392,3 +402,11 @@ def detect_git_commit() -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def verify_receipt(*args, **kwargs):
+    """Re-export of dataset_validation.verify_receipt for contract module consumers (ZC-057)."""
+    from python.data.dataset_validation import verify_receipt as _vr
+
+    return _vr(*args, **kwargs)
+

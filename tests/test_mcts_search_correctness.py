@@ -312,22 +312,36 @@ def test_s3_failed_advance_root_resets_retained_visits():
 
 def test_s4_legacy_search_batched_duplicate_nodes_receive_priors():
     """In search_batched, when two candidates in the same batch reach the same
-    cache key, the duplicate node must receive evaluated priors from the batch."""
+    cache key, the duplicate node must receive evaluated priors from the batch (ZC-141).
+
+    Uses non-uniform priors in raw_batch_eval (0.8 on favored action) and asserts
+    that node evaluations diverge from uniform prior initialization.
+    """
     cfg = _make_cfg(batch_size=8)
     m = zeropawn_cpp.MCTS(cfg)
     g = zeropawn_cpp.ChessGame()
-    eval_fn = _deterministic_eval(20, g.num_actions())
+    favored_action = g.legal_actions()[0]
 
-    # Raw batch evaluator
+    # Raw batch evaluator with non-uniform priors (ZC-141)
     def raw_batch_eval(planes):
         n = len(planes)
-        policies = np.ones((n, g.num_actions()), dtype=np.float32) / g.num_actions()
+        policies = np.full((n, g.num_actions()), 0.2 / (g.num_actions() - 1), dtype=np.float32)
+        policies[:, favored_action] = 0.8
         values = np.zeros(n, dtype=np.float32)
         return (policies, values)
 
     res = m.search_batched(g.clone(), 64, 8, raw_batch_eval)
     assert res.new_simulations == 64
-    assert res.best_action in g.legal_actions()
+    assert res.best_action == favored_action
+
+    # Assert priors diverged from uniform: favored action gets dominant visits
+    uniform_prob = 1.0 / len(g.legal_actions())
+    assert res.action_visits[favored_action] > 0.5
+    assert res.action_visits[favored_action] > 5.0 * uniform_prob
+
+
+# Alias for audit brief reference (ZC-141)
+test_s4_duplicate_frontier_leaf_evaluation = test_s4_legacy_search_batched_duplicate_nodes_receive_priors
 
 
 # ==============================================================================

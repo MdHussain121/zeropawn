@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import zstandard
+import chess
 
 from python.model.chess_net import ChessNet
 from python.constants import NUM_ACTIONS
@@ -51,6 +52,56 @@ except Exception:
     pass
 
 
+def load_benchmark_quarantine_ids(
+    benchmark_path: Optional[Union[str, Path]] = None,
+) -> set[str]:
+    """Load puzzle IDs to quarantine from all known benchmark files (ZC-026 / AUX-01).
+
+    Explicitly quarantines any puzzle present in eval_puzzles.csv,
+    certified_benchmark.csv, lichess_puzzles_1000_1200_1600.csv, or the specified
+    benchmark_path, ensuring benchmark evaluation suites are never contaminated.
+    """
+    exclude_ids: set[str] = set()
+    candidate_paths: list[Path] = []
+    if benchmark_path:
+        candidate_paths.append(Path(benchmark_path))
+    if DEFAULT_BENCHMARK_PATH:
+        candidate_paths.append(Path(DEFAULT_BENCHMARK_PATH))
+
+    benchmark_names = [
+        "eval_puzzles.csv",
+        "certified_benchmark.csv",
+        "lichess_puzzles_1000_1200_1600.csv",
+    ]
+    search_dirs = [
+        REPO_ROOT / "data" / "puzzles" if "REPO_ROOT" in globals() else Path("data/puzzles"),
+        REPO_ROOT / "data" if "REPO_ROOT" in globals() else Path("data"),
+        Path("data/puzzles"),
+        Path("data"),
+        Path("."),
+    ]
+    for d in search_dirs:
+        for name in benchmark_names:
+            p = (d / name).resolve()
+            if p not in candidate_paths:
+                candidate_paths.append(p)
+
+    for p in candidate_paths:
+        if p.exists() and p.is_file():
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    for row in csv.reader(f):
+                        if row and len(row) > 0 and row[0].strip() and row[0].strip() != "PuzzleId":
+                            pid = row[0].strip()
+                            if pid:
+                                exclude_ids.add(pid)
+                logger.info("Quarantined %d puzzle IDs from benchmark file %s", len(exclude_ids), p)
+            except Exception as exc:
+                logger.warning("Failed to load benchmark exclusions from %s: %s", p, exc)
+
+    return exclude_ids
+
+
 @dataclass
 class PuzzleItem:
     puzzle_id: str
@@ -76,29 +127,8 @@ def ensure_puzzle_dataset(
     path = Path(csv_path)
 
     # Load benchmark exclusions FIRST (before any early-return path) — fixes
-    # the bypass at audit §1.5, §6.4 where pre-existing CSVs skipped exclusion.
-    exclude_ids: set[str] = set()
-    if benchmark_path and Path(benchmark_path).exists():
-        bm_path = Path(benchmark_path).resolve()
-        try:
-            with open(bm_path, "r", encoding="utf-8") as f:
-                for row in csv.reader(f):
-                    if row and len(row) > 0 and row[0].strip() and row[0].strip() != "PuzzleId":
-                        pid = row[0].strip()
-                        if pid:
-                            exclude_ids.add(pid)
-            logger.info(
-                "Excluding %d benchmark puzzle IDs from %s to prevent leakage",
-                len(exclude_ids),
-                bm_path,
-            )
-        except Exception as exc:
-            logger.warning("Failed to load benchmark exclusions from %s: %s", bm_path, exc)
-    else:
-        logger.info(
-            "Benchmark file %s not found; no exclusions applied (check cwd vs repo root)",
-            benchmark_path,
-        )
+    # the bypass at audit §1.5, §6.4 where pre-existing CSVs skipped exclusion (ZC-026).
+    exclude_ids: set[str] = load_benchmark_quarantine_ids(benchmark_path)
 
     # Check existing file with exclusions applied
     if path.exists() and path.stat().st_size > 1000:
@@ -209,6 +239,7 @@ def load_puzzle_items(
     csv_path: Union[str, Path],
     limit: Optional[int] = None,
     expand_solver_plies: int = 0,
+    quarantine_benchmark: bool = True,
 ) -> list[PuzzleItem]:
     """Parse CSV puzzles into PuzzleItem dataclasses.
 
@@ -217,11 +248,15 @@ def load_puzzle_items(
     audit §9.1, P2). Each expanded sample uses moves[2*i+1] as the
     solution at ply 2*i+1 in the move sequence, replaying opponent
     responses in between.
+
+    Quarantines benchmark puzzles when quarantine_benchmark is True (ZC-026).
     """
     puzzles: list[PuzzleItem] = []
     path = Path(csv_path)
     if not path.exists():
         raise FileNotFoundError(f"Puzzle CSV not found at {csv_path}")
+
+    quarantine_ids = load_benchmark_quarantine_ids() if quarantine_benchmark else set()
 
     with open(path, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -229,7 +264,9 @@ def load_puzzle_items(
         for row in reader:
             if not row or len(row) < 3:
                 continue
-            pid = row[0]
+            pid = row[0].strip()
+            if pid in quarantine_ids:
+                continue
             fen = row[1]
             moves = row[2].split()
             if len(moves) < 2:
@@ -250,20 +287,38 @@ def load_puzzle_items(
                 )
             )
             # Expanded multi-ply samples (audit §9.1, P2): recover 2.13-2.72 positions/puzzle.
-            # Disabled by default (expand_solver_plies=0); approximate replay kept simple.
-            if expand_solver_plies > 0:
-                for extra_ply in range(1, min(expand_solver_plies + 1, (len(moves) - 1) // 2 + 1)):
-                    deeper_move = moves[min(2 * extra_ply, len(moves) - 1)]
-                    puzzles.append(
-                        PuzzleItem(
-                            puzzle_id=f"{pid}_ply{extra_ply}",
-                            fen=fen,
-                            opponent_move=opp_move,
-                            solution_move=deeper_move,
-                            rating=rating,
-                            theme=theme,
+            # Sequentially advance board state through moves to extract deeper solver positions (ZC-098).
+            if expand_solver_plies > 0 and len(moves) >= 4:
+                try:
+                    board = chess.Board(fen)
+                    board.push_uci(opp_move)
+                    board.push_uci(sol_move)
+                    for extra_ply in range(1, min(expand_solver_plies + 1, (len(moves) // 2))):
+                        opp_idx = 2 * extra_ply
+                        sol_idx = 2 * extra_ply + 1
+                        if sol_idx >= len(moves):
+                            break
+                        next_opp = moves[opp_idx]
+                        next_sol = moves[sol_idx]
+                        if chess.Move.from_uci(next_opp) not in board.legal_moves:
+                            break
+                        curr_fen = board.fen()
+                        board.push_uci(next_opp)
+                        if chess.Move.from_uci(next_sol) not in board.legal_moves:
+                            break
+                        puzzles.append(
+                            PuzzleItem(
+                                puzzle_id=f"{pid}_ply{extra_ply}",
+                                fen=curr_fen,
+                                opponent_move=next_opp,
+                                solution_move=next_sol,
+                                rating=rating,
+                                theme=theme,
+                            )
                         )
-                    )
+                        board.push_uci(next_sol)
+                except Exception:
+                    pass
             if limit and len(puzzles) >= limit:
                 break
     return puzzles
@@ -459,17 +514,24 @@ class MistakeLearner:
             if self.device == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     policy_logits, wdl_logits = self.model(planes_t, legal_mask=legal_mask_t)
-                    policy_loss = F.cross_entropy(policy_logits.float(), targets_t)
-                    value_loss_raw = F.cross_entropy(
-                        wdl_logits.float(), wdl_targets_t, ignore_index=-100
-                    )
-                    # Only apply value supervision when real outcomes are present (non-masked targets)
-                    # and weight > 0. Default weight is 0.0 (see audit §0, §5.3).
-                    value_loss = (
-                        (value_loss_raw * self.value_loss_weight)
-                        if self.value_loss_weight > 0.0
-                        else torch.tensor(0.0, device=policy_loss.device)
-                    )
+                    # Guard cross_entropy against all-masked (-100) targets returning tensor(nan) (ZC-027)
+                    valid_targets = (targets_t != -100).sum() > 0
+                    if valid_targets:
+                        policy_loss = F.cross_entropy(
+                            policy_logits.float(), targets_t, ignore_index=-100
+                        )
+                    else:
+                        policy_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+
+                    valid_wdl = (wdl_targets_t != -100).sum() > 0
+                    if valid_wdl and self.value_loss_weight > 0.0:
+                        value_loss_raw = F.cross_entropy(
+                            wdl_logits.float(), wdl_targets_t, ignore_index=-100
+                        )
+                        value_loss = value_loss_raw * self.value_loss_weight
+                    else:
+                        value_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+
                     total_loss = policy_loss + value_loss
                     # Parameter-space anchor: small L2 pull toward pre-training weights
                     # (audit §12 — value head / BN stats are not protected by data anchors alone)
@@ -482,13 +544,19 @@ class MistakeLearner:
                         total_loss += self.reference_anchor_weight * anchor_penalty
             else:
                 policy_logits, wdl_logits = self.model(planes_t, legal_mask=legal_mask_t)
-                policy_loss = F.cross_entropy(policy_logits, targets_t)
-                value_loss_raw = F.cross_entropy(wdl_logits, wdl_targets_t, ignore_index=-100)
-                value_loss = (
-                    (value_loss_raw * self.value_loss_weight)
-                    if self.value_loss_weight > 0.0
-                    else torch.tensor(0.0, device=policy_loss.device)
-                )
+                valid_targets = (targets_t != -100).sum() > 0
+                if valid_targets:
+                    policy_loss = F.cross_entropy(policy_logits, targets_t, ignore_index=-100)
+                else:
+                    policy_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+
+                valid_wdl = (wdl_targets_t != -100).sum() > 0
+                if valid_wdl and self.value_loss_weight > 0.0:
+                    value_loss_raw = F.cross_entropy(wdl_logits, wdl_targets_t, ignore_index=-100)
+                    value_loss = value_loss_raw * self.value_loss_weight
+                else:
+                    value_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+
                 total_loss = policy_loss + value_loss
                 if self.reference_anchor_weight > 0.0:
                     anchor_penalty = 0.0
@@ -520,6 +588,15 @@ class MistakeLearner:
         on_batch_train: Optional[Callable[[int, dict[str, float], int], None]] = None,
     ) -> dict[str, Any]:
         """Iterate through puzzles, identify mistakes live, train on them, and measure mastery."""
+        # Quarantine benchmark puzzles to prevent evaluation contamination (ZC-026)
+        quarantine_ids = load_benchmark_quarantine_ids()
+        clean_puzzles = [p for p in puzzles if p.puzzle_id not in quarantine_ids]
+        if len(clean_puzzles) < len(puzzles):
+            logger.warning(
+                "Quarantine filtered out %d benchmark puzzles from training pool",
+                len(puzzles) - len(clean_puzzles),
+            )
+        puzzles = clean_puzzles
         total_puzzles = len(puzzles)
         initial_solved = 0
         total_mistakes_mined = 0

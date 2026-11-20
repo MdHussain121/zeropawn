@@ -42,13 +42,21 @@ from python.cli.common import (
     resolve_device,
     setup_environment,
 )
-from python.data.dataset import BinaryChessDataset, SourceAwareCombinedDataset, seed_worker
+from python.data.dataset import (
+    BinaryChessDataset,
+    SourceAwareCombinedDataset,
+    seed_worker,
+    source_aware_collate_fn,
+)
+
+collate_opening_batch = source_aware_collate_fn
 from python.model.chess_net import ChessNet
 from python.train.train_supervised import (
     WarmupCosineScheduler,
     _atomic_torch_save,
     compute_accuracy_topk,
     compute_policy_entropy,
+    legal_masked_policy_loss,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,17 +90,28 @@ def train_opening_step(
     with autocast_context:
         policy_logits, wdl_logits = model(planes)
 
-        # Policy loss: soft-target CE when policy_target available, else hard-label CE with label smoothing
+        # Policy loss: soft-target CE when policy_target available, else legal-masked CE with label smoothing (ZC-017)
         if "policy_target" in batch and batch["policy_target"] is not None:
             policy_target = batch["policy_target"].to(device, non_blocking=True)
             log_policy = F.log_softmax(policy_logits, dim=-1)
             policy_loss = -(policy_target * log_policy).sum(dim=-1).mean()
         else:
-            policy_loss = F.cross_entropy(policy_logits, moves, label_smoothing=0.05)
+            legal_mask = batch.get("legal_mask")
+            if legal_mask is not None:
+                legal_mask = legal_mask.to(device, non_blocking=True)
+            policy_loss = legal_masked_policy_loss(
+                policy_logits, moves, legal_mask, label_smoothing=0.05
+            )
 
-        # WDL cross-entropy: apply WDL loss mask (ply >= 10 and value target non-zero) (DI-21)
+        # WDL cross-entropy: apply WDL loss mask (ply >= 10, genuine non-synthetic value targets) (ZC-016 / DI-21)
+        # Synthetic neutral priors ([0.3, 0.4, 0.3]) are masked to avoid corrupting value predictions on deep opening plies.
         log_wdl = F.log_softmax(wdl_logits, dim=-1)
-        val_mask = ((plies >= 10) & (value_targets.sum(dim=-1) > 0)).float()
+        is_synthetic_prior = torch.isclose(
+            value_targets,
+            torch.tensor([0.30, 0.40, 0.30], device=device, dtype=value_targets.dtype),
+            atol=1e-3,
+        ).all(dim=-1)
+        val_mask = ((plies >= 10) & (value_targets.sum(dim=-1) > 0) & (~is_synthetic_prior)).float()
         valid_count = val_mask.sum()
         if valid_count > 0:
             per_sample_wdl = -(value_targets * log_wdl).sum(dim=-1)
@@ -215,6 +234,7 @@ def train_opening_policy(
     allow_superseded_resume: bool = False,
     allow_resume_config_drift: bool = False,
     allow_missing_run_manifest: bool = False,
+    warm_start: bool = False,
 ) -> Dict[str, Any]:
     """Execute opening policy fine-tuning.
 
@@ -279,7 +299,7 @@ def train_opening_policy(
     provenance_warnings = [
         validate_resume_provenance(provenance, allow_superseded=allow_superseded_resume),
         require_manifest_for_resume_artifact(
-            provenance.path, allow_missing=allow_missing_run_manifest
+            provenance.path, allow_missing=(allow_missing_run_manifest or warm_start)
         ),
     ]
     resume_warning = "; ".join(w for w in provenance_warnings if w) or None
@@ -317,10 +337,12 @@ def train_opening_policy(
             allow_uncertified=allow_uncertified_data,
             consumer=f"opening-policy-trainer[{label}]",
         )
+        from python.common.artifacts import to_repo_relative
+
         try:
-            resolved_dir = str(Path(split_dir).resolve())
+            resolved_dir = to_repo_relative(Path(split_dir).resolve())
         except OSError:
-            resolved_dir = str(split_dir)
+            resolved_dir = to_repo_relative(split_dir)
         dataset_identity[label] = {
             "data_dir": resolved_dir,
             "certified": bool(gate.certified),
@@ -413,6 +435,7 @@ def train_opening_policy(
             generator=loader_generator,
             worker_init_fn=seed_worker,
             drop_last=False,
+            collate_fn=source_aware_collate_fn,
         )
     else:
         op_train_loader = DataLoader(
@@ -422,6 +445,7 @@ def train_opening_policy(
             generator=loader_generator,
             worker_init_fn=seed_worker,
             drop_last=False,
+            collate_fn=source_aware_collate_fn,
         )
 
     if isinstance(op_val_ds, SourceAwareCombinedDataset):
@@ -433,9 +457,12 @@ def train_opening_policy(
             sampler=op_val_ds.get_sampler(
                 num_samples=total_val_samples, generator=val_sampler_generator
             ),
+            collate_fn=source_aware_collate_fn,
         )
     else:
-        op_val_loader = DataLoader(op_val_ds, batch_size=batch_size, shuffle=False)
+        op_val_loader = DataLoader(
+            op_val_ds, batch_size=batch_size, shuffle=False, collate_fn=source_aware_collate_fn
+        )
 
     # General dataset if mixed training enabled
     gen_train_loader = None
@@ -450,9 +477,14 @@ def train_opening_policy(
             generator=loader_generator,
             worker_init_fn=seed_worker,
             drop_last=True,
+            collate_fn=source_aware_collate_fn,
         )
         gen_iter = iter(gen_train_loader)
         logger.info("Mixed training active: %d general samples loaded", len(gen_train_ds))
+
+    # Determine real architecture from loaded model (ZC-100)
+    actual_blocks = getattr(model, "num_blocks", num_blocks)
+    actual_filters = getattr(model, "num_filters", num_filters)
 
     # SA3-03 step 3: resuming from a previous opening-policy run's artifact
     # must match that run's manifest (dataset identity, architecture,
@@ -468,25 +500,33 @@ def train_opening_policy(
         "lr": lr,
         "mixing_ratio_opening": mixing_ratio_opening,
         "max_steps": max_steps,
-        "num_blocks": num_blocks,
-        "num_filters": num_filters,
+        "num_blocks": actual_blocks,
+        "num_filters": actual_filters,
+        "arch_blocks": actual_blocks,
+        "arch_filters": actual_filters,
         "seed": seed,
         "device_name": device_name,
         "allow_uncertified_data": allow_uncertified_data,
     }
     previous_manifest = read_run_manifest(provenance.path.parent)
     if previous_manifest is not None:
-        manifest_warning = validate_manifest_for_resume(
-            previous_manifest,
-            manifest_dir=provenance.path.parent,
-            dataset_identity=dataset_identity,
-            config=config_record,
-            resume_provenance=provenance,
-            allow_config_drift=allow_resume_config_drift,
-            allow_superseded=allow_superseded_resume,
-        )
-        if manifest_warning:
-            logger.warning("%s", manifest_warning)
+        if not warm_start:
+            manifest_warning = validate_manifest_for_resume(
+                previous_manifest,
+                manifest_dir=provenance.path.parent,
+                dataset_identity=dataset_identity,
+                config=config_record,
+                resume_provenance=provenance,
+                allow_config_drift=allow_resume_config_drift,
+                allow_superseded=allow_superseded_resume,
+            )
+            if manifest_warning:
+                logger.warning("%s", manifest_warning)
+        else:
+            logger.info(
+                "[WARM-START] Warm-start from %s: manifest equality check skipped (ZC-101).",
+                provenance.path,
+            )
 
     # SA3-03 step 4: persist the run manifest (status "running"). Written only
     # after every validation gate passed, so an invalid resume never rotates
@@ -588,8 +628,10 @@ def train_opening_policy(
             "step": step,
             "val_loss": val_res["val_policy_loss"],
             "val_top1": val_res["val_top1"],
-            "num_blocks": num_blocks,
-            "num_filters": num_filters,
+            "num_blocks": actual_blocks,
+            "num_filters": actual_filters,
+            "arch_blocks": actual_blocks,
+            "arch_filters": actual_filters,
         }
         _atomic_torch_save(ckpt_state, output_dir / f"checkpoint_epoch_{epoch}.pt")
 
@@ -614,8 +656,10 @@ def train_opening_policy(
             "model": model.state_dict(),
             "step": step,
             "best_val_loss": best_val_loss,
-            "num_blocks": num_blocks,
-            "num_filters": num_filters,
+            "num_blocks": actual_blocks,
+            "num_filters": actual_filters,
+            "arch_blocks": actual_blocks,
+            "arch_filters": actual_filters,
         },
         final_path,
     )

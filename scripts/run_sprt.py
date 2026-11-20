@@ -117,6 +117,7 @@ def capped_sensitivity(
     elo1: float = 30.0,
     alpha: float = 0.05,
     beta: float = 0.05,
+    variance: str = "fixed",
 ) -> dict:
     """Sensitivity of the SPRT decision to the capped-game scoring policy (S5-05).
 
@@ -134,12 +135,14 @@ def capped_sensitivity(
     losses = counts["losses"]
     capped = counts["capped_games"]
 
-    primary = compute_sprt_llr(wins, draws, losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta)
+    primary = compute_sprt_llr(
+        wins, draws, losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta, variance=variance
+    )
     as_draw = compute_sprt_llr(
-        wins, draws + capped, losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta
+        wins, draws + capped, losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta, variance=variance
     )
     as_loss = compute_sprt_llr(
-        wins, draws, losses + capped, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta
+        wins, draws, losses + capped, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta, variance=variance
     )
 
     cm_wins, cm_draws, cm_losses = wins, draws, losses
@@ -153,7 +156,14 @@ def capped_sensitivity(
             else:
                 cm_draws += 1
     by_material = compute_sprt_llr(
-        cm_wins, cm_draws, cm_losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta
+        cm_wins,
+        cm_draws,
+        cm_losses,
+        elo0=elo0,
+        elo1=elo1,
+        alpha=alpha,
+        beta=beta,
+        variance=variance,
     )
 
     return {
@@ -240,6 +250,7 @@ class SprtMatchRunner:
         sims: int = 200,
         workers: int = 8,
         cap_policy: str = "exclude",
+        sprt_variance: str = "empirical",
     ):
         if cap_policy not in VALID_CAP_POLICIES:
             raise ValueError(
@@ -249,6 +260,7 @@ class SprtMatchRunner:
         self.sims = sims
         self.workers = workers
         self.cap_policy = cap_policy
+        self.sprt_variance = sprt_variance
         self.candidate_checkpoint = candidate_checkpoint
         self.base_checkpoint = base_checkpoint
 
@@ -457,7 +469,7 @@ class SprtMatchRunner:
         cand_cfg: dict[str, float],
         base_cfg: dict[str, float],
         outdir: Path,
-        max_games: int = 200,
+        max_games: int = 1000,
         elo0: float = 0.0,
         elo1: float = 30.0,
     ) -> dict[str, Any]:
@@ -465,6 +477,7 @@ class SprtMatchRunner:
         state_file = outdir / f"{name}_state.json"
         pgn_file = outdir / f"{name}.pgn"
         cap_policy = getattr(self, "cap_policy", "exclude")
+        variance_mode = getattr(self, "sprt_variance", "empirical")
 
         games_played: list[dict[str, Any]] = []
         if state_file.exists():
@@ -486,7 +499,9 @@ class SprtMatchRunner:
 
         counts = _tally()
         cand_wins, cand_draws, cand_losses = counts["wins"], counts["draws"], counts["losses"]
-        sprt = compute_sprt_llr(cand_wins, cand_draws, cand_losses, elo0=elo0, elo1=elo1)
+        sprt = compute_sprt_llr(
+            cand_wins, cand_draws, cand_losses, elo0=elo0, elo1=elo1, variance=variance_mode
+        )
 
         if len(games_played) >= max_games or sprt["decision"] != "CONTINUE":
             final_status = sprt["decision"] if sprt["decision"] != "CONTINUE" else "INCONCLUSIVE"
@@ -504,7 +519,9 @@ class SprtMatchRunner:
                 "capped_candidate_white": counts["capped_candidate_white"],
                 "capped_candidate_black": counts["capped_candidate_black"],
                 "uncounted_games": counts["uncounted_games"],
-                "capped_sensitivity": capped_sensitivity(games_played, elo0=elo0, elo1=elo1),
+                "capped_sensitivity": capped_sensitivity(
+                    games_played, elo0=elo0, elo1=elo1, variance=variance_mode
+                ),
                 "pgn_path": str(pgn_file),
             }
 
@@ -596,7 +613,9 @@ class SprtMatchRunner:
 
             counts = _tally()
             cand_wins, cand_draws, cand_losses = counts["wins"], counts["draws"], counts["losses"]
-            sprt = compute_sprt_llr(cand_wins, cand_draws, cand_losses, elo0=elo0, elo1=elo1)
+            sprt = compute_sprt_llr(
+                cand_wins, cand_draws, cand_losses, elo0=elo0, elo1=elo1, variance=variance_mode
+            )
             elo_str = f"{sprt['elo_diff']:+.1f}" if sprt["elo_diff"] is not None else "N/A"
             lo_str = f"{sprt['elo_lo']:+.1f}" if sprt["elo_lo"] is not None else "N/A"
             hi_str = f"{sprt['elo_hi']:+.1f}" if sprt["elo_hi"] is not None else "N/A"
@@ -641,8 +660,14 @@ class SprtMatchRunner:
                 )
 
             if sprt["decision"] != "CONTINUE":
+                lb_str = (
+                    f"{sprt['conservative_lower_bound']:+.1f}"
+                    if sprt.get("conservative_lower_bound") is not None
+                    else "N/A"
+                )
                 print(
-                    f"--> SPRT STOP for {name}: {sprt['decision']} at {sprt['n']} games!",
+                    f"--> SPRT STOP for {name}: {sprt['decision']} at {sprt['n']} games! "
+                    f"(sample Elo {elo_str} unadjusted for early stopping; conservative lower bound: {lb_str})",
                     flush=True,
                 )
                 break
@@ -704,7 +729,13 @@ def main() -> int:
     parser.add_argument(
         "--base-checkpoint", default=None, help="Base weights (default: same as candidate)"
     )
-    parser.add_argument("--max-games", type=int, default=200)
+    parser.add_argument("--max-games", type=int, default=1000)
+    parser.add_argument(
+        "--sprt-variance",
+        choices=["empirical", "fixed"],
+        default="empirical",
+        help="SPRT score variance model: 'empirical' (default, uses empirical score variance reflecting true draw rate, ZC-030) or 'fixed' (legacy conservative sigma^2=0.25)",
+    )
     parser.add_argument("--sims", type=int, default=200)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument(
@@ -728,8 +759,14 @@ def main() -> int:
     except Exception:
         default_ckpt = "models/checkpoints_scaled/best_model.pt"
 
-    base_ckpt = args.base_checkpoint or args.candidate_checkpoint or default_ckpt
-    cand_ckpt = args.candidate_checkpoint or base_ckpt
+    base_ckpt = args.base_checkpoint or default_ckpt
+    cand_ckpt = args.candidate_checkpoint or default_ckpt
+
+    if Path(base_ckpt).resolve() == Path(cand_ckpt).resolve() and not args.base_checkpoint and args.candidate_checkpoint:
+        raise ValueError(
+            f"Candidate checkpoint '{cand_ckpt}' cannot be evaluated against itself (ZC-104). "
+            f"Pass an independent --base-checkpoint or ensure the designated registry baseline differs."
+        )
 
     runner = SprtMatchRunner(
         candidate_checkpoint=cand_ckpt,
@@ -737,6 +774,7 @@ def main() -> int:
         sims=args.sims,
         workers=args.workers,
         cap_policy=args.cap_policy,
+        sprt_variance=args.sprt_variance,
     )
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)

@@ -23,6 +23,7 @@ import logging
 from pathlib import Path
 from contextlib import nullcontext
 import queue
+import random
 import subprocess
 import sys
 import threading
@@ -545,25 +546,46 @@ class StockfishPlayer:
         self.elo = elo
 
     def send(self, cmd: str) -> None:
-        if self.proc and self.proc.stdin:
+        if self.proc is None or self.proc.poll() is not None:
+            code = self.proc.poll() if self.proc else "None"
+            raise RuntimeError(
+                f"Stockfish subprocess is not running or terminated unexpectedly (exit code {code})"
+            )
+        if self.proc.stdin:
             try:
                 self.proc.stdin.write(f"{cmd}\n")
                 self.proc.stdin.flush()
-            except (OSError, BrokenPipeError):
-                logger.warning("Failed to send command %r to Stockfish", cmd)
+            except (OSError, BrokenPipeError) as e:
+                logger.error("Failed to send command %r to Stockfish: %s", cmd, e)
+                raise RuntimeError(f"Stockfish subprocess communication failure: {e}") from e
 
     def readline(self, timeout: float = 10.0) -> str:
-        if not self.proc:
-            return ""
+        if not self.proc or self.proc.poll() is not None:
+            code = self.proc.poll() if self.proc else "None"
+            raise RuntimeError(
+                f"Stockfish subprocess terminated unexpectedly (exit code {code})"
+            )
         try:
             item = self._line_queue.get(timeout=timeout)
-            return item if item is not None else ""
+            if item is None:
+                code = self.proc.poll()
+                raise RuntimeError(
+                    f"Stockfish subprocess closed stdout unexpectedly (exit code {code})"
+                )
+            return item
         except queue.Empty:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"Stockfish subprocess terminated unexpectedly (exit code {self.proc.returncode})"
+                )
             logger.warning("Stockfish readline timed out after %.1fs", timeout)
             return ""
 
     def get_move(self, fen: str) -> str:
         """Query Stockfish for best move from FEN with fixed node limit."""
+        if self.proc is None or self.proc.poll() is not None:
+            code = self.proc.poll() if self.proc else "None"
+            raise RuntimeError(f"Stockfish subprocess is not running (exit code {code})")
         self.send(f"position fen {fen}")
         self.send(f"go nodes {self.nodes}")
 
@@ -583,7 +605,12 @@ class StockfishPlayer:
     def close(self) -> None:
         if self.proc:
             try:
-                self.send("quit")
+                if self.proc.poll() is None and self.proc.stdin:
+                    try:
+                        self.proc.stdin.write("quit\n")
+                        self.proc.stdin.flush()
+                    except (OSError, BrokenPipeError):
+                        pass
                 self.proc.wait(timeout=2)
             except (subprocess.TimeoutExpired, OSError) as e:
                 logger.debug("Stockfish quit failed or timed out: %s; killing", e)
@@ -621,6 +648,7 @@ class MatchWorkerContext:
         mcts_cfg.reuse_tree = reuse_tree
         mcts_cfg.batch_size = max(1, int(batch_size))
         self.mcts = zeropawn_cpp.MCTS(mcts_cfg)
+        self.rng = random.Random(seed)
 
     def close(self) -> None:
         self.stockfish.close()
@@ -868,6 +896,7 @@ class MatchRunner:
         ctx.mcts.clear()
         if game_seed is not None:
             ctx.mcts.set_seed(game_seed)
+        game_rng = random.Random(game_seed) if game_seed is not None else getattr(ctx, "rng", None)
         moves: list[str] = []
         last_engine_action: Optional[int] = None
         book_moves_count = 0
@@ -919,12 +948,19 @@ class MatchRunner:
             if game.is_game_over():
                 break
 
-            # Adjudication: 50-move countdown reaches >= 60 plies (30 full moves no progress)
-            if game.half_move_clock() >= 60:
+            # 50-move rule: 100 plies (50 full moves) without capture or pawn move is a genuine draw.
+            # Countdown truncation at 60 plies is an artificial match limit, marked inconclusive (ZC-103).
+            if game.half_move_clock() >= 100:
                 return _finish(
                     "1/2-1/2",
-                    reason="fifty_move_countdown",
+                    reason="fifty_move_rule",
                     outcome_class="genuine_draw",
+                )
+            elif game.half_move_clock() >= 60:
+                return _finish(
+                    "inconclusive",
+                    reason="fifty_move_countdown",
+                    outcome_class="capped",
                 )
 
             # NOTE: ChessGame.side_to_move() returns bool (True = White to move).
@@ -942,7 +978,7 @@ class MatchRunner:
                         import chess
 
                         py_board = chess.Board(game.get_fen())
-                        book_move = book.get_move(py_board)
+                        book_move = book.get_move(py_board, rng=game_rng)
                     except Exception:
                         book_move = None
 
@@ -971,34 +1007,31 @@ class MatchRunner:
                     root_val = res.root_value
                     last_engine_action = res.best_action
 
-                # Adjudication checks based on root value (engine-relative value:
-                # negative = engine losing, positive = engine winning). Returns
-                # are BOARD-relative: map the engine outcome to White/Black.
-                # Audit F-04: only enabled if explicitly configured.
+                # Adjudication checks based on root value. Convert to absolute White perspective (ZC-106)
+                # to prevent evaluation flipping sign every half-move and blocking adjudication.
                 if getattr(self, "enable_value_adjudication", False):
-                    if root_val < -0.92:
-                        consecutive_hopeless += 1
-                        if consecutive_hopeless >= 4:
-                            # Engine forfeits: engine loses board-relatively.
+                    val_white = root_val if white_to_move else -root_val
+                    if val_white > 0.92:
+                        consecutive_winning += 1
+                        consecutive_hopeless = 0
+                        if consecutive_winning >= 4:
                             return _finish(
-                                "0-1" if engine_is_white else "1-0",
-                                reason="value_cutoff_loss",
+                                "1-0",
+                                reason="value_cutoff_win" if engine_is_white else "value_cutoff_loss",
                                 outcome_class="decisive",
                             )
-                    else:
-                        consecutive_hopeless = 0
-
-                    if root_val > 0.92:
-                        consecutive_winning += 1
-                        if consecutive_winning >= 4:
-                            # Engine adjudicated winner board-relatively.
+                    elif val_white < -0.92:
+                        consecutive_hopeless += 1
+                        consecutive_winning = 0
+                        if consecutive_hopeless >= 4:
                             return _finish(
-                                "1-0" if engine_is_white else "0-1",
-                                reason="value_cutoff_win",
+                                "0-1",
+                                reason="value_cutoff_loss" if engine_is_white else "value_cutoff_win",
                                 outcome_class="decisive",
                             )
                     else:
                         consecutive_winning = 0
+                        consecutive_hopeless = 0
             else:
                 move_uci = ctx.stockfish.get_move(game.get_fen())
                 if (
@@ -1022,6 +1055,12 @@ class MatchRunner:
                 # Side to move forfeits (illegal/missing move): loser is the
                 # mover, board-relatively (True = White to move = White loses).
                 mover_is_white = bool(game.side_to_move())
+                
+                # Check if subprocess is still alive to distinguish from communication failure
+                sf_proc = getattr(ctx.stockfish, "proc", None)
+                if sf_proc is not None and sf_proc.poll() is not None:
+                     raise RuntimeError(f"Stockfish subprocess terminated unexpectedly (exit code {sf_proc.returncode})")
+
                 reason = "forfeit_illegal_move" if move_uci else "forfeit_timeout"
                 return _finish(
                     "0-1" if mover_is_white else "1-0",
@@ -1043,13 +1082,13 @@ class MatchRunner:
                 outcome_class="decisive",
             )
         elif plies >= max_plies:
-            # Audit F-01: Maximum ply cap reached without a decisive or rule-based draw outcome.
-            # Must not be treated as a genuine chess draw by default.
+            # Audit F-01 / ZC-103: Maximum ply cap reached without a decisive or rule-based draw outcome.
+            # Must not be treated as a genuine chess draw by default; marked inconclusive and excluded from Elo.
             cap_pol = getattr(self, "cap_policy", "exclude")
             if cap_pol == "draw":
                 return _finish("1/2-1/2", reason="max_plies_cap", outcome_class="capped")
             else:
-                return _finish("*", reason="max_plies_cap", outcome_class="capped")
+                return _finish("inconclusive", reason="max_plies_cap", outcome_class="capped")
         else:
             return _finish("1/2-1/2", reason="rule_draw", outcome_class="genuine_draw")
 
@@ -1243,16 +1282,42 @@ class MatchRunner:
             for ctx in contexts:
                 ctx.close()
 
-        # Outcome classification & statistical integrity (Audit F-01, F-03, F-16)
+        # Outcome classification & statistical integrity (Audit F-01, F-03, F-16, ZC-029)
         # Shared record classifier (S5-05): one implementation for the match
         # runner and the SPRT harness (scripts/run_sprt.py).
         counts = classify_game_records(games)
-        decisive_wins = counts["decisive_wins"]
-        decisive_losses = counts["decisive_losses"]
-        genuine_draws = counts["genuine_draws"]
         capped_games = counts["capped_games"]
-        forfeit_wins = counts["forfeit_wins"]
-        forfeit_losses = counts["forfeit_losses"]
+
+        # ZC-029: Discard uncompleted / asymmetric opening pairs from primary scoring
+        # so an opening with one capped game does not score asymmetrically.
+        pairs_by_idx: dict[Any, list[dict]] = {}
+        for g in games:
+            idx = g.get("opening_idx")
+            if idx is not None:
+                pairs_by_idx.setdefault(idx, []).append(g)
+
+        scored_games: list[dict] = []
+        for g in games:
+            idx = g.get("opening_idx")
+            if idx is None:
+                scored_games.append(g)
+            else:
+                pair = pairs_by_idx[idx]
+                if len(pair) == 2:
+                    w_games = [pg for pg in pair if pg.get("engine_is_white")]
+                    b_games = [pg for pg in pair if not pg.get("engine_is_white")]
+                    if len(w_games) == 1 and len(b_games) == 1:
+                        w_cls = classify_game_record(w_games[0])
+                        b_cls = classify_game_record(b_games[0])
+                        if w_cls not in ("capped", "uncounted") and b_cls not in ("capped", "uncounted"):
+                            scored_games.append(g)
+
+        scored_counts = classify_game_records(scored_games)
+        decisive_wins = scored_counts["decisive_wins"]
+        decisive_losses = scored_counts["decisive_losses"]
+        genuine_draws = scored_counts["genuine_draws"]
+        forfeit_wins = scored_counts["forfeit_wins"]
+        forfeit_losses = scored_counts["forfeit_losses"]
 
         engine_wins = decisive_wins + forfeit_wins
         engine_losses = decisive_losses + forfeit_losses
@@ -1289,6 +1354,11 @@ class MatchRunner:
                 if idx not in pairs_dict:
                     pairs_dict[idx] = {}
                 pairs_dict[idx]["white" if eng_white else "black"] = s
+            else:
+                # Pair contains capped or incomplete game; discard the whole pair
+                if idx in pairs_dict:
+                    del pairs_dict[idx]
+                pairs_dict[idx] = None
 
         valid_pairs = [
             (p["white"], p["black"]) for p in pairs_dict.values() if "white" in p and "black" in p
@@ -1345,6 +1415,8 @@ class MatchRunner:
             "elo_diff": primary_elo_res["elo_diff"],
             "elo_lo": primary_elo_res["lo"],
             "elo_hi": primary_elo_res["hi"],
+            "elo_ci": (primary_elo_res["lo"], primary_elo_res["hi"]),
+            "elo_ci_95": (primary_elo_res["lo"], primary_elo_res["hi"]),
             "search_mode": self.search_mode,
             "seed": self.seed,
             "stockfish_elo": self.stockfish_elo,

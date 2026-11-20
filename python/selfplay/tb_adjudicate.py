@@ -90,6 +90,20 @@ class TablebaseAdjudicator:
                     logger.debug("Error closing tablebase: %s", e)
                 self.tablebase = None
 
+    def has_dtz(self) -> bool:
+        """Return True only if genuine DTZ (.rtbz) table files are loaded (ZC-070)."""
+        if self.tablebase is None:
+            return False
+        # python-chess Tablebase exposes the public attribute `dtz`
+        dtz_tables = getattr(self.tablebase, "dtz", None)
+        if dtz_tables is None:
+            dtz_tables = getattr(self.tablebase, "_dtz", None)
+        if dtz_tables is None:
+            return False
+        if isinstance(dtz_tables, (dict, list, set)):
+            return len(dtz_tables) > 0
+        return bool(dtz_tables)
+
     def __enter__(self) -> "TablebaseAdjudicator":
         return self
 
@@ -230,7 +244,7 @@ class TablebaseAdjudicator:
                 self.probes_total += 1
                 halfmove_clock = board.halfmove_clock
 
-                # Rule-50 safeguard (SY-01):
+                # Rule-50 safeguard (SY-01, ZC-070):
                 # Decisive adjudication (+1/-1) is strictly valid when halfmove_clock == 0.
                 # If halfmove_clock > 0, decisive outcome cannot be guaranteed before the 50-move limit
                 # without DTZ tables. Ineligible decisive positions return None (do not fabricate draw).
@@ -238,6 +252,40 @@ class TablebaseAdjudicator:
                     if halfmove_clock == 0:
                         outcome = 1 if raw_wdl == 2 else -1
                         self.probes_decisive += 1
+                    elif self.has_dtz():
+                        try:
+                            raw_dtz = self.tablebase.probe_dtz(board)
+                            if raw_dtz is not None and halfmove_clock + abs(raw_dtz) <= 100:
+                                outcome = 1 if raw_wdl == 2 else -1
+                                self.probes_decisive += 1
+                            else:
+                                self.probes_halfmove_ineligible += 1
+                                t_probe = time.perf_counter() - t_probe_start
+                                self.total_probe_time_sec += t_probe
+                                return None, {
+                                    "qualified": True,
+                                    "piece_count": pc,
+                                    "raw_wdl": raw_wdl,
+                                    "halfmove_ineligible": True,
+                                    "halfmove_clock": halfmove_clock,
+                                    "filter_time_us": t_filter * 1e6,
+                                    "probe_time_us": t_probe * 1e6,
+                                    "lock_wait_us": lock_wait * 1e6,
+                                }
+                        except (KeyError, chess.syzygy.MissingTableError):
+                            self.probes_halfmove_ineligible += 1
+                            t_probe = time.perf_counter() - t_probe_start
+                            self.total_probe_time_sec += t_probe
+                            return None, {
+                                "qualified": True,
+                                "piece_count": pc,
+                                "raw_wdl": raw_wdl,
+                                "halfmove_ineligible": True,
+                                "halfmove_clock": halfmove_clock,
+                                "filter_time_us": t_filter * 1e6,
+                                "probe_time_us": t_probe * 1e6,
+                                "lock_wait_us": lock_wait * 1e6,
+                            }
                     else:
                         self.probes_halfmove_ineligible += 1
                         t_probe = time.perf_counter() - t_probe_start
@@ -318,3 +366,42 @@ class TablebaseAdjudicator:
             "avg_lock_wait_us": avg_lock_wait_us,
             "total_lock_wait_sec": self.total_lock_wait_sec,
         }
+
+    def probe_optimal_move(self, fen: str, cpp_game: Any = None) -> Optional[int]:
+        """Probe tablebase for an optimal move action index.
+
+        Returns action index if an optimal tablebase move is available and successfully encoded.
+        If tablebase probing or move action encoding encounters an error, returns None so callers
+        fall back to standard MCTS search (ZC-072).
+        """
+        if self.tablebase is None:
+            return None
+        try:
+            board = chess.Board(fen)
+            if not board.is_valid():
+                return None
+            best_move = None
+            best_score = -999
+            for m in board.legal_moves:
+                board.push(m)
+                try:
+                    wdl = -self.tablebase.probe_wdl(board)
+                    if wdl > best_score:
+                        best_score = wdl
+                        best_move = m
+                finally:
+                    board.pop()
+            if best_move is None:
+                return None
+            if cpp_game is None:
+                import zeropawn_cpp
+
+                cpp_game = zeropawn_cpp.ChessGame(fen)
+            import zeropawn_cpp
+
+            idx = zeropawn_cpp.move_to_index(cpp_game, best_move.uci())
+            if 0 <= idx < 4672:
+                return idx
+            return None
+        except Exception:
+            return None

@@ -110,15 +110,17 @@ def benchmark_mcts_search_sweep(
     print(f"\n--- Part 2: Single-Tree MCTS Search Sweep ({num_simulations} simulations/search) ---")
 
     def serial_eval(game):
-        chess_g = zeropawn_cpp.ChessGame(game.get_fen())
-        planes = zeropawn_cpp.encode_state(chess_g)
+        planes = zeropawn_cpp.encode_state(game)
         t = torch.from_numpy(planes).unsqueeze(0).to(device, non_blocking=True)
         if device.type == "cuda":
             t = t.to(memory_format=torch.channels_last)
         with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    p_logits, v_wdl = model(t)
+            else:
                 p_logits, v_wdl = model(t)
-            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy().tolist()
+            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy().astype(np.float32)
             v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
             scalar_val = float(v_probs[0] - v_probs[2])
         return (p_probs, scalar_val)
@@ -132,7 +134,10 @@ def benchmark_mcts_search_sweep(
         if device.type == "cuda":
             t = t.to(memory_format=torch.channels_last)
         with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    p_logits, v_wdl = model(t)
+            else:
                 p_logits, v_wdl = model(t)
             policy = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
             wdl = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()

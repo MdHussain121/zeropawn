@@ -192,6 +192,24 @@ def find_registry_root(start: str | Path) -> Optional[Path]:
     return None
 
 
+_REGISTRY_LOCKS: Dict[str, Any] = {}
+
+
+def registry_lock(repo_root: str | Path = ".", timeout: float = 30.0):
+    """Acquire a cross-process lock on docs/checkpoint_registry.json.lock (ZC-096)."""
+    from filelock import FileLock
+
+    reg_path = registry_path(repo_root)
+    lock_path = (reg_path.parent / (reg_path.name + ".lock")).resolve()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path)
+    if key not in _REGISTRY_LOCKS:
+        _REGISTRY_LOCKS[key] = FileLock(key, timeout=timeout)
+    lock = _REGISTRY_LOCKS[key]
+    lock.timeout = timeout
+    return lock
+
+
 def write_registry(
     registry: Dict[str, Any],
     repo_root: str | Path = ".",
@@ -205,7 +223,7 @@ def write_registry(
     through tmp + fsync + ``os.replace`` while holding the registry's
     cross-process lock, so two verifier/designation sessions cannot interleave.
     """
-    from python.common.artifacts import artifact_lock, atomic_write_json
+    from python.common.artifacts import atomic_write_json
 
     reg_path = registry_path(repo_root)
     reg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -214,7 +232,7 @@ def write_registry(
         import time as _time
 
         payload["last_verified"] = _time.strftime("%Y-%m-%d %H:%M:%S")
-    with artifact_lock(reg_path, timeout=30.0, owner="registry-write"):
+    with registry_lock(repo_root, timeout=30.0):
         atomic_write_json(reg_path, payload)
     return reg_path
 
@@ -223,32 +241,52 @@ def upsert_registry_entry(
     entry: Dict[str, Any],
     repo_root: str | Path = ".",
 ) -> Dict[str, Any]:
-    """Insert or replace one registry entry (matched by ``id``, then path/sha).
+    """Insert or replace one registry entry (matched by ``id``, then path).
 
     Returns the updated registry. The registry stays the single governance
     record: this is the in-repo appender path finding CKP-14 asked for, and it
-    is atomic + locked like :func:`write_registry`.
+    is atomic + locked across read, modify, and write with FileLock (ZC-096).
     """
-    registry = load_registry(repo_root)
-    entries = registry.setdefault("checkpoints", [])
-    entry_id = entry.get("id")
-    entry_file = entry.get("file")
-    entry_sha = entry.get("sha256")
-    for idx, rec in enumerate(entries):
-        same = False
-        if entry_id and rec.get("id") == entry_id:
-            same = True
-        elif entry_file and rec.get("file") == entry_file:
-            same = True
-        elif entry_sha and rec.get("sha256") == entry_sha:
-            same = True
-        if same:
-            entries[idx] = {**rec, **entry}
-            break
-    else:
-        entries.append(entry)
-    write_registry(registry, repo_root)
-    return registry
+    with registry_lock(repo_root, timeout=30.0):
+        registry = load_registry(repo_root)
+        entries = registry.setdefault("checkpoints", [])
+        entry_id = entry.get("id")
+        entry_file = entry.get("file") or entry.get("path")
+        entry_path_obj = None
+        if entry_file:
+            try:
+                p = Path(entry_file)
+                if not p.is_absolute():
+                    p = Path(repo_root) / p
+                entry_path_obj = p.resolve()
+            except OSError:
+                entry_path_obj = None
+
+        for idx, rec in enumerate(entries):
+            same = False
+            if entry_id and rec.get("id") == entry_id:
+                same = True
+            elif entry_file:
+                rec_file = rec.get("file") or rec.get("path")
+                if rec_file:
+                    if rec_file == entry_file:
+                        same = True
+                    elif entry_path_obj is not None:
+                        try:
+                            rp = Path(rec_file)
+                            if not rp.is_absolute():
+                                rp = Path(repo_root) / rp
+                            if rp.resolve() == entry_path_obj:
+                                same = True
+                        except OSError:
+                            pass
+            if same:
+                entries[idx] = {**rec, **entry}
+                break
+        else:
+            entries.append(entry)
+        write_registry(registry, repo_root)
+        return registry
 
 
 def verify_checkpoint_identity(
@@ -343,12 +381,27 @@ def verify_checkpoint_identity(
                 "sha256": sha,
                 "entry_id": same_hash.get("id"),
                 "recorded_file": same_hash.get("file"),
+                "source_status": same_hash.get("status"),
                 "detail": (
                     f"content matches registry entry {same_hash.get('id')!r} recorded at "
                     f"{same_hash.get('file')!r}, but this file lives elsewhere: a copy does "
                     "not inherit that artifact's designation"
                 ),
             }
+        if sha is not None:
+            try:
+                from python.common.quarantine import QuarantineManager
+
+                qm = QuarantineManager(repo_root=root)
+                if qm.is_disqualified_hash(sha):
+                    return {
+                        "status": "quarantined",
+                        "sha256": sha,
+                        "entry_id": None,
+                        "detail": "cryptographic digest matches quarantined or disqualified artifact",
+                    }
+            except Exception:
+                pass
         return {
             "status": "unregistered",
             "sha256": sha,
@@ -414,7 +467,7 @@ def verify_checkpoint_identity(
     }
 
 
-def _check_architecture(info: CheckpointInfo, allow_unverified: bool = False) -> None:
+def _check_architecture(info: CheckpointInfo) -> None:
     arch = info.metadata.get("arch") or {}
     # Trainer checkpoints store num_blocks/num_filters at the top level.
     num_blocks = info.metadata.get("num_blocks", arch.get("num_blocks"))
@@ -423,13 +476,6 @@ def _check_architecture(info: CheckpointInfo, allow_unverified: bool = False) ->
         # 8,631,454 params is the 12x128 ChessNet signature; a different count
         # means the architecture drifted.
         if info.num_params != 8_631_454:
-            if allow_unverified:
-                logger.warning(
-                    "[WARM-START OVERRIDE] Parameter count %s does not match default 8,631,454 (12x128), "
-                    "permitted under allow_unverified=True.",
-                    info.num_params,
-                )
-                return
             raise WarmStartValidationError(
                 f"{info.path}: parameter count {info.num_params} does not match the "
                 "project architecture signature 8,631,454 (12 blocks x 128 filters)."
@@ -439,16 +485,6 @@ def _check_architecture(info: CheckpointInfo, allow_unverified: bool = False) ->
         EXPECTED_ARCHITECTURE["num_blocks"],
         EXPECTED_ARCHITECTURE["num_filters"],
     ):
-        if allow_unverified:
-            logger.warning(
-                "[WARM-START OVERRIDE] Custom architecture %sx%s does not match required %sx%s, "
-                "permitted under allow_unverified=True.",
-                num_blocks,
-                num_filters,
-                EXPECTED_ARCHITECTURE["num_blocks"],
-                EXPECTED_ARCHITECTURE["num_filters"],
-            )
-            return
         raise WarmStartValidationError(
             f"{info.path}: architecture {num_blocks}x{num_filters} does not match the "
             f"required {EXPECTED_ARCHITECTURE['num_blocks']}x{EXPECTED_ARCHITECTURE['num_filters']}."
@@ -477,7 +513,7 @@ def validate_warm_start(
         )
 
     info = inspect_checkpoint(p)
-    _check_architecture(info, allow_unverified=allow_unverified)
+    _check_architecture(info)
 
     sha16 = info.sha256[:16]
     try:
@@ -517,6 +553,43 @@ def validate_warm_start(
                 if rec_sha and (rec_sha == info.sha256 or str(rec_sha).startswith(sha16)):
                     content_match = rec
                     break
+        
+        if entry is None and allow_unverified:
+            if content_match is not None and content_match.get("status") in ("quarantined", "disqualified"):
+                st = content_match.get("status")
+                raise WarmStartValidationError(
+                    f"Warm-start {p} matches {st} registry entry {content_match.get('id')!r}: "
+                    f"copies of {st} artifacts cannot be used as warm starts."
+                )
+            try:
+                from python.common.quarantine import QuarantineManager
+
+                qm = QuarantineManager(repo_root=repo_root)
+                if qm.is_disqualified_hash(info.sha256):
+                    raise WarmStartValidationError(
+                        f"Warm-start {p} matches quarantined or disqualified artifact "
+                        f"(sha256 {sha16}...): cannot be used as warm start."
+                    )
+            except WarmStartValidationError:
+                raise
+            except Exception:
+                pass
+
+            logger.warning(
+                "[WARM-START OVERRIDE] Using unregistered checkpoint %s (sha256 %s...); "
+                "record this decision in the run log and the registry.",
+                p,
+                sha16,
+            )
+            return {
+                "path": str(p),
+                "sha256": info.sha256,
+                "status": "unverified-override",
+                "step": info.step,
+                "epoch": info.epoch,
+                "model_version": info.model_version,
+                "best_val_loss": info.best_val_loss,
+            }
 
     if entry is None and content_match is not None and not allow_unverified:
         raise WarmStartValidationError(
@@ -535,23 +608,33 @@ def validate_warm_start(
                 "edit + scripts/validate_checkpoints.py), or pass --allow-unverified-"
                 "warm-start to override with a logged warning."
             )
-        logger.warning(
-            "[WARM-START OVERRIDE] Using unregistered checkpoint %s (sha256 %s...); "
-            "record this decision in the run log and the registry.",
-            p,
-            sha16,
-        )
-        return {
-            "path": str(p),
-            "sha256": info.sha256,
-            "status": "unverified-override",
-            "step": info.step,
-            "epoch": info.epoch,
-            "model_version": info.model_version,
-            "best_val_loss": info.best_val_loss,
-        }
+    else:
+        # Check hash
+        actual_sha = compute_sha256(p)
+        if entry.get("sha256") and entry["sha256"] != actual_sha:
+            raise WarmStartValidationError(
+                f"Warm-start {p} hash mismatch: file on disk has sha256={actual_sha}, "
+                f"but registry entry {entry.get('id')!r} recorded sha256={entry['sha256']}. "
+                "Checkpoint on disk appears corrupted or modified."
+            )
+        if allow_unverified:
+            logger.warning(
+                "[WARM-START OVERRIDE] Using unregistered checkpoint %s (sha256 %s...); "
+                "record this decision in the run log and the registry.",
+                p,
+                sha16,
+            )
+            return {
+                "path": str(p),
+                "sha256": info.sha256,
+                "status": "unverified-override",
+                "step": info.step,
+                "epoch": info.epoch,
+                "model_version": info.model_version,
+                "best_val_loss": info.best_val_loss,
+            }
 
-    status = entry.get("status")
+    status = entry.get("status") if entry else None
     if status != "verified":
         if status == "disqualified":
             dq = entry.get("disqualification", {})
@@ -570,6 +653,14 @@ def validate_warm_start(
             f"Warm-start {p} is verified but NOT designated as a warm start "
             f"(role={entry.get('role')!r}). Designate a baseline explicitly before "
             "starting an RL campaign, or pass --allow-unverified-warm-start to override."
+        )
+
+    rec_sha = entry.get("sha256")
+    if rec_sha and rec_sha != info.sha256:
+        raise WarmStartValidationError(
+            f"Warm-start {p} hash mismatch: file on disk has sha256={info.sha256}, "
+            f"but registry entry {entry.get('id')!r} recorded sha256={rec_sha}. "
+            "Checkpoint on disk appears corrupted or modified."
         )
 
     logger.info(

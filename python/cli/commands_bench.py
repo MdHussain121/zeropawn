@@ -366,8 +366,18 @@ def run_verify(args: argparse.Namespace) -> int:
 
 
 def run_bench_default(args: argparse.Namespace) -> int:
-    """Default handler for `chess bench`."""
-    if getattr(args, "batch_sizes", None):
+    """Default handler for `chess bench` (ZC-122)."""
+    explicit_output = (
+        getattr(args, "output", None) is not None
+        and getattr(args, "output") != "docs/perf/BATCH_SWEEP_EXTENDED.json"
+    )
+    explicit_sims = getattr(args, "sims", None) is not None and getattr(args, "sims") != 400
+    if (
+        getattr(args, "batch_sizes", None)
+        or getattr(args, "checkpoint", None)
+        or explicit_output
+        or explicit_sims
+    ):
         return run_batch_sweep(args)
     # Default to self-play benchmark with standard parameters if no subcommand
     setattr(args, "mode", "selfplay")
@@ -375,8 +385,12 @@ def run_bench_default(args: argparse.Namespace) -> int:
     setattr(args, "counted_sec", 10.0)
     setattr(args, "trials", 1)
     setattr(args, "concurrency", 24)
-    setattr(args, "full_sims", 50)
+    setattr(
+        args,
+        "full_sims",
+        getattr(args, "sims", 50) if getattr(args, "sims", None) is not None else 50,
+    )
     setattr(args, "fast_sims", 10)
-    setattr(args, "checkpoint_path", None)
-    setattr(args, "output_dir", "tmp/bench_out")
+    setattr(args, "checkpoint_path", getattr(args, "checkpoint", None))
+    setattr(args, "output_dir", getattr(args, "output", "tmp/bench_out"))
     return run_selfplay_bench(args)

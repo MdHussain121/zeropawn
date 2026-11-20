@@ -56,6 +56,7 @@ class SharedMemoryPool:
             "policy": f"{name_prefix}_policy",
             "wdl": f"{name_prefix}_wdl",
             "versions": f"{name_prefix}_versions",
+            "req_ids": f"{name_prefix}_req_ids",
         }
 
         self.shapes = {
@@ -63,6 +64,7 @@ class SharedMemoryPool:
             "policy": (capacity, num_actions),
             "wdl": (capacity, 3),
             "versions": (capacity,),
+            "req_ids": (capacity,),
         }
 
         self.dtypes = {
@@ -70,6 +72,7 @@ class SharedMemoryPool:
             "policy": np.float32,
             "wdl": np.float32,
             "versions": np.int32,
+            "req_ids": np.int64,
         }
 
         self.shm_blocks: dict[str, shared_memory.SharedMemory] = {}
@@ -103,6 +106,8 @@ class SharedMemoryPool:
 
                 self.shm_blocks[key] = shm
                 self.arrays[key] = np.ndarray(shape, dtype=dtype, buffer=shm.buf[:size_bytes])
+                if create:
+                    self.arrays[key].fill(0)
 
             if create:
                 atexit.register(self.cleanup)
@@ -127,6 +132,10 @@ class SharedMemoryPool:
     @property
     def versions(self) -> np.ndarray:
         return self.arrays["versions"]
+
+    @property
+    def req_ids(self) -> np.ndarray:
+        return self.arrays["req_ids"]
 
     def close(self) -> None:
         """Close shared memory handles."""

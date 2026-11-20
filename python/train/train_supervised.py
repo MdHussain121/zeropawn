@@ -79,7 +79,7 @@ def _atomic_torch_save(state: dict[str, Any], path: Path) -> None:
     tmp_path = path.with_name(path.name + ".tmp")
     torch.save(state, tmp_path)
     try:
-        fd = os.open(str(tmp_path), os.O_RDONLY)
+        fd = os.open(str(tmp_path), os.O_RDWR)
     except OSError:
         logger.debug("Could not open tmp checkpoint for fsync: %s", tmp_path)
     else:
@@ -496,13 +496,9 @@ def evaluate(
 
             with autocast_context:
                 policy_logits, wdl_logits = model(planes)
-                # Evaluation keeps the same objective as training (masked when
-                # the batch carries a mask stream), summed per-sample for
-                # exact averaging over the split.
-                per_sample_policy = legal_masked_policy_loss(
-                    policy_logits, moves, batch_legal_mask, label_smoothing=0.05
-                )
-                policy_loss = per_sample_policy * batch_sz
+                # Validation loss measures true cross-entropy without label smoothing (ZC-092),
+                # summed per-sample for exact averaging over the split.
+                policy_loss = F.cross_entropy(policy_logits, moves, reduction="sum")
                 log_wdl = F.log_softmax(wdl_logits, dim=-1)
                 ce_wdl = -(value_targets * log_wdl).sum(dim=-1)
                 val_mask = ((plies >= 10) & (value_targets.sum(dim=-1) > 0)).float()
@@ -523,7 +519,14 @@ def evaluate(
 
     model.train()
     if total_samples == 0:
-        return {"policy_loss": 0.0, "wdl_loss": 0.0, "top1": 0.0, "top3": 0.0, "entropy": 0.0}
+        return {
+            "policy_loss": 0.0,
+            "wdl_loss": 0.0,
+            "total_loss": 0.0,
+            "top1": 0.0,
+            "top3": 0.0,
+            "entropy": 0.0,
+        }
 
     return {
         "policy_loss": sum_policy_loss / total_samples,
@@ -550,6 +553,7 @@ def save_checkpoint(
     run_metadata: Optional[dict[str, Any]] = None,
     provenance: Optional[dict[str, Any]] = None,
     artifact_ticket: Optional[Any] = None,
+    batch_idx: Optional[int] = None,
 ) -> None:
     """Save training state checkpoint (atomic tmp write + os.replace).
 
@@ -597,6 +601,7 @@ def save_checkpoint(
         "scheduler": scheduler.state_dict(),
         "step": step,
         "epoch": epoch,
+        "batch_idx": batch_idx if batch_idx is not None else 0,
         "best_val_loss": best_val_loss,
         "num_blocks": num_blocks,
         "num_filters": num_filters,
@@ -609,6 +614,7 @@ def save_checkpoint(
             "architecture": f"{num_blocks} ResBlocks x {num_filters} Filters",
             "step": step,
             "epoch": epoch,
+            "batch_idx": batch_idx if batch_idx is not None else 0,
         },
         "rng_state": torch.get_rng_state(),
         "numpy_rng_state": _safe_numpy_rng_state(),
@@ -723,6 +729,7 @@ def _build_run_metadata(
     """Assemble the run manifest written next to the checkpoints (audit SLQ-02)."""
     import platform as _platform
 
+    from python.common.artifacts import to_repo_relative
     from python.data.dataset_contract import detect_git_commit
 
     def _receipt_summary(label: str) -> dict[str, Any]:
@@ -732,15 +739,17 @@ def _build_run_metadata(
         if isinstance(receipt, dict) and "files" in receipt:
             files_str = json.dumps(receipt["files"], sort_keys=True)
             files_digest = f"sha256:{hashlib.sha256(files_str.encode()).hexdigest()[:16]}"
+        data_dir_val = to_repo_relative(info.get("data_dir")) if info.get("data_dir") else None
         if not isinstance(receipt, dict):
             return {
-                "data_dir": info.get("data_dir"),
+                "data_dir": data_dir_val,
                 "certified": info.get("certified", False),
                 "receipt_id": None,
                 "files_digest": None,
             }
+        build_dir_val = to_repo_relative(receipt.get("dataset_dir")) if receipt.get("dataset_dir") else None
         return {
-            "data_dir": info.get("data_dir"),
+            "data_dir": data_dir_val,
             "certified": info.get("certified", False),
             "receipt_id": (
                 f"sha256:{hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()[:16]}"
@@ -749,7 +758,7 @@ def _build_run_metadata(
             "validated_at": receipt.get("validated_at"),
             "receipt_overall": receipt.get("overall"),
             "role": receipt.get("role"),
-            "dataset_build_dir": receipt.get("dataset_dir"),
+            "dataset_build_dir": build_dir_val,
         }
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -788,12 +797,12 @@ def _build_run_metadata(
             "max_steps": max_steps,
             "gpu_resident": gpu_resident,
             "tactics_ratio": tactics_ratio,
-            "tactics_dir": str(tactics_dir) if tactics_dir else None,
+            "tactics_dir": to_repo_relative(tactics_dir) if tactics_dir else None,
             "data_role": data_role,
             "allow_uncertified_data": allow_uncertified_data,
             "verify_identity": verify_identity,
-            "checkpoint_dir": str(checkpoint_dir),
-            "log_dir": str(log_dir),
+            "checkpoint_dir": to_repo_relative(checkpoint_dir),
+            "log_dir": to_repo_relative(log_dir),
         },
         "host": {
             "platform": _platform.platform(),
@@ -1086,8 +1095,22 @@ def train_supervised(
     if device.type == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
         torch.set_float32_matmul_precision("high")
 
+    decay_params = []
+    no_decay_params = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim <= 1 or name.endswith(".bias"):
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    optim_groups = [
+        {"params": decay_params, "weight_decay": 1e-4},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=base_lr, weight_decay=1e-4, fused=(device.type == "cuda")
+        optim_groups, lr=base_lr, fused=(device.type == "cuda")
     )
 
     steps_per_epoch = max(1, len(train_loader) // accum_steps)
@@ -1147,6 +1170,7 @@ def train_supervised(
 
     start_step = 0
     start_epoch = 0
+    start_batch_idx = 0
     best_val_loss = float("inf")
 
     if resume_path and Path(resume_path).exists():
@@ -1169,9 +1193,10 @@ def train_supervised(
             from python.model.checkpoint_registry import verify_checkpoint_identity
 
             verdict = verify_checkpoint_identity(Path(resume_path), repo_root=_repo_root)
-            if verdict["status"] in ("quarantined", "disqualified"):
+            if verdict["status"] in ("quarantined", "disqualified") or verdict.get("source_status") in ("quarantined", "disqualified"):
+                st = verdict["status"] if verdict["status"] in ("quarantined", "disqualified") else verdict.get("source_status")
                 raise RuntimeError(
-                    f"Checkpoint '{resume_path}' is {verdict['status']} in the checkpoint "
+                    f"Checkpoint '{resume_path}' is {st} in the checkpoint "
                     f"registry ({verdict.get('detail', 'no detail')}). Refusing to load it."
                 )
             if verdict["status"] == "hash_mismatch":
@@ -1314,6 +1339,12 @@ def train_supervised(
                     )
             start_step = checkpoint.get("step", 0)
             start_epoch = checkpoint.get("epoch", 0)
+            start_batch_idx = checkpoint.get(
+                "batch_idx",
+                checkpoint.get("metadata", {}).get("batch_idx", 0)
+                if isinstance(checkpoint.get("metadata"), dict)
+                else 0,
+            ) or 0
             best_val_loss = checkpoint.get("best_val_loss", float("inf"))
             if checkpoint.get("rng_state") is not None:
                 try:
@@ -1385,7 +1416,7 @@ def train_supervised(
                             e,
                         )
             print(
-                f"Resumed at step {start_step}, epoch {start_epoch}, best val loss {best_val_loss:.4f}"
+                f"Resumed at step {start_step}, epoch {start_epoch}, batch {start_batch_idx}, best val loss {best_val_loss:.4f}"
             )
         else:
             print(
@@ -1440,7 +1471,9 @@ def train_supervised(
 
             batch_buffer: list[dict[str, torch.Tensor]] = []
 
-            def _step_window(window: list[dict[str, torch.Tensor]], step_t0: float) -> None:
+            def _step_window(
+                window: list[dict[str, torch.Tensor]], step_t0: float, batch_idx: int = 0
+            ) -> None:
                 nonlocal global_step, epoch_samples, last_checkpoint_time
                 w_size = len(window)
                 if w_size == 0:
@@ -1576,6 +1609,7 @@ def train_supervised(
                         run_metadata=run_metadata,
                         provenance=provenance,
                         artifact_ticket=artifact_ticket,
+                        batch_idx=batch_idx,
                     )
                     telemetry.checkpoint_event(
                         ckpt_dir / f"checkpoint_step_{global_step}.pt", "periodic", global_step
@@ -1583,17 +1617,21 @@ def train_supervised(
                     last_checkpoint_time = now
 
             step_t0 = time.time()
-            for batch in train_loader:
+            current_batch_idx = 0
+            for b_idx, batch in enumerate(train_loader):
+                if epoch == start_epoch and b_idx < start_batch_idx:
+                    continue
+                current_batch_idx = b_idx + 1
                 batch_buffer.append(batch)
                 if len(batch_buffer) == accum_steps:
-                    _step_window(batch_buffer, step_t0)
+                    _step_window(batch_buffer, step_t0, batch_idx=current_batch_idx)
                     batch_buffer = []
                     step_t0 = time.time()
                     if max_steps is not None and global_step >= max_steps:
                         break
 
             if batch_buffer and (max_steps is None or global_step < max_steps):
-                _step_window(batch_buffer, step_t0)
+                _step_window(batch_buffer, step_t0, batch_idx=current_batch_idx)
                 batch_buffer = []
 
             if max_steps is not None and global_step >= max_steps:
@@ -1717,6 +1755,7 @@ def train_supervised(
             run_metadata=run_metadata,
             provenance=provenance,
             artifact_ticket=artifact_ticket,
+            batch_idx=current_batch_idx if "current_batch_idx" in locals() else 0,
         )
         telemetry.checkpoint_event(ckpt_dir / "latest_checkpoint.pt", "interrupted", global_step)
         raise
@@ -1747,6 +1786,31 @@ def train_supervised(
             if "global_step" in locals()
             else (start_step if "start_step" in locals() else 0)
         )
+        in_flight = sys.exc_info()[1]
+        if isinstance(in_flight, KeyboardInterrupt):
+            final_status = "interrupted"
+            failure_reason = None
+        elif in_flight is not None:
+            final_status = "failed"
+            failure_reason = f"{type(in_flight).__name__}: {in_flight}"
+        else:
+            final_status = "completed"
+            failure_reason = None
+
+        # Advance run ledger to final_status before saving checkpoint so latest_checkpoint.pt
+        # records run_state="completed" (or "failed"/"interrupted") in its metadata (ZC-025 / CKPT-02).
+        if "run_metadata" in locals() and run_metadata is not None:
+            try:
+                advance_run_state_inplace(
+                    run_metadata,
+                    final_status,
+                    step=int(final_step or 0),
+                    epoch=int(final_epoch or 0),
+                    reason=failure_reason,
+                )
+            except Exception:
+                logger.debug("could not advance run ledger to %s before save", final_status, exc_info=True)
+
         save_error: Optional[BaseException] = None
         try:
             if "model" in locals() and "optimizer" in locals() and "scheduler" in locals():
@@ -1780,31 +1844,22 @@ def train_supervised(
             except Exception:
                 logger.debug("telemetry failure record failed", exc_info=True)
 
-        in_flight = sys.exc_info()[1]
         if save_error is not None:
             final_status = "failed"
             failure_reason = (
                 f"final checkpoint save failed: {type(save_error).__name__}: {save_error}"
             )
-        elif isinstance(in_flight, KeyboardInterrupt):
-            final_status = "interrupted"
-            failure_reason = None
-        elif in_flight is not None:
-            final_status = "failed"
-            failure_reason = f"{type(in_flight).__name__}: {in_flight}"
-        else:
-            final_status = "completed"
-            failure_reason = None
-        try:
-            advance_run_state_inplace(
-                run_metadata,
-                final_status,
-                step=int(final_step or 0),
-                epoch=int(final_epoch or 0),
-                reason=failure_reason,
-            )
-        except Exception:  # pragma: no cover - ledger already terminal
-            logger.debug("could not advance run ledger to %s", final_status, exc_info=True)
+            if "run_metadata" in locals() and run_metadata is not None:
+                try:
+                    advance_run_state_inplace(
+                        run_metadata,
+                        final_status,
+                        step=int(final_step or 0),
+                        epoch=int(final_epoch or 0),
+                        reason=failure_reason,
+                    )
+                except Exception:
+                    pass
         try:
             telemetry.finalize(
                 final_status,

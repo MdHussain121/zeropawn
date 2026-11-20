@@ -145,6 +145,7 @@ private:
 
     std::unique_ptr<Node> root_;
     int last_retained_visits_ = 0;
+    bool is_searching_ = false;
 
     static void safe_delete_tree(std::unique_ptr<Node>& root);
     static size_t count_nodes(const Node* node);

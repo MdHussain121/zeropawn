@@ -127,26 +127,24 @@ def test_tactical_value_masking_and_master_semantics():
 
 def test_syzygy_and_checkpoint_preservation():
     tb_dir = Path("data/syzygy")
-    if not tb_dir.is_dir():
-        pytest.skip("data/syzygy not found in local workspace; skipping tablebase test.")
-    tb_files = list(tb_dir.glob("*"))
-    assert len(tb_files) == 145, f"Expected 145 Syzygy files, found {len(tb_files)}"
+    if tb_dir.is_dir():
+        tb_files = list(tb_dir.glob("*"))
+        assert len(tb_files) == 145, f"Expected 145 Syzygy files, found {len(tb_files)}"
 
     model_path = Path("models/checkpoints_scaled/best_model.pt")
     if not model_path.is_file():
-        pytest.skip(
-            "models/checkpoints_scaled/best_model.pt not found in local workspace; skipping hash test."
-        )
+        if not tb_dir.is_dir():
+            pytest.skip("Neither data/syzygy nor best_model.pt found in local workspace.")
+        return
 
     h = hashlib.sha256()
     with open(model_path, "rb") as f:
         while chunk := f.read(1024 * 1024):
             h.update(chunk)
     expected_sha = "79a72ef746f4bfda2555fe7d0ec04970be7ccd4a39e282e16a05594ed15bc36b"
-    if h.hexdigest().lower() != expected_sha:
-        pytest.skip(
-            f"best_model.pt hash {h.hexdigest()[:8]} differs from supervised-audit baseline {expected_sha[:8]}"
-        )
+    assert h.hexdigest().lower() == expected_sha, (
+        f"best_model.pt hash {h.hexdigest()[:8]} differs from supervised-audit baseline {expected_sha[:8]} (ZC-143)"
+    )
 
 
 def test_evaluation_benchmark_exclusion():

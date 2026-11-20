@@ -61,15 +61,17 @@ def benchmark_equal_simulations(
     print(f"\n=== Benchmark 1: Equal-Simulations ({num_simulations} sims) ===")
 
     def serial_eval(game):
-        chess_g = zeropawn_cpp.ChessGame(game.get_fen())
-        planes = zeropawn_cpp.encode_state(chess_g)
+        planes = zeropawn_cpp.encode_state(game)
         t = torch.from_numpy(planes).unsqueeze(0).to(device, non_blocking=True)
         if device.type == "cuda":
             t = t.to(memory_format=torch.channels_last)
         with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    p_logits, v_wdl = model(t)
+            else:
                 p_logits, v_wdl = model(t)
-            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy().tolist()
+            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy().astype(np.float32)
             v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
             scalar_val = float(v_probs[0] - v_probs[2])
         return (p_probs, scalar_val)
@@ -83,7 +85,10 @@ def benchmark_equal_simulations(
         if device.type == "cuda":
             t = t.to(memory_format=torch.channels_last)
         with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    p_logits, v_wdl = model(t)
+            else:
                 p_logits, v_wdl = model(t)
             policy = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
             wdl = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()
@@ -188,15 +193,17 @@ def benchmark_equal_time(
     print(f"\n=== Benchmark 2: Equal-Time Search (Batch Size = {batch_size}) ===")
 
     def serial_eval(game):
-        chess_g = zeropawn_cpp.ChessGame(game.get_fen())
-        planes = zeropawn_cpp.encode_state(chess_g)
+        planes = zeropawn_cpp.encode_state(game)
         t = torch.from_numpy(planes).unsqueeze(0).to(device, non_blocking=True)
         if device.type == "cuda":
             t = t.to(memory_format=torch.channels_last)
         with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    p_logits, v_wdl = model(t)
+            else:
                 p_logits, v_wdl = model(t)
-            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy().tolist()
+            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy().astype(np.float32)
             v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
             scalar_val = float(v_probs[0] - v_probs[2])
         return (p_probs, scalar_val)
@@ -210,7 +217,10 @@ def benchmark_equal_time(
         if device.type == "cuda":
             t = t.to(memory_format=torch.channels_last)
         with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    p_logits, v_wdl = model(t)
+            else:
                 p_logits, v_wdl = model(t)
             policy = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
             wdl = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()
@@ -224,23 +234,25 @@ def benchmark_equal_time(
 
     results = {}
     for budget in time_budgets_sec:
-        # Serial sims estimation
-        # We run small probes and compute simulations achievable
+        # Serial actual time-bounded search
         game = zeropawn_cpp.ChessGame()
         mcts.clear()
-        t0 = time.perf_counter()
-        res_ser = mcts.search(game, 100, serial_eval)
-        t_ser = time.perf_counter() - t0
-        ser_rate = 100.0 / t_ser
-        ser_sims_completed = int(ser_rate * budget)
+        deadline_ser = time.perf_counter() + budget
+        def abort_ser():
+            return time.perf_counter() >= deadline_ser
 
-        # Batched search estimation
+        res_ser = mcts.search(game, 100000, serial_eval, None, abort_ser)
+        ser_sims_completed = res_ser.new_simulations
+
+        # Batched actual time-bounded search
         mcts.clear()
-        t0 = time.perf_counter()
-        res_bat = mcts.search_batched(game, 500, batch_size, batched_eval)
-        t_bat = time.perf_counter() - t0
-        bat_rate = 500.0 / t_bat
-        bat_sims_completed = int(bat_rate * budget)
+        deadline_bat = time.perf_counter() + budget
+
+        def abort_bat():
+            return time.perf_counter() >= deadline_bat
+
+        res_bat = mcts.search_batched(game, 100000, batch_size, batched_eval, abort_bat)
+        bat_sims_completed = res_bat.new_simulations
 
         ratio = bat_sims_completed / max(1, ser_sims_completed)
         print(

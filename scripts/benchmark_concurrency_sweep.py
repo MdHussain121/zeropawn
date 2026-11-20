@@ -187,15 +187,18 @@ def benchmark_cpu_fallback(
     num_simulations: int = 50,
 ) -> Dict[str, Any]:
     print("\n--- Part 3: CPU-Only Fallback Benchmark ---")
-    cpu_model = ChessNet(num_blocks=12, num_filters=128).cpu().eval()
+    num_blocks = getattr(model, "num_blocks", 12)
+    num_filters = getattr(model, "num_filters", 128)
+    cpu_model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).cpu()
+    cpu_model.load_state_dict(model.state_dict())
+    cpu_model.eval()
 
     def cpu_eval(game):
-        chess_g = zeropawn_cpp.ChessGame(game.get_fen())
-        planes = zeropawn_cpp.encode_state(chess_g)
+        planes = zeropawn_cpp.encode_state(game)
         t = torch.from_numpy(planes).unsqueeze(0)
         with torch.no_grad():
             p_logits, v_wdl = cpu_model(t)
-            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).numpy().tolist()
+            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).numpy().astype(np.float32)
             v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).numpy()
             scalar_val = float(v_probs[0] - v_probs[2])
         return (p_probs, scalar_val)

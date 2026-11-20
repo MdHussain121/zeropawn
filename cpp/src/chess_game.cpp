@@ -173,6 +173,66 @@ bool ChessGame::set_fen(const std::string& fen) {
     const chess::Color stm = temp.sideToMove();
     const chess::Color other = ~stm;
     if (temp.isAttacked(temp.kingSq(other), stm)) return false;
+
+    // Validate castling rights against piece placement (ZC-001): in standard
+    // chess, castling rights require kings and rooks on their traditional
+    // home squares (e1/a1/h1 for White, e8/a8/h8 for Black). The vendored
+    // parser's applyCastlingRight uses findRookOnSide fallback, which silently
+    // binds castling rights to displaced rooks (e.g. White rook on b1 granted
+    // queenside castling), causing movegen to emit e1c1 and crash in makeMove.
+    // Drop any castling right whose king or rook is displaced/missing.
+    const auto cr = temp.castlingRights();
+    const bool wk = cr.has(chess::Color::WHITE, chess::Board::CastlingRights::Side::KING_SIDE);
+    const bool wq = cr.has(chess::Color::WHITE, chess::Board::CastlingRights::Side::QUEEN_SIDE);
+    const bool bk = cr.has(chess::Color::BLACK, chess::Board::CastlingRights::Side::KING_SIDE);
+    const bool bq = cr.has(chess::Color::BLACK, chess::Board::CastlingRights::Side::QUEEN_SIDE);
+
+    const bool valid_wk = wk &&
+        temp.kingSq(chess::Color::WHITE) == chess::Square::SQ_E1 &&
+        temp.at(chess::Square::SQ_H1) == chess::Piece(chess::PieceType::ROOK, chess::Color::WHITE);
+    const bool valid_wq = wq &&
+        temp.kingSq(chess::Color::WHITE) == chess::Square::SQ_E1 &&
+        temp.at(chess::Square::SQ_A1) == chess::Piece(chess::PieceType::ROOK, chess::Color::WHITE);
+    const bool valid_bk = bk &&
+        temp.kingSq(chess::Color::BLACK) == chess::Square::SQ_E8 &&
+        temp.at(chess::Square::SQ_H8) == chess::Piece(chess::PieceType::ROOK, chess::Color::BLACK);
+    const bool valid_bq = bq &&
+        temp.kingSq(chess::Color::BLACK) == chess::Square::SQ_E8 &&
+        temp.at(chess::Square::SQ_A8) == chess::Piece(chess::PieceType::ROOK, chess::Color::BLACK);
+
+    if (wk != valid_wk || wq != valid_wq || bk != valid_bk || bq != valid_bq) {
+        std::string true_castling;
+        if (valid_wk) true_castling += 'K';
+        if (valid_wq) true_castling += 'Q';
+        if (valid_bk) true_castling += 'k';
+        if (valid_bq) true_castling += 'q';
+        if (true_castling.empty()) true_castling = "-";
+
+        std::vector<std::string> fields;
+        size_t start = fen.find_first_not_of(' ');
+        while (start < fen.size()) {
+            size_t end = fen.find(' ', start);
+            if (end == std::string_view::npos) end = fen.size();
+            fields.push_back(fen.substr(start, end - start));
+            if (end == fen.size()) break;
+            start = end + 1;
+        }
+
+        std::string norm_fen;
+        if (fields.size() >= 2) {
+            norm_fen = fields[0] + " " + fields[1] + " " + true_castling;
+            for (size_t f = 3; f < fields.size(); ++f) {
+                norm_fen += " ";
+                norm_fen += fields[f];
+            }
+        } else {
+            norm_fen = fen;
+        }
+        chess::Board clean;
+        if (!clean.setFen(norm_fen)) return false;
+        temp = clean;
+    }
+
     board_ = temp;
     move_history_.clear();
     return true;
@@ -213,6 +273,13 @@ bool ChessGame::is_legal(const std::string& uci) const {
     if (!is_valid_uci_format(uci)) return false;
     chess::Move m = chess::uci::uciToMove(board_, uci);
     if (m == chess::Move::NO_MOVE) return false;
+    if (m.typeOf() == chess::Move::CASTLING) {
+        if (board_.at<chess::PieceType>(m.from()) != chess::PieceType::KING ||
+            board_.at<chess::PieceType>(m.to()) != chess::PieceType::ROOK ||
+            board_.at(m.to()).color() != board_.sideToMove()) {
+            return false;
+        }
+    }
     chess::Movelist moves;
     chess::movegen::legalmoves(moves, board_);
     for (const auto& lm : moves) {
@@ -225,6 +292,13 @@ bool ChessGame::make_move_uci(const std::string& uci) {
     if (!is_valid_uci_format(uci)) return false;
     chess::Move m = chess::uci::uciToMove(board_, uci);
     if (m == chess::Move::NO_MOVE) return false;
+    if (m.typeOf() == chess::Move::CASTLING) {
+        if (board_.at<chess::PieceType>(m.from()) != chess::PieceType::KING ||
+            board_.at<chess::PieceType>(m.to()) != chess::PieceType::ROOK ||
+            board_.at(m.to()).color() != board_.sideToMove()) {
+            return false;
+        }
+    }
     chess::Movelist moves;
     chess::movegen::legalmoves(moves, board_);
     bool legal = false;
@@ -414,6 +488,15 @@ void ChessGame::apply_action(int action) {
         throw std::invalid_argument(
             "ChessGame::apply_action: action index " + std::to_string(action) +
             " decoded to NO_MOVE");
+    }
+    if (m.typeOf() == chess::Move::CASTLING) {
+        if (board_.at<chess::PieceType>(m.from()) != chess::PieceType::KING ||
+            board_.at<chess::PieceType>(m.to()) != chess::PieceType::ROOK ||
+            board_.at(m.to()).color() != board_.sideToMove()) {
+            throw std::invalid_argument(
+                "ChessGame::apply_action: action index " + std::to_string(action) + " (" + uci +
+                ") castling rook is displaced or missing");
+        }
     }
     chess::Movelist moves;
     chess::movegen::legalmoves(moves, board_);

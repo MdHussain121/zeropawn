@@ -38,6 +38,7 @@ import numpy as np
 from python.constants import NUM_ACTIONS
 from python.data.dataset_contract import (
     BUILD_RECORD_NAME,
+    CURRENT_SCHEMA_VERSION,
     MASK_PACKED_BYTES,
     OUTCOME_UNAVAILABLE,
     PLANES_SHAPE,
@@ -70,6 +71,7 @@ ARRAY_DTYPES: Dict[str, str] = {
     "policy_targets.bin": "float32",
     "dtz_targets.bin": "float32",
     "masks.bin": "uint8",
+    "stm.bin": "uint8",
 }
 
 
@@ -205,6 +207,13 @@ def validate_split(
         compute_hashes: compute exact SHA-256 for every array file (required
             for receipts; disable only for quick structural feedback).
     """
+    # DEBUG
+    try:
+        with open("C:/Users/moham/Music/chess/debug.log", "a") as f:
+            f.write(f"DEBUG: validate_split: split_dir={split_dir}\n")
+    except Exception:
+        pass
+
     split_dir = Path(split_dir)
     report = ValidationReport(dataset_dir=str(split_dir), role=role.name if role else None)
 
@@ -229,8 +238,9 @@ def validate_split(
     # ── Layer A: structural ──────────────────────────────────────────────
     try:
         num_samples = int(metadata["num_samples"])
-        if num_samples < 1:
-            raise ValueError(f"num_samples {num_samples} out of range")
+        if num_samples < 0:
+            report.add(CheckResult("num_samples_valid", CheckStatus.FAIL, f"invalid num_samples: {num_samples}"))
+            return report
     except (KeyError, TypeError, ValueError) as e:
         report.add(CheckResult("num_samples_valid", CheckStatus.FAIL, f"invalid num_samples: {e}"))
         return report
@@ -305,7 +315,7 @@ def validate_split(
                 "train without legal-action masking",
             )
         )
-
+    
     if report.has_fail:
         # Structural failures invalidate every later layer.
         return report
@@ -375,7 +385,7 @@ def validate_split(
         "wdl_labelled": n_wdl,
         "masked_fraction": round(masked_frac, 6),
     }
-    if resolved_role is not None and resolved_role.requires_wdl_labels and n_wdl == 0:
+    if resolved_role is not None and resolved_role.requires_wdl_labels and n_wdl == 0 and outcomes.size > 0:
         report.add(
             CheckResult(
                 "role_label_availability",
@@ -385,6 +395,14 @@ def validate_split(
                     f"{outcomes.size} outcomes are masked (255); this artifact provides no "
                     "value supervision and must not be consumed as WDL-supervised data"
                 ),
+            )
+        )
+    elif resolved_role is not None and resolved_role.requires_wdl_labels and n_wdl == 0 and outcomes.size == 0:
+        report.add(
+            CheckResult(
+                "role_label_availability",
+                CheckStatus.PASS,
+                "empty split, no labels required",
             )
         )
     else:
@@ -398,26 +416,34 @@ def validate_split(
 
     # Optional target files: exact size already checked; validate content.
     vt_path = split_dir / "value_targets.bin"
-    if vt_path.is_file():
+    if vt_path.is_file() and num_samples > 0:
         vt = np.memmap(vt_path, dtype=np.float32, mode="r", shape=(num_samples, 3))
         report.add(_check_value_targets(vt))
     pt_path = split_dir / "policy_targets.bin"
-    if pt_path.is_file():
+    if pt_path.is_file() and num_samples > 0:
         pt = np.memmap(pt_path, dtype=np.float32, mode="r", shape=(num_samples, NUM_ACTIONS))
         report.add(_check_policy_targets(pt, num_samples))
     dtz_path = split_dir / "dtz_targets.bin"
-    if dtz_path.is_file():
+    if dtz_path.is_file() and num_samples > 0:
         dtz = np.memmap(dtz_path, dtype=np.float32, mode="r", shape=(num_samples,))
         report.add(_check_dtz_targets(dtz, num_samples))
 
     # Planes: finiteness and [0, 1] range with explicit coverage.
-    if scan_planes != "off":
+    if scan_planes != "off" and num_samples > 0:
         report.add(
             _check_planes(
                 split_dir / "planes.bin",
                 num_samples,
                 scan_mode=scan_planes,
                 scan_rows=plane_scan_rows,
+            )
+        )
+    elif scan_planes != "off":
+        report.add(
+            CheckResult(
+                "planes_numeric_range",
+                CheckStatus.PASS,
+                "empty split; plane scan N/A",
             )
         )
     else:
@@ -804,6 +830,10 @@ def write_receipt(
         "files": files,
         "splits": {split: report.to_dict() for split, report in reports.items()},
     }
+    if len(reports) == 1:
+        receipt["split"] = next(iter(reports.keys()))
+    elif dataset_dir.name in ("train", "val", "test"):
+        receipt["split"] = dataset_dir.name
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(receipt, f, indent=2, sort_keys=True)
@@ -848,6 +878,10 @@ def verify_receipt(
     reasons: List[str] = []
     if str(receipt.get("receipt_version", "")) != RECEIPT_VERSION:
         reasons.append(f"unknown receipt version {receipt.get('receipt_version')!r}")
+    if receipt.get("schema_version") != CURRENT_SCHEMA_VERSION:
+        reasons.append(
+            f"schema version mismatch: receipt {receipt.get('schema_version')!r} != supported {CURRENT_SCHEMA_VERSION!r}"
+        )
     if receipt.get("overall") != "pass":
         reasons.append(f"recorded validation overall={receipt.get('overall')!r}, not 'pass'")
     files: Dict[str, Dict[str, Any]] = receipt.get("files", {})
@@ -858,8 +892,25 @@ def verify_receipt(
         dataset_dir.parent if dataset_dir.name in ("train", "val", "test") else dataset_dir
     )
     first_rel = next(iter(files.keys()), None) if files else None
+
     recorded_dir = receipt.get("dataset_dir")
     recorded_path = Path(recorded_dir) if recorded_dir else None
+
+    # Determine if this is an empty split (0 samples), where empty files lists are expected.
+    is_empty_split = False
+    meta_path = dataset_dir / "metadata.json"
+    if meta_path.is_file():
+        with open(meta_path, "r", encoding="utf-8") as f:
+            metadata = json.load(f)
+            if int(metadata.get("num_samples", 0)) == 0:
+                is_empty_split = True
+
+    # DEBUG
+    try:
+        with open("C:/Users/moham/Music/chess/debug.log", "a") as f:
+            f.write(f"DEBUG: verify_receipt: dataset_dir={dataset_dir}, files={list(files.keys())[:5]}, is_empty_split={is_empty_split}\n")
+    except Exception:
+        pass
 
     if first_rel and (candidate_root / first_rel).is_file():
         base = candidate_root
@@ -872,7 +923,7 @@ def verify_receipt(
         base = recorded_path
     else:
         base = candidate_root
-    if not files:
+    if not files and not is_empty_split:
         reasons.append("receipt records no file identities")
     for rel, ident in sorted(files.items()):
         path = base / rel
@@ -1016,6 +1067,21 @@ def require_validated_dataset(
             + "; ".join(reasons[:6])
             + ". Run 'zeropawn data validate --dir <dataset> --write-receipt' or pass "
             "allow_uncertified=True explicitly to bypass (not recommended for reported results)."
+        )
+
+    # Invariant (audit ZC-063): test splits must never be loaded into training pipelines.
+    split_name = (
+        (receipt.get("split") if receipt else None)
+        or metadata.get("split")
+        or (data_dir.name if data_dir.name in ("train", "val", "test") else None)
+    )
+    is_eval_consumer = (
+        "eval" in consumer.lower() or "test" in consumer.lower()
+    ) and "train" not in consumer.lower() and "replay" not in consumer.lower()
+    if ((receipt and receipt.get("split") == "test") or split_name == "test") and not is_eval_consumer:
+        raise DatasetContractError(
+            f"{consumer}: cannot consume test split '{data_dir}' for training. "
+            "Test splits are strictly reserved for evaluation."
         )
 
     return GateResult(

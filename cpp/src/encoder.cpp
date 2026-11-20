@@ -93,6 +93,9 @@ int move_to_index(const ChessGame& game, const std::string& uci) {
     int dy = to_r - from_r;
     int dx = to_c - from_c;
     int from_s = from_r * 8 + from_c;
+    int to_s = to_r * 8 + to_c;
+
+    if (from_s < 0 || from_s >= 64 || to_s < 0 || to_s >= 64) return -1;
 
     int plane = -1;
 

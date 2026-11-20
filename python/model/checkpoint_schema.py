@@ -156,6 +156,25 @@ def validate_checkpoint_schema(
             f"'{path}' is not a checkpoint mapping (got {type(ckpt).__name__})."
         )
 
+    p = Path(path)
+    if p.is_file():
+        try:
+            file_sha = compute_file_sha256(p)
+            from python.common.quarantine import QuarantineManager
+            from python.model.checkpoint_registry import find_registry_root
+
+            root = find_registry_root(p)
+            qm = QuarantineManager(repo_root=root)
+            if qm.is_disqualified_hash(file_sha):
+                raise CheckpointSchemaError(
+                    f"'{path}' cryptographic digest ({file_sha[:16]}...) matches a quarantined "
+                    "or disqualified checkpoint. Refusing to load."
+                )
+        except CheckpointSchemaError:
+            raise
+        except Exception as e:
+            logger.debug("Quarantine digest verification in schema validator skipped: %s", e)
+
     family = detect_family(ckpt)
     if expected_family is not None and family != expected_family:
         if require_full_state and family not in CURRENT_FORMATS:

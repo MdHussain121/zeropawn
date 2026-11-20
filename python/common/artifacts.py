@@ -141,6 +141,24 @@ def resolve_artifact_path(
     return Path(os.path.normpath(str(root / p)))
 
 
+def to_repo_relative(path: Union[str, Path]) -> str:
+    """Return a path relative to repo_root() if inside repository, else str(path) (ZC-126)."""
+    p = Path(path)
+    try:
+        rel = p.resolve().relative_to(repo_root().resolve())
+        return rel.as_posix()
+    except (ValueError, OSError):
+        return str(path).replace("\\", "/")
+
+
+def resolve_repo_relative(path: Union[str, Path]) -> Path:
+    """Resolve a repo-relative path back to an absolute Path against repo_root() (ZC-126)."""
+    p = Path(path)
+    if p.is_absolute():
+        return p
+    return repo_root() / p
+
+
 def is_production_artifact(path: Union[str, Path]) -> bool:
     """True when ``path`` lies inside the production artifact root."""
     try:
@@ -274,6 +292,46 @@ def atomic_write_json(
         json.dumps(payload, indent=indent, sort_keys=sort_keys, ensure_ascii=False) + "\n",
         ticket=ticket,
     )
+
+
+def atomic_torch_save(
+    state: Any,
+    path: Union[str, Path],
+    *,
+    ticket: Optional[ProductionWriteTicket] = None,
+    arch: Optional[tuple[int, int]] = None,
+    allow_arch_change: bool = False,
+) -> Path:
+    """Write torch checkpoint state atomically (tmp file, fsync, replace, dir fsync) (ZC-097)."""
+    import torch
+
+    resolved = assert_safe_artifact_destination(
+        path,
+        ticket=ticket,
+        arch=arch,
+        allow_arch_change=allow_arch_change,
+        what="checkpoint",
+    )
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = resolved.with_name(resolved.name + ".tmp")
+    torch.save(state, tmp_path)
+    try:
+        fd = os.open(str(tmp_path), os.O_RDWR)
+    except OSError:
+        logger.debug("Could not open tmp checkpoint for fsync: %s", tmp_path)
+    else:
+        try:
+            os.fsync(fd)
+        except OSError:
+            logger.debug("fsync failed for %s", tmp_path)
+        finally:
+            os.close(fd)
+    os.replace(tmp_path, resolved)
+    _fsync_dir(resolved.parent)
+    return resolved
+
+
+_atomic_torch_save = atomic_torch_save
 
 
 def _fsync_dir(directory: Path) -> None:

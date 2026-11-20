@@ -112,7 +112,20 @@ def prune_checkpoints(
     stats = {"deleted": 0, "kept": 0, "freed_bytes": 0}
     if not ckpt_dir.is_dir() or keep_last_n < 0:
         return stats
-    keep_names = set(PROTECTED_CHECKPOINTS) | set(extra_keep)
+    registered_names: set[str] = set()
+    try:
+        from python.model.checkpoint_registry import find_registry_root, load_registry
+
+        reg_root = find_registry_root(ckpt_dir) or Path(".")
+        reg = load_registry(reg_root)
+        for ckpt in reg.get("checkpoints", []):
+            for key in ("path", "file"):
+                if key in ckpt and ckpt[key]:
+                    registered_names.add(Path(ckpt[key]).name)
+    except Exception as exc:
+        logger.debug("prune_checkpoints: could not load checkpoint registry: %s", exc)
+
+    keep_names = set(PROTECTED_CHECKPOINTS) | set(extra_keep) | registered_names
     candidates: list[Path] = [
         p
         for p in ckpt_dir.glob("*.pt")
@@ -182,6 +195,7 @@ def sweep_stale_lock_files(target: str | Path, *, min_age_sec: float = 600.0) ->
     lock_path = base.with_name(base.name + ".lock")
     owner_path = base.with_name(base.name + ".lock.owner")
     lock_exists = lock_path.is_file()
+    had_owner = owner_path.is_file()
     released = True
     if lock_exists:
         try:
@@ -198,13 +212,15 @@ def sweep_stale_lock_files(target: str | Path, *, min_age_sec: float = 600.0) ->
                 released = False
     if not released:
         return 0
-    removed = 0
-    for path in (lock_path, owner_path):
-        try:
-            if path.is_file() and _rm_file(path):
-                removed += 1
-        except OSError:
-            logger.debug("could not remove lock sentinel %s", path, exc_info=True)
+    # Stale lock cleanup must NOT unlink .lock files: doing so creates a race condition
+    # breaking mutual exclusion for active processes (ZC-129). Leave .lock in place and
+    # rely purely on flock/locking acquisition status. Only unheld owner sidecars are cleaned.
+    removed = 1 if had_owner else 0
+    try:
+        if owner_path.is_file() and _rm_file(owner_path):
+            removed = 1
+    except OSError:
+        logger.debug("could not remove lock owner sidecar %s", owner_path, exc_info=True)
     return removed
 
 

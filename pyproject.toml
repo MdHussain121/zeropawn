@@ -58,7 +58,7 @@ where = ["."]
 include = ["python*", "zeropawn*"]
 
 [tool.setuptools.package-data]
-python = ["_data/*.json", "_native/*.pyd", "_native/*.dll"]
+python = ["_data/*.json", "_native/*.pyd", "_native/*.dll", "_native/*.so", "_native/*.dylib"]
 
 [tool.ruff]
 line-length = 100

@@ -448,9 +448,9 @@ class GpuResidentReplayCache:
                 self.total_added += n
             return
 
-        start = self.write_head
-        end = start + n
         with self._lock:
+            start = self.write_head
+            end = start + n
             if end <= self.capacity:
                 self.gpu_planes[start:end].copy_(p_t)
                 self.gpu_visits[start:end].copy_(v_t)
@@ -518,6 +518,24 @@ class GpuResidentReplayCache:
                 "game_ids": self.gpu_game_ids[indices].clone(),
             }
         return out
+
+    def get_by_indices(self, indices: Union[np.ndarray, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Retrieve rows directly from GPU cache by index under lock.
+
+        Enables uniform ring sampling with tier-mapped physical retrieval (audit ZC-076).
+        """
+        if isinstance(indices, np.ndarray):
+            indices_t = torch.as_tensor(indices, dtype=torch.long, device=self.device)
+        else:
+            indices_t = indices.to(dtype=torch.long, device=self.device)
+        with self._lock:
+            return {
+                "planes": self.gpu_planes[indices_t].clone(),
+                "visits": self.gpu_visits[indices_t].clone(),
+                "outcomes": self.gpu_outcomes[indices_t].clone(),
+                "is_full_search": self.gpu_full_search[indices_t].clone(),
+                "game_ids": self.gpu_game_ids[indices_t].clone(),
+            }
 
     def __len__(self) -> int:
         return self.size
@@ -953,6 +971,47 @@ class ReplayBuffer:
         else:
             self._write_head = val
 
+    def rollback_to_model_version(
+        self, restored_version: int, snapshot: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Roll back buffer pointers and purge samples from future model versions (ZC-085).
+
+        When restoring an earlier checkpoint (e.g. recovering from divergence at
+        version 30 when buffer already has samples up to version 50), future samples
+        (version > restored_version) must be invalidated or rolled back so staleness
+        filtering aligns with the restored model's era.
+        """
+        with self._lock:
+            if snapshot is not None:
+                if "write_head" in snapshot and snapshot["write_head"] is not None:
+                    self.write_head = int(snapshot["write_head"])
+                if "size" in snapshot and snapshot["size"] is not None:
+                    self.size = int(snapshot["size"])
+                if "total_added" in snapshot and snapshot["total_added"] is not None:
+                    self.total_added = int(snapshot["total_added"])
+
+            # Invalidate any entries with versions > restored_version
+            if hasattr(self, "versions") and self.versions is not None:
+                future_mask = self.versions > restored_version
+                if np.any(future_mask):
+                    self.versions[future_mask] = UNKNOWN_MODEL_VERSION
+                    if not self.in_memory and hasattr(self.versions, "flush"):
+                        try:
+                            self.versions.flush()
+                        except Exception:
+                            pass
+
+            # If GPU cache exists, re-sync or refresh it
+            if self.gpu_cache is not None:
+                cap = getattr(self.gpu_cache, "capacity", 0)
+                dev = getattr(self.gpu_cache, "device", "cpu")
+                try:
+                    self.enable_gpu_cache(capacity=cap, device=dev)
+                except Exception:
+                    pass
+
+            self._save_meta_locked(force=True)
+
     def _create_empty_files(self) -> None:
         """Create or initialize empty files for memmaps."""
         for key, path in self.paths.items():
@@ -1111,6 +1170,16 @@ class ReplayBuffer:
             raise ValueError(f"Corrupt replay meta at {meta_path}: {e}") from e
         try:
             capacity = int(meta["capacity"])
+            in_channels = int(meta.get("in_channels", self.in_channels))
+            height = int(meta.get("height", self.height))
+            width = int(meta.get("width", self.width))
+            num_actions = int(meta.get("num_actions", self.num_actions))
+            
+            self.in_channels = in_channels
+            self.height = height
+            self.width = width
+            self.num_actions = num_actions
+            
             write_head = int(meta.get("write_head", 0))
             size = int(meta.get("size", 0))
             total_added = int(meta.get("total_added", size))
@@ -2313,7 +2382,8 @@ class ReplayBuffer:
         versions_slice = np.array(self.versions[: self.size], dtype=np.int32)
         if versions_slice.size == 0:
             raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
-        max_ver = int(versions_slice.max())
+        valid_versions = versions_slice[versions_slice >= 0]
+        max_ver = int(valid_versions.max()) if valid_versions.size > 0 else int(versions_slice.max())
         eligible = np.nonzero(
             (versions_slice >= (max_ver - STALENESS_WINDOW)) & (versions_slice >= 0)
         )[0]
@@ -2648,43 +2718,38 @@ class ReplayBuffer:
         batch_game_ids: List[torch.Tensor] = []
 
         # 1. Sample from self-play (GPU cache + ring, split per the documented
-        #    coverage policy — audit SR-05/SR-06)
+        #    coverage policy — audit SR-05/SR-06/ZC-076)
         if num_selfplay > 0:
-            cache_rows, ring_rows, coverage = self._selfplay_source_split(num_selfplay)
-
             def _to_dev(t: torch.Tensor) -> torch.Tensor:
                 return t if t.device == dev else t.to(dev, non_blocking=True)
 
-            if cache_rows > 0 and self.gpu_cache is not None and self.gpu_cache.device == dev:
-                sp_batch = self.gpu_cache.sample_batch(cache_rows)
-                batch_planes.append(sp_batch["planes"])
-                batch_visits.append(sp_batch["visits"])
-                batch_outcomes.append(sp_batch["outcomes"])
-                batch_full_search.append(sp_batch["is_full_search"])
-                batch_game_ids.append(sp_batch["game_ids"])
-            elif cache_rows > 0:
-                # Cache exists but on another device: the ring path serves the
-                # whole request (uniform over the ring, still unbiased).
-                ring_rows += cache_rows
-                cache_rows = 0
-
-            if ring_rows > 0:
-                if self.size <= 0:
-                    if cache_rows > 0:
-                        # Cache-only state (e.g. restored rows): serve the rest
-                        # from the cache as well.
-                        sp_batch = self.gpu_cache.sample_batch(ring_rows)
-                        batch_planes.append(sp_batch["planes"])
-                        batch_visits.append(sp_batch["visits"])
-                        batch_outcomes.append(sp_batch["outcomes"])
-                        batch_full_search.append(sp_batch["is_full_search"])
-                        batch_game_ids.append(sp_batch["game_ids"])
-                        ring_rows = 0
-                        self.last_selfplay_source = "gpu_cache"
-                        self.last_selfplay_rows = num_selfplay
-                    else:
-                        raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
+            if self.size <= 0:
+                if self.gpu_cache is not None and len(self.gpu_cache) >= num_selfplay:
+                    sp_batch = self.gpu_cache.sample_batch(num_selfplay)
+                    batch_planes.append(sp_batch["planes"])
+                    batch_visits.append(sp_batch["visits"])
+                    batch_outcomes.append(sp_batch["outcomes"])
+                    batch_full_search.append(sp_batch["is_full_search"])
+                    batch_game_ids.append(sp_batch["game_ids"])
+                    self.last_selfplay_source = "gpu_cache"
+                    self.last_selfplay_rows = num_selfplay
                 else:
+                    raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
+            elif self.selfplay_sampling_policy == "cache_uniform":
+                cache_rows, ring_rows, coverage = self._selfplay_source_split(num_selfplay)
+
+                if cache_rows > 0 and self.gpu_cache is not None and self.gpu_cache.device == dev:
+                    sp_batch = self.gpu_cache.sample_batch(cache_rows)
+                    batch_planes.append(sp_batch["planes"])
+                    batch_visits.append(sp_batch["visits"])
+                    batch_outcomes.append(sp_batch["outcomes"])
+                    batch_full_search.append(sp_batch["is_full_search"])
+                    batch_game_ids.append(sp_batch["game_ids"])
+                elif cache_rows > 0:
+                    ring_rows += cache_rows
+                    cache_rows = 0
+
+                if ring_rows > 0:
                     with self._lock:
                         sp_indices = self._sample_ring_indices_locked(ring_rows)
                         sp_planes = np.array(self.planes[sp_indices], dtype=np.float32)
@@ -2699,17 +2764,67 @@ class ReplayBuffer:
                     batch_full_search.append(_to_dev(torch.from_numpy(sp_full)))
                     batch_game_ids.append(_to_dev(torch.from_numpy(sp_game_ids)))
 
-            if ring_rows == 0 and cache_rows == 0:
-                self.last_selfplay_source = "gpu_cache"
-                self.last_selfplay_rows = num_selfplay
-            elif cache_rows == 0:
-                self.last_selfplay_source = "ring"
-                self.last_selfplay_rows = num_selfplay
-            elif ring_rows == 0:
-                self.last_selfplay_source = "gpu_cache"
+                if ring_rows == 0 and cache_rows == 0:
+                    self.last_selfplay_source = "gpu_cache"
+                elif cache_rows == 0:
+                    self.last_selfplay_source = "ring"
+                elif ring_rows == 0:
+                    self.last_selfplay_source = "gpu_cache"
+                else:
+                    self.last_selfplay_source = "ring+gpu_cache"
                 self.last_selfplay_rows = num_selfplay
             else:
-                self.last_selfplay_source = "ring+gpu_cache"
+                # ring_uniform (unbiased; default; audit ZC-076):
+                # Sample uniformly across the entire eligible ring buffer, then map
+                # each index to its physical storage tier (Tier 1 GPU cache vs Tier 2 disk ring).
+                with self._lock:
+                    sp_indices = self._sample_ring_indices_locked(num_selfplay)
+                    can_use_cache = (
+                        self.gpu_cache is not None
+                        and self.gpu_cache.device == dev
+                        and len(self.gpu_cache) > 0
+                    )
+                    if can_use_cache:
+                        steps_ago = (self.write_head - 1 - sp_indices) % self.capacity
+                        cache_mask = steps_ago < len(self.gpu_cache)
+                        cache_indices = (
+                            self.gpu_cache.write_head - 1 - steps_ago[cache_mask]
+                        ) % self.gpu_cache.capacity
+                        ring_sp_indices = sp_indices[~cache_mask]
+                    else:
+                        cache_mask = np.zeros(num_selfplay, dtype=bool)
+                        cache_indices = np.array([], dtype=np.int64)
+                        ring_sp_indices = sp_indices
+
+                    if ring_sp_indices.size > 0:
+                        ring_planes = np.array(self.planes[ring_sp_indices], dtype=np.float32)
+                        ring_visits = np.array(self.visits[ring_sp_indices], dtype=np.float32)
+                        ring_outcomes = np.array(self.outcomes[ring_sp_indices], dtype=np.int64)
+                        ring_full = np.array(self.full_search[ring_sp_indices], dtype=np.bool_)
+                        ring_game_ids = np.array(self.game_ids[ring_sp_indices], dtype=np.int64)
+
+                if cache_indices.size > 0:
+                    sp_cache_batch = self.gpu_cache.get_by_indices(cache_indices)
+                    batch_planes.append(sp_cache_batch["planes"])
+                    batch_visits.append(sp_cache_batch["visits"])
+                    batch_outcomes.append(sp_cache_batch["outcomes"])
+                    batch_full_search.append(sp_cache_batch["is_full_search"])
+                    batch_game_ids.append(sp_cache_batch["game_ids"])
+
+                if ring_sp_indices.size > 0:
+                    batch_planes.append(_to_dev(torch.from_numpy(ring_planes)))
+                    batch_visits.append(_to_dev(torch.from_numpy(ring_visits)))
+                    batch_outcomes.append(_to_dev(torch.from_numpy(ring_outcomes)))
+                    batch_full_search.append(_to_dev(torch.from_numpy(ring_full)))
+                    batch_game_ids.append(_to_dev(torch.from_numpy(ring_game_ids)))
+
+                cache_count = int(cache_indices.size)
+                if cache_count == num_selfplay:
+                    self.last_selfplay_source = "gpu_cache"
+                elif cache_count == 0:
+                    self.last_selfplay_source = "ring"
+                else:
+                    self.last_selfplay_source = "ring+gpu_cache"
                 self.last_selfplay_rows = num_selfplay
 
         # 2. Sample from human dataset
@@ -2926,6 +3041,13 @@ class ReplayBuffer:
         return batch, actual_human_mix
 
     def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            self.flush_to_disk()
+        except Exception:
+            logger.debug("flush_to_disk failed during close", exc_info=True)
         self._save_meta(force=True)
         for name in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
             arr = getattr(self, name, None)

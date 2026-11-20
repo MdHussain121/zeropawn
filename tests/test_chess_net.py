@@ -125,3 +125,111 @@ def test_checkpoint_architecture_and_autodetection(tmp_path):
         assert auto_model.num_filters == default_model.num_filters == 128
         assert auto_model.count_parameters() == default_model.count_parameters() == 8_624_931
         assert sum(p.numel() for p in auto_model.state_dict().values()) == 8_631_454
+
+
+def test_predict_value_preserves_train_mode_and_bn_stats():
+    """ZC-054: predict_value must run in eval mode and not corrupt BatchNorm running stats."""
+    model = ChessNet(num_blocks=2, num_filters=32)
+    model.train()
+
+    # Pre-populate running statistics
+    x_init = torch.randn(4, 19, 8, 8)
+    _ = model(x_init)
+    running_mean_before = model.stem_bn.running_mean.clone()
+    running_var_before = model.stem_bn.running_var.clone()
+
+    # Single-sample prediction while model is in training mode
+    x_test = torch.randn(1, 19, 8, 8)
+    search_val = model.predict_value(x_test)
+
+    # Invariants
+    assert model.training is True, "Model training mode was not restored"
+    assert search_val.requires_grad is False, "predict_value tracked gradients"
+    assert torch.equal(model.stem_bn.running_mean, running_mean_before), (
+        "BatchNorm running_mean mutated during predict_value"
+    )
+    assert torch.equal(model.stem_bn.running_var, running_var_before), (
+        "BatchNorm running_var mutated during predict_value"
+    )
+
+    # When model is already in eval mode, it must remain in eval mode
+    model.eval()
+    search_val2 = model.predict_value(x_test)
+    assert model.training is False
+    assert search_val2.requires_grad is False
+
+
+def test_load_state_dict_weights_heterogeneous_arch():
+    """ZC-055: load_state_dict_weights validates blocks/filters and raises descriptive errors."""
+    from python.model.chess_net import load_state_dict_weights
+
+    # Target model: 16 blocks, 192 filters
+    target_model = ChessNet(num_blocks=16, num_filters=192)
+
+    # Source model: 12 blocks, 128 filters
+    src_model = ChessNet(num_blocks=12, num_filters=128)
+    src_sd = src_model.state_dict()
+
+    # 1. Metadata check: arch_blocks mismatch
+    ckpt_meta_blocks = {
+        "arch_blocks": 12,
+        "arch_filters": 192,
+        "model": src_sd,
+    }
+    with pytest.raises(ValueError, match="Architecture mismatch.*arch_blocks=12.*num_blocks=16"):
+        target_model.load_state_dict_weights(ckpt_meta_blocks)
+
+    # 2. Metadata check: arch_filters mismatch
+    ckpt_meta_filters = {
+        "arch_blocks": 16,
+        "arch_filters": 128,
+        "model": src_sd,
+    }
+    with pytest.raises(
+        ValueError, match="Architecture mismatch.*arch_filters=128.*num_filters=192"
+    ):
+        load_state_dict_weights(target_model, ckpt_meta_filters)
+
+    # 3. Shape inference check on raw state_dict without metadata (blocks mismatch)
+    with pytest.raises(ValueError, match="Architecture mismatch.*12 residual blocks.*16"):
+        target_model.load_state_dict_weights(src_sd)
+
+    # 4. Shape inference check: stem filter mismatch
+    same_blocks_diff_filters = ChessNet(num_blocks=16, num_filters=64).state_dict()
+    with pytest.raises(ValueError, match="Architecture mismatch.*64 filters.*192"):
+        target_model.load_state_dict_weights(same_blocks_diff_filters)
+
+    # 5. Matching architecture succeeds
+    matching_model = ChessNet(num_blocks=16, num_filters=192)
+    matching_sd = matching_model.state_dict()
+    target_model.load_state_dict_weights(matching_sd)
+
+
+def test_forward_fp16_policy_mask_no_nan():
+    """ZC-056: -1e4 mask in float16 avoids overflow, -inf, and NaN logits."""
+    model = ChessNet(num_blocks=2, num_filters=32).half()
+    model.eval()
+
+    batch_size = 2
+    x = torch.randn(batch_size, 19, 8, 8, dtype=torch.float16)
+
+    # Create legal move mask where first 5 actions are legal, others illegal
+    legal_mask = torch.zeros(batch_size, 4672, dtype=torch.bool)
+    legal_mask[:, :5] = True
+
+    policy_logits, wdl_logits = model(x, legal_mask=legal_mask)
+
+    assert policy_logits.dtype == torch.float16
+    assert not torch.isnan(policy_logits).any(), "policy_logits contains NaN in float16"
+    assert not torch.isnan(wdl_logits).any(), "wdl_logits contains NaN in float16"
+
+    # Verify illegal moves are filled with -1e4 (finite in float16, max is 65504)
+    assert (policy_logits[:, 5:] == -1e4).all(), "Masked illegal moves must be -1e4"
+
+    # Softmax must be well-behaved
+    probs = torch.softmax(policy_logits, dim=-1)
+    assert not torch.isnan(probs).any(), "Softmax output contains NaN"
+    assert (probs[:, 5:] == 0.0).all(), "Illegal moves must have 0 probability"
+    assert torch.allclose(
+        probs.sum(dim=-1), torch.ones(batch_size, dtype=torch.float16), atol=1e-3
+    ), "Probabilities must sum to 1"

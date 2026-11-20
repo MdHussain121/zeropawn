@@ -61,6 +61,11 @@ _ALLOCATION_MARGINS: dict[str, float] = {
     "clock": 0.8,  # soft clock: leave 20% headroom
 }
 
+# Default move overhead (ms) reserved to accommodate leaf evaluation latency,
+# IPC transmission, and move selection before deadline expiration (ZC-116).
+DEFAULT_MOVE_OVERHEAD_MS = 50.0
+move_overhead = DEFAULT_MOVE_OVERHEAD_MS
+
 # EWMA smoothing factor for observed throughput.
 _EWMA_ALPHA = 0.3
 
@@ -73,7 +78,12 @@ _MIN_ELAPSED_SEC = 0.001
 _MAX_PLAUSIBLE_RATE = 20_000.0
 
 
-def allocate_clock_ms(total_ms: float, inc_ms: float, moves_to_go: Optional[int] = None) -> float:
+def allocate_clock_ms(
+    total_ms: float,
+    inc_ms: float,
+    moves_to_go: Optional[int] = None,
+    move_overhead_ms: float = DEFAULT_MOVE_OVERHEAD_MS,
+) -> float:
     """Wall-clock budget (ms) for one move from the remaining clock.
 
     Keeps the repo's established allocation shape (about 1/30 of the remaining
@@ -82,12 +92,37 @@ def allocate_clock_ms(total_ms: float, inc_ms: float, moves_to_go: Optional[int]
     """
     if total_ms <= 0:
         return 0.0
+
     if moves_to_go is not None and moves_to_go > 0:
-        share = total_ms / max(1, min(moves_to_go, 40))
+        if moves_to_go == 1:
+            # ZC-117: Final move before time control must reserve an execution margin.
+            # Allocate at most 0.85 * remaining_time.
+            share = total_ms * 0.85
+        else:
+            share = total_ms / max(1, min(moves_to_go, 40))
     else:
         share = total_ms / 30.0
+
     allocated = share + inc_ms
-    return max(100.0, min(allocated, 10_000.0))
+    allocated = min(allocated, 10_000.0)
+
+    # ZC-117: movestogo == 1 allocation must not exceed 0.85 * remaining_time
+    if moves_to_go == 1:
+        allocated = min(allocated, total_ms * 0.85)
+
+    # ZC-114, ZC-115, ZC-116:
+    # Under low clock (< 200 ms), clamp to min(remaining_time * 0.5, allocated)
+    # so the 100ms floor does not overcommit and cause immediate forfeit (ZC-114).
+    # Regardless of increment, allocated time must never exceed remaining_time - safety_margin (ZC-115).
+    # Maintain move_overhead safety margin to accommodate leaf eval batch latency (ZC-116).
+    if total_ms < 200.0:
+        allocated = min(total_ms * 0.5, max(100.0, allocated))
+    else:
+        safety_margin = max(0.0, float(move_overhead_ms))
+        max_spendable = max(1.0, total_ms - safety_margin)
+        allocated = max(100.0, min(allocated, max_spendable))
+
+    return float(allocated)
 
 
 class SearchTimeManager:
@@ -97,7 +132,9 @@ class SearchTimeManager:
     the estimator is deterministic and unit-testable.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, move_overhead: float = DEFAULT_MOVE_OVERHEAD_MS) -> None:
+        self.move_overhead = float(move_overhead)
+        self.move_overhead_ms = float(move_overhead)
         self._ewma: dict[ThroughputKey, float] = {}
         self._samples: dict[ThroughputKey, int] = {}
 

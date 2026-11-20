@@ -430,6 +430,26 @@ def execute_operation_from_interactive(
 
     try:
         sub_args = parser.parse_args(tokens)
+
+        # Resolve configuration honoring strict 5-tier precedence (ZC-118):
+        from python.cli.config import propagate_resolved_to_args, resolve_configuration
+        from python.cli.presets import get_preset_by_id
+
+        preset_dict = None
+        preset_id = getattr(sub_args, "preset", None)
+        if preset_id:
+            preset_dict = get_preset_by_id(preset_id)
+
+        resolved = resolve_configuration(
+            command_name=getattr(sub_args, "command", "") or (tokens[0] if tokens else ""),
+            cli_args=sub_args,
+            preset_dict=preset_dict,
+            config_path=getattr(sub_args, "config", None),
+            raw_argv=tokens,
+        )
+        setattr(sub_args, "_resolved_config", resolved)
+        propagate_resolved_to_args(resolved, sub_args, parser=parser)
+
         if hasattr(sub_args, "func"):
             return sub_args.func(sub_args)
         else:
@@ -482,6 +502,19 @@ def launch_preset_quick(preset_id: str) -> int:
 
     try:
         sub_args = parser.parse_args(tokens)
+
+        from python.cli.config import propagate_resolved_to_args, resolve_configuration
+
+        resolved = resolve_configuration(
+            command_name=getattr(sub_args, "command", "") or (tokens[0] if tokens else ""),
+            cli_args=sub_args,
+            preset_dict=p,
+            config_path=getattr(sub_args, "config", None),
+            raw_argv=tokens,
+        )
+        setattr(sub_args, "_resolved_config", resolved)
+        propagate_resolved_to_args(resolved, sub_args, parser=parser)
+
         if hasattr(sub_args, "func"):
             return sub_args.func(sub_args)
         else:
@@ -503,6 +536,32 @@ def launch_preset_quick(preset_id: str) -> int:
                 torch.cuda.ipc_collect()
         except Exception:
             pass
+
+
+def get_initial_params_for_op(op: OperationDef) -> Dict[str, Any]:
+    """Retrieve initial parameters for an operation, honoring resolved configuration tiers."""
+    from python.cli.config import resolve_configuration
+
+    cmd_parts = op.direct_command.split()
+    cmd_name = ""
+    if cmd_parts:
+        if cmd_parts[0] in ("chess", "zeropawn"):
+            cmd_parts = cmd_parts[1:]
+        if cmd_parts:
+            cmd_name = cmd_parts[0]
+
+    resolved = resolve_configuration(command_name=cmd_name)
+    params: Dict[str, Any] = {}
+    for arg in op.arguments:
+        rec = resolved.get_record(arg.name)
+        if rec is None and hasattr(arg, "flag") and arg.flag:
+            flag_derived = arg.flag.lstrip("-").replace("-", "_")
+            rec = resolved.get_record(flag_derived)
+        if rec is not None and rec.is_override:
+            params[arg.name] = rec.effective_value
+        else:
+            params[arg.name] = arg.default
+    return params
 
 
 def run_operation_selection_flow(op: OperationDef, active_model: Optional[Path]) -> None:
@@ -633,7 +692,7 @@ def run_operation_selection_flow(op: OperationDef, active_model: Optional[Path])
 
         elif choice == "1":
             # Quick run
-            default_params = {a.name: a.default for a in op.arguments}
+            default_params = get_initial_params_for_op(op)
             execute_operation_from_interactive(op, default_params, active_model)
             wait_for_enter("\nPress [Enter] to continue...")
             return
@@ -649,7 +708,7 @@ def run_operation_selection_flow(op: OperationDef, active_model: Optional[Path])
 
         elif choice == "3":
             # Custom arguments
-            default_params = {a.name: a.default for a in op.arguments}
+            default_params = get_initial_params_for_op(op)
             updated = enter_custom_arguments_mode(op, default_params)
             if updated is not None:
                 execute_operation_from_interactive(op, updated, active_model)

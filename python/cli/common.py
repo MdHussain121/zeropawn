@@ -434,41 +434,30 @@ def validate_fen_or_raise(fen: str) -> str:
 
 
 def resolve_stockfish(path: Optional[Union[str, Path]] = None) -> Optional[Path]:
-    """Allowlisted Stockfish resolver: must live under REPO_ROOT/tools, end .exe, exist."""
-    tools_base = (REPO_ROOT / "tools").resolve()
+    """Stockfish resolver: allows STOCKFISH_PATH, explicit path, or tools/ fallback (ZC-053)."""
+    if path is None and "STOCKFISH_PATH" in os.environ:
+        path = os.environ["STOCKFISH_PATH"]
+
     if path is not None:
         s = str(path)
         if "\x00" in s:
             raise ValueError("Invalid stockfish path: NUL byte.")
         p = Path(s)
         if not p.is_absolute():
-            p = REPO_ROOT / p
-        rp = p.resolve()
-        try:
-            rp.relative_to(tools_base)
-        except ValueError:
-            raise ValueError(f"Stockfish path must be inside tools/: {s!r}") from None
+            # Check relative to cwd first, then REPO_ROOT
+            if p.is_file():
+                rp = p.resolve()
+            else:
+                rp = (REPO_ROOT / p).resolve()
+        else:
+            rp = p.resolve()
         if sys.platform == "win32" and rp.suffix.lower() != ".exe":
             raise ValueError(f"Stockfish path must end with .exe on Windows: {s!r}")
         if not rp.is_file():
             raise FileNotFoundError(f"Stockfish binary not found: {rp}")
         return rp
-    # Default allowlist candidates
-    candidates = [
-        REPO_ROOT / "tools" / "stockfish.exe",
-        REPO_ROOT / "tools" / "stockfish",
-        REPO_ROOT / "tools" / "stockfish" / "stockfish-windows-x86-64-avx2.exe",
-        REPO_ROOT / "tools" / "stockfish" / "stockfish" / "stockfish-windows-x86-64-avx2.exe",
-    ]
-    for c in candidates:
-        if c.is_file():
-            return c
-    which_sf = shutil.which("stockfish")
-    if which_sf:
-        logger.warning("Stockfish shutil.which fallback used: %s", which_sf)
-        print_warning(f"Using system Stockfish fallback: {which_sf}")
-        return Path(which_sf)
-    return None
+
+    return get_default_stockfish_path()
 
 
 def wait_for_enter(prompt: str = "\nPress [Enter] to continue...") -> None:
@@ -481,23 +470,32 @@ def wait_for_enter(prompt: str = "\nPress [Enter] to continue...") -> None:
 
 
 def get_default_stockfish_path() -> Optional[Path]:
-    """Find Stockfish executable in tools/ or system PATH."""
+    """Find Stockfish executable in tools/ or system PATH, checking STOCKFISH_PATH first (ZC-053)."""
+    env_sf = os.environ.get("STOCKFISH_PATH")
+    if env_sf:
+        p = Path(env_sf)
+        if p.is_file():
+            return p.resolve()
+
     candidates = [
+        REPO_ROOT / "tools" / "stockfish" / "stockfish-windows-x86-64-modern.exe",
+        REPO_ROOT / "tools" / "stockfish" / "stockfish-windows-x86-64-avx2.exe",
         REPO_ROOT / "tools" / "stockfish.exe",
+        REPO_ROOT / "tools" / "stockfish" / "stockfish.exe",
         REPO_ROOT / "tools" / "stockfish" / "stockfish-windows-x86-64-avx2.exe",
         REPO_ROOT / "tools" / "stockfish" / "stockfish" / "stockfish-windows-x86-64-avx2.exe",
         REPO_ROOT / "tools" / "stockfish",
     ]
     for c in candidates:
         if c.is_file():
-            return c
+            return c.resolve()
 
     # Check system path (fallback, warn since outside allowlist)
     which_sf = shutil.which("stockfish")
     if which_sf:
         logger.warning("Stockfish shutil.which fallback used: %s", which_sf)
         print_warning(f"Using system Stockfish fallback: {which_sf}")
-        return Path(which_sf)
+        return Path(which_sf).resolve()
 
     return None
 

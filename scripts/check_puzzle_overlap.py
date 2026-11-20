@@ -85,19 +85,11 @@ def _resolve(path: str | Path) -> Path:
     return p
 
 
-def position_key(fen: str) -> str:
-    """Position identity: piece placement, side to move, castling, en passant.
-
-    Halfmove clock and fullmove number are excluded because they do not change the
-    position's identity for training/evaluation contamination purposes.
-    """
-    fields = fen.strip().split()
-    if len(fields) < 4:
-        return fen.strip()
-    placement, side, castling, ep = fields[0], fields[1], fields[2], fields[3]
-    if ep == "-":
-        ep = ""
-    return f"{placement} {side} {castling} {ep}"
+from python.data.eval_certification import (
+    certified_subset as certified_subset,
+    get_puzzle_fens as get_puzzle_fens,
+    position_key as position_key,
+)
 
 
 def _sha256(path: Path) -> str:
@@ -124,7 +116,8 @@ def load_overlap_keys(paths: Sequence[Path]) -> tuple[set[str], set[str]]:
         for row in read_rows(path):
             if row.get("PuzzleId"):
                 ids.add(row["PuzzleId"])
-            fens.add(position_key(row["FEN"]))
+            for f in get_puzzle_fens(row):
+                fens.add(position_key(f))
     return ids, fens
 
 
@@ -202,44 +195,12 @@ def evaluate(
     either = 0
     for row in eval_rows:
         by_id = bool(row.get("PuzzleId")) and row["PuzzleId"] in train_ids
-        by_fen = position_key(row["FEN"]) in train_fens
+        puzzle_fens = get_puzzle_fens(row)
+        by_fen = any(position_key(f) in train_fens for f in puzzle_fens)
         id_hits += int(by_id)
         fen_hits += int(by_fen)
         either += int(by_id or by_fen)
     return {"total": len(eval_rows), "id": id_hits, "fen": fen_hits, "either": either}
-
-
-def certified_subset(
-    eval_rows: Sequence[dict[str, str]],
-    train_ids: set[str],
-    train_fens: set[str],
-    max_puzzles: int | None,
-    min_rating: int | None,
-    max_rating: int | None,
-) -> list[dict[str, str]]:
-    """Non-overlapping puzzles, deterministically sampled from the rating band."""
-    candidates: list[dict[str, str]] = []
-    for row in eval_rows:
-        if row.get("PuzzleId") and row["PuzzleId"] in train_ids:
-            continue
-        if position_key(row["FEN"]) in train_fens:
-            continue
-        try:
-            rating = int(float(row.get("Rating", "")))
-        except (TypeError, ValueError):
-            continue
-        if min_rating is not None and rating < min_rating:
-            continue
-        if max_rating is not None and rating > max_rating:
-            continue
-        candidates.append(row)
-
-    # Deterministic order: by rating then puzzle id, so the selection is reproducible.
-    candidates.sort(key=lambda r: (int(float(r["Rating"])), r["PuzzleId"]))
-    if max_puzzles is not None and len(candidates) > max_puzzles:
-        step = len(candidates) / float(max_puzzles)
-        candidates = [candidates[int(i * step)] for i in range(max_puzzles)]
-    return candidates
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -274,6 +235,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-puzzles", type=int, default=None, help="Cap the certified set size")
     p.add_argument("--min-rating", type=int, default=None, help="Minimum puzzle rating")
     p.add_argument("--max-rating", type=int, default=None, help="Maximum puzzle rating")
+    p.add_argument(
+        "--shard-keys",
+        nargs="*",
+        default=None,
+        help="Shard keys to stratify subset sampling across (e.g. theme rating)",
+    )
     p.add_argument(
         "--fail-on-overlap",
         action="store_true",
@@ -353,6 +320,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             max_puzzles=args.max_puzzles,
             min_rating=args.min_rating,
             max_rating=args.max_rating,
+            shard_keys=args.shard_keys,
         )
         if not subset:
             print("ERROR: no disjoint puzzles available for the requested band", file=sys.stderr)

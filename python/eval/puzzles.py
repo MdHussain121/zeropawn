@@ -1,16 +1,17 @@
-"""Puzzle evaluation benchmark on a fixed set of 1,000 Lichess puzzles (1200-1600).
+"""Puzzle evaluation benchmark on a certified set of 1,000 Lichess puzzles (1200-1800).
 
 Contract:
-- Fixed set of 1,000 Lichess puzzles rated 1200-1600 (do not change the set).
-- Reusable across checkpoints every 6 hours.
-- Computes solve rate (fraction of puzzles where engine's selected move matches solution).
+- Certified set of 1,000 Lichess puzzles (data/puzzles/eval_certified_1200_1800.csv).
+- Verified disjoint from training datasets using post-move FENs (ZC-032).
+- Multi-ply puzzle solving: requires correct moves across all player plies (ZC-033).
+- Computes solve rate (fraction of puzzles where engine finds full solution).
 """
 
 from __future__ import annotations
 
 import csv
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 import numpy as np
@@ -34,10 +35,11 @@ class Puzzle:
     opponent_move: str
     solution_move: str
     rating: int
+    moves: list[str] = field(default_factory=list)
 
 
 def load_puzzles(
-    csv_path: Union[str, Path] = "data/puzzles/lichess_puzzles_1000_1200_1600.csv",
+    csv_path: Union[str, Path] = "data/puzzles/eval_certified_1200_1800.csv",
 ) -> list[Puzzle]:
     """Load puzzles from the CSV file, or all CSV files if a directory is given."""
     csv_path = Path(csv_path)
@@ -71,9 +73,26 @@ def load_puzzles(
                     opponent_move=opp_move,
                     solution_move=sol_move,
                     rating=rating,
+                    moves=moves,
                 )
             )
     return puzzles
+
+
+def select_puzzle_subset(
+    puzzles: list[Puzzle], max_puzzles: Optional[int] = None
+) -> list[Puzzle]:
+    """Sample puzzles uniformly across the rating distribution when max_puzzles is specified.
+
+    ZC-110 / PUZZLE-06: Naive sequential slicing [:max_puzzles] selects only the lowest
+    rating tier (e.g. 1200-1221) from sorted benchmark sets, producing unrepresentative
+    inflated solve rates and leaving higher tiers untested.
+    """
+    if max_puzzles is None or max_puzzles <= 0 or len(puzzles) <= max_puzzles:
+        return puzzles
+    sorted_puzzles = sorted(puzzles, key=lambda p: (p.rating, p.puzzle_id))
+    step = len(sorted_puzzles) / float(max_puzzles)
+    return [sorted_puzzles[int(i * step)] for i in range(max_puzzles)]
 
 
 class PuzzleEvaluator:
@@ -84,7 +103,7 @@ class PuzzleEvaluator:
         model: ChessNet,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         puzzles: Optional[list[Puzzle]] = None,
-        puzzle_csv_path: Union[str, Path] = "data/puzzles/lichess_puzzles_1000_1200_1600.csv",
+        puzzle_csv_path: Union[str, Path] = "data/puzzles/eval_certified_1200_1800.csv",
         search_mode: str = "serial",
         batch_size: Union[int, str] = 16,
     ) -> None:
@@ -104,16 +123,19 @@ class PuzzleEvaluator:
         self.batch_size = resolve_batch_size(batch_size, workload="puzzles", default=16)
 
     @torch.no_grad()
-    def evaluate_policy(self, batch_size: int = 128) -> dict[str, float]:
+    def evaluate_policy(
+        self, batch_size: int = 128, max_puzzles: Optional[int] = None
+    ) -> dict[str, float]:
         """Evaluate top-1 move match from the policy head (masked with legal moves)."""
         solved = 0
-        total = len(self.puzzles)
+        puzzles_to_eval = select_puzzle_subset(self.puzzles, max_puzzles)
+        total = len(puzzles_to_eval)
         if total == 0:
             return {"solve_rate": 0.0, "total": 0, "solved": 0}
 
         # Process in batches
         for i in range(0, total, batch_size):
-            batch_puzzles = self.puzzles[i : i + batch_size]
+            batch_puzzles = puzzles_to_eval[i : i + batch_size]
             games: list[zeropawn_cpp.ChessGame] = []
             valid_puzzles: list[Puzzle] = []
 
@@ -161,7 +183,61 @@ class PuzzleEvaluator:
                             best_prob = prob
                             best_move = m
 
-                if best_move == p.solution_move:
+                puzzle_moves = (
+                    p.moves if getattr(p, "moves", None) else [p.opponent_move, p.solution_move]
+                )
+                if best_move != puzzle_moves[1]:
+                    continue
+
+                if len(puzzle_moves) <= 2:
+                    solved += 1
+                    continue
+
+                # ZC-033: Multi-ply puzzle solving across all player plies
+                multi_solved = True
+                curr_g = g.clone()
+                curr_g.make_move_uci(best_move)
+
+                for ply_idx in range(2, len(puzzle_moves), 2):
+                    opp_m = puzzle_moves[ply_idx]
+                    if not curr_g.is_legal(opp_m):
+                        multi_solved = False
+                        break
+                    curr_g.make_move_uci(opp_m)
+
+                    if ply_idx + 1 >= len(puzzle_moves):
+                        break
+                    expected_m = puzzle_moves[ply_idx + 1]
+
+                    curr_legals = curr_g.legal_moves_uci()
+                    if not curr_legals:
+                        multi_solved = False
+                        break
+
+                    pl = zeropawn_cpp.encode_state(curr_g)
+                    t = torch.from_numpy(pl).unsqueeze(0).to(self.device)
+                    if self.device == "cuda":
+                        t = t.to(memory_format=torch.channels_last)
+                    with torch.amp.autocast(self.device, dtype=torch.bfloat16):
+                        lgt, _ = self.model(t)
+                    probs = torch.softmax(lgt.float(), dim=-1).squeeze(0).cpu().numpy()
+
+                    cand_best = None
+                    cand_best_prob = -1.0
+                    for m in curr_legals:
+                        idx = zeropawn_cpp.move_to_index(curr_g, m)
+                        if 0 <= idx < NUM_ACTIONS:
+                            prob = probs[idx]
+                            if prob > cand_best_prob:
+                                cand_best_prob = prob
+                                cand_best = m
+
+                    if cand_best != expected_m:
+                        multi_solved = False
+                        break
+                    curr_g.make_move_uci(cand_best)
+
+                if multi_solved:
                     solved += 1
 
         solve_rate = solved / total if total > 0 else 0.0
@@ -181,7 +257,7 @@ class PuzzleEvaluator:
         """Evaluate puzzles using C++ MCTS search (deterministic, no noise)."""
         require_serial_search(self.search_mode, "PuzzleEvaluator.evaluate_mcts")
         solved = 0
-        puzzles_to_eval = self.puzzles[:max_puzzles] if max_puzzles else self.puzzles
+        puzzles_to_eval = select_puzzle_subset(self.puzzles, max_puzzles)
         total = len(puzzles_to_eval)
         effective_batch_size = max(
             1, int(batch_size if batch_size is not None else self.batch_size)
@@ -244,16 +320,43 @@ class PuzzleEvaluator:
                 g = zeropawn_cpp.ChessGame(p.fen)
             except ValueError:
                 continue  # malformed dataset row (strict FEN gate)
-            if not g.is_legal(p.opponent_move):
+            puzzle_moves = (
+                p.moves if getattr(p, "moves", None) else [p.opponent_move, p.solution_move]
+            )
+            if len(puzzle_moves) < 2:
                 continue
-            g.make_move_uci(p.opponent_move)
-            mcts.clear()
-            if self.search_mode == "batched":
-                res = mcts.search_batched(g, num_simulations, effective_batch_size, batched_eval_fn)
-            else:
-                res = mcts.search(g, num_simulations, eval_fn)
-            best_uci = g.action_to_string(res.best_action)
-            if best_uci == p.solution_move:
+
+            # ZC-033: Loop through all player plies; award credit only if correct at every turn
+            solved_puzzle = True
+            for ply_idx in range(0, len(puzzle_moves), 2):
+                opp_m = puzzle_moves[ply_idx]
+                if not g.is_legal(opp_m):
+                    solved_puzzle = False
+                    break
+                g.make_move_uci(opp_m)
+
+                if ply_idx + 1 >= len(puzzle_moves):
+                    break
+                expected_player_m = puzzle_moves[ply_idx + 1]
+
+                mcts.clear()
+                if self.search_mode == "batched":
+                    res = mcts.search_batched(
+                        g, num_simulations, effective_batch_size, batched_eval_fn
+                    )
+                else:
+                    res = mcts.search(g, num_simulations, eval_fn)
+                best_uci = g.action_to_string(res.best_action)
+
+                if best_uci != expected_player_m:
+                    solved_puzzle = False
+                    break
+                if not g.is_legal(best_uci):
+                    solved_puzzle = False
+                    break
+                g.make_move_uci(best_uci)
+
+            if solved_puzzle:
                 solved += 1
 
         solve_rate = solved / total if total > 0 else 0.0

@@ -118,8 +118,26 @@ def run_configuration_wizard(
     elif op.id in _WIZARD_SESSION_STATE:
         effective_params = dict(_WIZARD_SESSION_STATE[op.id])
     else:
+        from python.cli.config import resolve_configuration
+
+        cmd_parts = op.direct_command.split()
+        cmd_name = ""
+        if cmd_parts:
+            if cmd_parts[0] in ("chess", "zeropawn"):
+                cmd_parts = cmd_parts[1:]
+            if cmd_parts:
+                cmd_name = cmd_parts[0]
+
+        resolved = resolve_configuration(command_name=cmd_name)
         for arg in op.arguments:
-            effective_params[arg.name] = arg.default
+            rec = resolved.get_record(arg.name)
+            if rec is None and hasattr(arg, "flag") and arg.flag:
+                flag_derived = arg.flag.lstrip("-").replace("-", "_")
+                rec = resolved.get_record(flag_derived)
+            if rec is not None and rec.is_override:
+                effective_params[arg.name] = rec.effective_value
+            else:
+                effective_params[arg.name] = arg.default
 
     selected_model: Optional[Path] = initial_model
     if selected_model is None and op.id in _WIZARD_SELECTED_MODELS:

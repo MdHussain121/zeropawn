@@ -23,7 +23,7 @@ import pytest
 import torch
 import zeropawn_cpp
 from python.model.chess_net import ChessNet
-from python.eval.puzzles import Puzzle, load_puzzles, PuzzleEvaluator
+from python.eval.puzzles import Puzzle, load_puzzles, PuzzleEvaluator, select_puzzle_subset
 
 OPENING_LINE = [
     "e2e4",
@@ -229,3 +229,31 @@ def test_puzzle_evaluator_batched_search(puzzle_csv: Path):
     assert res["batch_size"] == 8
     assert res["total"] == 2
     assert 0.0 <= res["solve_rate"] <= 1.0
+
+
+def test_select_puzzle_subset_uniform_stratification():
+    """ZC-110 / PUZZLE-06: Subset evaluation must sample uniformly across the rating distribution."""
+    # Create 1000 synthetic puzzles with ratings from 1200 to 1800
+    puzzles = [
+        Puzzle(
+            puzzle_id=f"p_{i}",
+            fen="8/8/8/8/8/8/8/K6k w - - 0 1",
+            opponent_move="a1a2",
+            solution_move="h1h2",
+            rating=1200 + int((600 * i) / 1000),
+        )
+        for i in range(1000)
+    ]
+    # Naive slicing would test only ratings 1200..1259
+    naive = puzzles[:100]
+    assert naive[0].rating == 1200
+    assert naive[-1].rating <= 1260
+
+    # select_puzzle_subset must sample across the full rating distribution
+    subset = select_puzzle_subset(puzzles, max_puzzles=100)
+    assert len(subset) == 100
+    assert subset[0].rating == 1200
+    assert subset[-1].rating >= 1790
+    # Median puzzle should be near the midpoint rating 1500
+    median_rating = subset[50].rating
+    assert 1480 <= median_rating <= 1520

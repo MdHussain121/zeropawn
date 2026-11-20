@@ -58,6 +58,7 @@ def make_split_with_masks(split_dir: Path, n: int, masks: np.ndarray | None) -> 
     np.asarray([0, 1, 2, 0] * (n // 4), dtype=np.uint8).tofile(split_dir / "outcomes.bin")
     np.asarray([1000 + i for i in range(n)], dtype=np.uint64).tofile(split_dir / "game_ids.bin")
     np.asarray([10 + i for i in range(n)], dtype=np.int16).tofile(split_dir / "plies.bin")
+    np.asarray([1] * n, dtype=np.uint8).tofile(split_dir / "stm.bin")
     if masks is not None:
         masks.tofile(split_dir / "masks.bin")
     meta = {

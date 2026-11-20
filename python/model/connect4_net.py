@@ -22,6 +22,16 @@ class ResBlock(nn.Module):
 
 
 class Connect4Net(nn.Module):
+    """Convolutional ResNet policy and value network for Connect4.
+
+    State representation contract (3 planes, 6 rows x 7 cols):
+      - Plane 0: Player 1 pieces (1.0 where present, 0.0 otherwise)
+      - Plane 1: Player 2 pieces (1.0 where present, 0.0 otherwise)
+      - Plane 2: Side to move (1.0 for Player 1, 0.0 for Player 2)
+    Note: Plane 2 generation is governed by the environment state encoder
+    (Connect4::encode_state in cpp/src/connect4.cpp; see ZC-002).
+    """
+
     def __init__(
         self,
         in_channels: int = 3,

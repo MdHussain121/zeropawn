@@ -49,7 +49,12 @@ from python.cli.common import (
 )
 from python.model.checkpoint_registry import DefaultCheckpointError
 from python.model.chess_net import ChessNet
-from python.uci.time_management import SearchTimeManager, ThroughputKey, allocate_clock_ms
+from python.uci.time_management import (
+    DEFAULT_MOVE_OVERHEAD_MS,
+    SearchTimeManager,
+    ThroughputKey,
+    allocate_clock_ms,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +158,8 @@ class UCIEngine:
         # Mode-aware time management (audit H-3): throughput observations are
         # EWMA'd per (device, search_mode, batch_size); cold start uses a
         # conservative per-configuration default instead of a hardcoded rate.
-        self.time_manager = SearchTimeManager()
+        self.move_overhead: float = DEFAULT_MOVE_OVERHEAD_MS
+        self.time_manager = SearchTimeManager(move_overhead=self.move_overhead)
         self._last_search_ran = False
         self.last_engine_action: Optional[int] = None
         self.last_engine_move: Optional[str] = None
@@ -277,17 +283,16 @@ class UCIEngine:
                     mtg = max(1, int(float(arg_dict["movestogo"])))
                 except (TypeError, ValueError):
                     mtg = None
+            overhead = getattr(self, "move_overhead", DEFAULT_MOVE_OVERHEAD_MS)
+            allocated_ms = allocate_clock_ms(
+                total_time_ms, inc_ms, mtg, move_overhead_ms=overhead
+            )
             if tm is not None and tp_key is not None:
                 # allocate_clock_ms preserves the established /30 + inc policy
                 # with the /40 movestogo clamp; SearchTimeManager applies the
                 # soft 0.8 clock margin.
-                allocated_ms = allocate_clock_ms(total_time_ms, inc_ms, mtg)
                 sims = max(10, min(10000, tm.sims_for_budget(tp_key, allocated_ms, "clock")))
             else:
-                allocated_ms = (total_time_ms / 30.0) + (inc_ms * 0.9)
-                allocated_ms = max(100.0, min(allocated_ms, total_time_ms * 0.4, 10_000.0))
-                margin_ms = min(100.0, allocated_ms * 0.05)
-                allocated_ms = max(1.0, allocated_ms - margin_ms)
                 sims = max(20, int((allocated_ms / 1000.0) * rate))
             return (sims, now + allocated_ms / 1000.0, False)
 
@@ -399,6 +404,16 @@ class UCIEngine:
             # Single-line reason for the stdout info string (readiness
             # contract); full detail stays on the stderr log.
             self._init_error = " ".join(f"{type(e).__name__}: {e}".split())
+            self._init_done = False
+            self._model_required = True
+            self.checkpoint_path = path
+            self.model = None
+            self.model_info = {}
+            if hasattr(self, "mcts") and self.mcts is not None:
+                self.mcts.clear()
+            self.last_engine_action = None
+            self.last_engine_move = None
+            self.prev_moves_at_search = None
             logger.error("Failed to load model from %s: %s", path, e)
             return False
 
@@ -791,7 +806,15 @@ class UCIEngine:
                     opt_val = ""
 
                 if opt_name == "weightsfile":
-                    self._load_model(opt_val)
+                    if not self._load_model(opt_val):
+                        reason = self._init_error or "failed to load weights file"
+                        sys.stdout.write(f"info string error loading weights: {reason}\n")
+                        sys.stdout.flush()
+                elif opt_name in ("move overhead", "move_overhead", "moveoverhead"):
+                    self.move_overhead = max(0.0, float(opt_val))
+                    if self.time_manager is not None:
+                        self.time_manager.move_overhead = self.move_overhead
+                        self.time_manager.move_overhead_ms = self.move_overhead
                 elif opt_name == "simulations":
                     self.default_sims = int(opt_val)
                 elif opt_name in ("cp_uct", "cpuct", "c_puct"):
@@ -925,14 +948,35 @@ class UCIEngine:
             new_moves: List[str] = []
             if moves_idx is not None:
                 for move_uci in tokens[moves_idx + 1 :]:
-                    if new_game.is_legal(move_uci):
-                        new_game.make_move_uci(move_uci)
-                        new_moves.append(move_uci)
+                    try:
+                        legal = new_game.is_legal(move_uci)
+                    except Exception:
+                        legal = False
+                    if legal:
+                        try:
+                            new_game.make_move_uci(move_uci)
+                            new_moves.append(move_uci)
+                        except Exception as e:
+                            logger.error(
+                                "Failed to make move '%s' in position command: %s, rejecting position command",
+                                move_uci,
+                                e,
+                            )
+                            sys.stdout.write(
+                                f"info string rejected invalid move in position command: {move_uci}\n"
+                            )
+                            sys.stdout.flush()
+                            return True
                     else:
-                        logger.warning(
-                            "Illegal move in position command: '%s', stopping move replay", move_uci
+                        logger.error(
+                            "Illegal move in position command: '%s', rejecting position command and keeping existing position",
+                            move_uci,
                         )
-                        break
+                        sys.stdout.write(
+                            f"info string rejected illegal move in position command: {move_uci}\n"
+                        )
+                        sys.stdout.flush()
+                        return True
 
             # Check if subtree reuse can advance root to resulting position
             reused = False

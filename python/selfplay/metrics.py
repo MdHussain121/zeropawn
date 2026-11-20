@@ -23,6 +23,7 @@ import csv
 import logging
 import os
 import subprocess
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -129,6 +130,7 @@ class MetricsTracker:
             self._init_csv()
 
         self.window_size = window_size
+        self._lock = threading.RLock()
         self.start_time = time.perf_counter()
         self.last_flush_time = self.start_time
 
@@ -278,47 +280,50 @@ class MetricsTracker:
         never counted as a played or drawn game — it increments the dedicated
         aborted counter and returns.
         """
-        if (
-            getattr(summary, "aborted", False)
-            or getattr(summary, "termination_reason", "") == "aborted"
-        ):
-            self.total_aborted_games += 1
-            return
-        self.total_games += 1
-        self.total_plies += summary.length_plies
-        self.total_simulations += summary.total_simulations
+        with self._lock:
+            if (
+                getattr(summary, "aborted", False)
+                or getattr(summary, "termination_reason", "") == "aborted"
+            ):
+                self.total_aborted_games += 1
+                return
+            self.total_games += 1
+            self.total_plies += summary.length_plies
+            self.total_simulations += summary.total_simulations
 
-        if summary.result == "1/2-1/2":
-            self.total_draws += 1
-        if summary.resigned:
-            self.total_resigns += 1
-        if summary.would_have_resigned:
-            self.total_would_have_resigned += 1
-            if summary.is_false_resign:
-                self.total_false_resigns += 1
+            if summary.result == "1/2-1/2":
+                self.total_draws += 1
+            if summary.resigned:
+                self.total_resigns += 1
+            if summary.would_have_resigned:
+                self.total_would_have_resigned += 1
+                if summary.is_false_resign:
+                    self.total_false_resigns += 1
 
-        self.recent_game_durations.append(summary.duration_sec)
-        self.recent_game_plies.append(summary.length_plies)
-        self.recent_simulations.append(summary.total_simulations)
-        self.latest_model_version = max(self.latest_model_version, summary.model_version)
+            self.recent_game_durations.append(summary.duration_sec)
+            self.recent_game_plies.append(summary.length_plies)
+            self.recent_simulations.append(summary.total_simulations)
+            self.latest_model_version = max(self.latest_model_version, summary.model_version)
 
     def record_batch_inference(self, batch_size: int, max_batch_size: int) -> None:
         """Record inference batch fill rate."""
         fill_rate = float(batch_size) / float(max(1, max_batch_size))
-        self.recent_batch_fills.append(fill_rate)
+        with self._lock:
+            self.recent_batch_fills.append(fill_rate)
 
     def record_train_step(self, metrics: Dict[str, float]) -> None:
         """Record RL training step metrics."""
-        if "policy_entropy" in metrics:
-            self.recent_policy_entropies.append(metrics["policy_entropy"])
-        if "target_entropy" in metrics:
-            self.recent_target_entropies.append(metrics["target_entropy"])
-        if "actual_human_mix" in metrics:
-            self.recent_human_mixes.append(metrics["actual_human_mix"])
-        if "actual_tactical_mix" in metrics:
-            self.recent_tactical_mixes.append(metrics["actual_tactical_mix"])
-        elif "tactical_mix_ratio" in metrics:
-            self.recent_tactical_mixes.append(metrics["tactical_mix_ratio"])
+        with self._lock:
+            if "policy_entropy" in metrics:
+                self.recent_policy_entropies.append(metrics["policy_entropy"])
+            if "target_entropy" in metrics:
+                self.recent_target_entropies.append(metrics["target_entropy"])
+            if "actual_human_mix" in metrics:
+                self.recent_human_mixes.append(metrics["actual_human_mix"])
+            if "actual_tactical_mix" in metrics:
+                self.recent_tactical_mixes.append(metrics["actual_tactical_mix"])
+            elif "tactical_mix_ratio" in metrics:
+                self.recent_tactical_mixes.append(metrics["tactical_mix_ratio"])
 
     def get_latest_metrics(self) -> Dict[str, float]:
         """Return the latest computed set of 12 metrics."""
@@ -330,107 +335,108 @@ class MetricsTracker:
         model_version: Optional[int] = None,
     ) -> Dict[str, float]:
         """Compute the full set of 12 required metrics."""
-        now = time.perf_counter()
-        elapsed_total = max(1e-5, now - self.start_time)
+        with self._lock:
+            now = time.perf_counter()
+            elapsed_total = max(1e-5, now - self.start_time)
 
-        if buffer_size is not None:
-            self.latest_buffer_size = buffer_size
-        if model_version is not None:
-            self.latest_model_version = model_version
+            if buffer_size is not None:
+                self.latest_buffer_size = buffer_size
+            if model_version is not None:
+                self.latest_model_version = model_version
 
-        # 1. simulations_per_sec
-        sims_per_sec = float(self.total_simulations) / elapsed_total
+            # 1. simulations_per_sec
+            sims_per_sec = float(self.total_simulations) / elapsed_total
 
-        # 2. games_per_hour
-        games_per_hour = (float(self.total_games) / elapsed_total) * 3600.0
+            # 2. games_per_hour
+            games_per_hour = (float(self.total_games) / elapsed_total) * 3600.0
 
-        # 3. gpu_utilization
-        gpu_util, vram_used, _ = query_gpu_metrics()
+            # 3. gpu_utilization
+            gpu_util, vram_used, _ = query_gpu_metrics()
 
-        # 4. batch_fill_rate (instrumented from inference server, non-destructive)
-        batch_fill = 0.0
-        if self.inference_server is not None:
-            try:
-                batch_fill = float(self.inference_server.current_fill_rate)
-            except Exception:
-                pass
-        if batch_fill == 0.0:
-            batch_fill = (
-                float(sum(self.recent_batch_fills) / len(self.recent_batch_fills))
-                if self.recent_batch_fills
+            # 4. batch_fill_rate (instrumented from inference server, non-destructive)
+            batch_fill = 0.0
+            if self.inference_server is not None:
+                try:
+                    batch_fill = float(self.inference_server.current_fill_rate)
+                except Exception:
+                    pass
+            if batch_fill == 0.0:
+                batch_fill = (
+                    float(sum(self.recent_batch_fills) / len(self.recent_batch_fills))
+                    if self.recent_batch_fills
+                    else 0.0
+                )
+
+            # 5. draw_rate
+            draw_rate = float(self.total_draws) / max(1, self.total_games)
+
+            # 6. resign_rate
+            resign_rate = float(self.total_resigns) / max(1, self.total_games)
+
+            # 7. false_resign_rate (calibrated from games where resign was disabled)
+            false_resign_rate = (
+                float(self.total_false_resigns) / float(self.total_would_have_resigned)
+                if self.total_would_have_resigned > 0
                 else 0.0
             )
 
-        # 5. draw_rate
-        draw_rate = float(self.total_draws) / max(1, self.total_games)
+            # 8. average_game_length
+            avg_game_length = (
+                float(sum(self.recent_game_plies) / len(self.recent_game_plies))
+                if self.recent_game_plies
+                else (float(self.total_plies) / max(1, self.total_games))
+            )
 
-        # 6. resign_rate
-        resign_rate = float(self.total_resigns) / max(1, self.total_games)
+            # 9. policy_entropy
+            policy_entropy = (
+                float(sum(self.recent_policy_entropies) / len(self.recent_policy_entropies))
+                if self.recent_policy_entropies
+                else 0.0
+            )
 
-        # 7. false_resign_rate (calibrated from games where resign was disabled)
-        false_resign_rate = (
-            float(self.total_false_resigns) / float(self.total_would_have_resigned)
-            if self.total_would_have_resigned > 0
-            else 0.0
-        )
+            # 10. target_entropy
+            target_entropy = (
+                float(sum(self.recent_target_entropies) / len(self.recent_target_entropies))
+                if self.recent_target_entropies
+                else 0.0
+            )
 
-        # 8. average_game_length
-        avg_game_length = (
-            float(sum(self.recent_game_plies) / len(self.recent_game_plies))
-            if self.recent_game_plies
-            else (float(self.total_plies) / max(1, self.total_games))
-        )
+            # 11. buffer_size
+            buf_size = float(self.latest_buffer_size)
 
-        # 9. policy_entropy
-        policy_entropy = (
-            float(sum(self.recent_policy_entropies) / len(self.recent_policy_entropies))
-            if self.recent_policy_entropies
-            else 0.0
-        )
+            # 12. human_mix_ratio
+            human_mix = (
+                float(sum(self.recent_human_mixes) / len(self.recent_human_mixes))
+                if self.recent_human_mixes
+                else 0.0
+            )
 
-        # 10. target_entropy
-        target_entropy = (
-            float(sum(self.recent_target_entropies) / len(self.recent_target_entropies))
-            if self.recent_target_entropies
-            else 0.0
-        )
+            # 13. tactical_mix_ratio
+            tactical_mix = (
+                float(sum(self.recent_tactical_mixes) / len(self.recent_tactical_mixes))
+                if self.recent_tactical_mixes
+                else 0.0
+            )
 
-        # 11. buffer_size
-        buf_size = float(self.latest_buffer_size)
+            # 14. model_version
+            version = float(self.latest_model_version)
 
-        # 12. human_mix_ratio
-        human_mix = (
-            float(sum(self.recent_human_mixes) / len(self.recent_human_mixes))
-            if self.recent_human_mixes
-            else 0.0
-        )
-
-        # 13. tactical_mix_ratio
-        tactical_mix = (
-            float(sum(self.recent_tactical_mixes) / len(self.recent_tactical_mixes))
-            if self.recent_tactical_mixes
-            else 0.0
-        )
-
-        # 14. model_version
-        version = float(self.latest_model_version)
-
-        return {
-            "simulations_per_sec": sims_per_sec,
-            "games_per_hour": games_per_hour,
-            "gpu_utilization": gpu_util,
-            "batch_fill_rate": batch_fill,
-            "draw_rate": draw_rate,
-            "resign_rate": resign_rate,
-            "false_resign_rate": false_resign_rate,
-            "average_game_length": avg_game_length,
-            "policy_entropy": policy_entropy,
-            "target_entropy": target_entropy,
-            "buffer_size": buf_size,
-            "human_mix_ratio": human_mix,
-            "tactical_mix_ratio": tactical_mix,
-            "model_version": version,
-        }
+            return {
+                "simulations_per_sec": sims_per_sec,
+                "games_per_hour": games_per_hour,
+                "gpu_utilization": gpu_util,
+                "batch_fill_rate": batch_fill,
+                "draw_rate": draw_rate,
+                "resign_rate": resign_rate,
+                "false_resign_rate": false_resign_rate,
+                "average_game_length": avg_game_length,
+                "policy_entropy": policy_entropy,
+                "target_entropy": target_entropy,
+                "buffer_size": buf_size,
+                "human_mix_ratio": human_mix,
+                "tactical_mix_ratio": tactical_mix,
+                "model_version": version,
+            }
 
     def log_step(
         self,

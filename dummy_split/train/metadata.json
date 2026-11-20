@@ -1,0 +1,1 @@
+{"split": "train", "num_samples": 4, "planes_shape": [19, 8, 8], "role": "games_wdl", "kind": "games", "dtype_masks": "uint8-bitpacked-4672", "masks_shape": [4, 584]}

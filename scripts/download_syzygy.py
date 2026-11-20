@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 import urllib.request

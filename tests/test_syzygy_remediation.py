@@ -48,6 +48,7 @@ def _create_minimal_split(split_dir: Path, n: int, outcomes: Optional[np.ndarray
     outcomes.astype(np.uint8).tofile(split_dir / "outcomes.bin")
     np.zeros(n, dtype=np.uint64).tofile(split_dir / "game_ids.bin")
     np.zeros(n, dtype=np.int16).tofile(split_dir / "plies.bin")
+    np.zeros(n, dtype=np.uint8).tofile(split_dir / "stm.bin")
 
     meta = {
         "num_samples": n,

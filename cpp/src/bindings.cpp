@@ -146,6 +146,9 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
         .def("search", [](zeropawn::MCTS& mcts, const zeropawn::Game& game, int num_simulations,
                           py::function eval_fn, py::object batch_eval_fn = py::none(),
                           py::object abort_fn_obj = py::none()) {
+            if (num_simulations <= 0) {
+                throw std::invalid_argument("simulations must be positive");
+            }
             // GIL discipline (remediation F-04): every py::object copy below
             // (the abort_fn cast and its by-value lambda capture) happens with
             // the GIL held, and every Python-object local is destroyed after
@@ -182,11 +185,15 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                 }
                 std::vector<float> policy;
                 if (py::isinstance<py::array_t<float>>(tuple[0])) {
-                    auto arr = tuple[0].cast<py::array_t<float, py::array::c_style>>();
-                    if (static_cast<int>(arr.size()) != g.num_actions()) {
+                    auto arr = tuple[0].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+                    auto info = arr.request();
+                    if (info.ndim != 1 || static_cast<int>(info.shape[0]) != g.num_actions()) {
                         throw std::runtime_error("evaluator policy size must equal game.num_actions()");
                     }
-                    const float* ptr = arr.data();
+                    if (info.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
+                        throw std::runtime_error("evaluator policy array must be contiguous");
+                    }
+                    const float* ptr = static_cast<const float*>(info.ptr);
                     policy.assign(ptr, ptr + arr.size());
                 } else {
                     policy = tuple[0].cast<std::vector<float>>();
@@ -195,6 +202,7 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                     }
                 }
                 float val = tuple[1].cast<float>();
+                if (!std::isfinite(val)) throw std::runtime_error("Non-finite value returned by evaluator");
                 return {std::move(policy), val};
             };
 
@@ -205,7 +213,7 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                     py::gil_scoped_acquire acquire;
                     py::list py_games;
                     for (const auto* s : states) {
-                        py_games.append(py::cast(const_cast<zeropawn::Game*>(s), py::return_value_policy::reference));
+                        py_games.append(py::cast(s, py::return_value_policy::reference));
                     }
                     py::object res = batch_eval_fn(py_games);
                     auto list_res = res.cast<py::list>();
@@ -222,11 +230,15 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                         std::vector<float> policy;
                         const auto* g = states[i];
                         if (py::isinstance<py::array_t<float>>(tuple[0])) {
-                            auto arr = tuple[0].cast<py::array_t<float, py::array::c_style>>();
-                            if (static_cast<int>(arr.size()) != g->num_actions()) {
+                            auto arr = tuple[0].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+                            auto info = arr.request();
+                            if (info.ndim != 1 || static_cast<int>(info.shape[0]) != g->num_actions()) {
                                 throw std::runtime_error("evaluator policy size must equal game.num_actions()");
                             }
-                            const float* ptr = arr.data();
+                            if (info.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
+                                throw std::runtime_error("evaluator policy array must be contiguous");
+                            }
+                            const float* ptr = static_cast<const float*>(info.ptr);
                             policy.assign(ptr, ptr + arr.size());
                         } else {
                             policy = tuple[0].cast<std::vector<float>>();
@@ -330,16 +342,16 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                         throw std::runtime_error("batch_evaluator must return (policy_array, value_array)");
                     }
 
-                    auto py_policy = tuple[0].cast<py::array_t<float, py::array::c_style>>();
-                    auto py_vals = tuple[1].cast<py::array_t<float, py::array::c_style>>();
+                    auto py_policy = tuple[0].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+                    auto py_vals = tuple[1].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
 
                     // Exact shape validation (remediation F-12 for element counts,
-                    // strengthened for audit L-1): the original implementation
+                    // strengthened for audit L-1 and ZC-003): the original implementation
                     // min-clamped short outputs and zero-filled the remainder,
-                    // silently corrupting priors/values.  Element-count equality
+                    // silently corrupting priors/values. Element-count equality
                     // alone still accepted transposed / extra-dimension arrays
                     // that satisfy size but violate the (n, num_actions) row-major
-                    // contract, so rank and each dimension are checked exactly.
+                    // contract, so rank, dimensions, and contiguous strides are verified.
                     auto shape_str = [](const py::array_t<float>& a) {
                         std::string s = "(";
                         for (py::ssize_t d = 0; d < a.ndim(); ++d) {
@@ -348,23 +360,35 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                         }
                         return s + ")";
                     };
-                    if (py_policy.ndim() != 2 || py_policy.shape(0) != n ||
-                        py_policy.shape(1) != num_actions) {
+                    auto info_policy = py_policy.request();
+                    if (info_policy.ndim != 2 || info_policy.shape[0] != n ||
+                        info_policy.shape[1] != num_actions) {
                         throw std::runtime_error(
                             "batch_evaluator policy shape must be (" + std::to_string(n) + ", " +
                             std::to_string(num_actions) + "); got " + shape_str(py_policy));
                     }
-                    if (py_vals.ndim() != 1 || py_vals.shape(0) != n) {
+                    if (info_policy.strides[1] != static_cast<py::ssize_t>(sizeof(float)) ||
+                        (n > 1 && info_policy.strides[0] != static_cast<py::ssize_t>(num_actions * sizeof(float)))) {
+                        throw std::runtime_error(
+                            "batch_evaluator policy array must be C-contiguous row-major with strides (" +
+                            std::to_string(num_actions * sizeof(float)) + ", " + std::to_string(sizeof(float)) + ")");
+                    }
+
+                    auto info_vals = py_vals.request();
+                    if (info_vals.ndim != 1 || info_vals.shape[0] != n) {
                         throw std::runtime_error(
                             "batch_evaluator values shape must be (" + std::to_string(n) +
                             "); got " + shape_str(py_vals));
                     }
+                    if (info_vals.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
+                        throw std::runtime_error("batch_evaluator values array must be contiguous");
+                    }
 
                     std::vector<float> policy(static_cast<size_t>(n) * static_cast<size_t>(num_actions));
-                    std::memcpy(policy.data(), py_policy.data(), policy.size() * sizeof(float));
+                    std::memcpy(policy.data(), info_policy.ptr, policy.size() * sizeof(float));
 
                     std::vector<float> values(static_cast<size_t>(n), 0.0f);
-                    std::memcpy(values.data(), py_vals.data(), values.size() * sizeof(float));
+                    std::memcpy(values.data(), info_vals.ptr, values.size() * sizeof(float));
 
                     // Numeric validity (audit L-1): a NaN prior vector silently
                     // falls through the prior-mask renormalization to the uniform

@@ -1,0 +1,14 @@
+id name ChessRL
+id author ChessRL Team
+option name Hash type spin default 64 min 1 max 2048
+option name WeightsFile type string default C:\Users\moham\Music\chess\zeropawn-worktree\models\checkpoints_scaled\best_model.pt
+option name Simulations type spin default 400 min 10 max 10000
+option name CP_UCT type string default 2.0
+option name Device type string default cuda
+option name OwnBook type check default true
+option name BookFile type string default data/openings/curated_book.json
+option name BookPolicy type combo default weighted_blend var frequency var score var weighted_blend var uniform var best
+uciok
+readyok
+info depth 1 nodes 1 score cp 0 pv g1f3
+bestmove g1f3

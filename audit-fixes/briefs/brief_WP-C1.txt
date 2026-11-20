@@ -1,0 +1,64 @@
+# Subagent Fixer Brief: Work Package WP-C1
+Working Directory: c:\Users\moham\Music\chess\chess-rl
+Output Report File: audit-fixes/reports/WP-C1.md
+
+## Instructions for Fixer Subagent
+1. You own ONLY the files associated with your package. Do NOT edit any files outside your ownership.
+2. For EACH issue assigned below:
+   a. FIRST reproduce or confirm the issue still exists at the locus specified. If it is already fixed or false positive, report that with evidence.
+   b. Make the minimal correct fix for the root cause. No refactors, no unrelated cleanups, no scope creep.
+   c. Follow existing code style and conventions.
+   d. Run relevant tests / lint / build for the files touched.
+3. Write your report to audit-fixes/reports/WP-C1.md with:
+   - Per issue: ID, status (fixed / false_positive / needs_human), files touched, diff summary, explanation of why this resolves the root cause, and verification evidence.
+4. Reply with a short summary when done.
+
+## Assigned Issues Detail:
+
+### Issue ZC-001: Castling `e1c1` on displaced rook crashes `apply_action`
+- **Severity**: Critical
+- **Locus**: cpp/src/chess_game.cpp:78-83
+- **Section/Aliases**: RULES / RULES-02
+
+### ZC-001 — Castling `e1c1` on displaced rook crashes `apply_action`
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** RULES
+- **Locus** `cpp/src/chess_game.cpp:78-83`
+- **Invariant** Calling `apply_action` on any action deemed legal must never trigger an assertion failure or crash the process.
+- **Reproduction** Set up a position where White has moved their a1-rook to b1 without voiding queenside castling rights (or where an opponent piece occupies a1). Move generation or an invalid client action `e1c1` reaches `cpp/src/chess_game.cpp:80` where `assert(rook_to != Square::NO_SQ)` fails, crashing the C++ runtime.
+- **Why tests miss it** Test suites only test castling moves from the traditional starting position where rooks occupy original squares.
+- **Fix** Validate rook presence on target square and castling path before executing piece swap; return false or reject move gracefully if displaced.
+- **Merged from** RULES-02
+
+---
+
+### Issue ZC-003: 2D policy array transposed and accepted in `search()`
+- **Severity**: Critical
+- **Locus**: cpp/src/bindings.cpp:140-152
+- **Section/Aliases**: BIND / BIND-02
+
+### ZC-003 — 2D policy array transposed and accepted in `search()`
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** BIND
+- **Locus** `cpp/src/bindings.cpp:140-152`
+- **Invariant** Python-to-C++ array boundaries must strictly validate tensor dimensionality and contiguous stride order.
+- **Reproduction** Pass a transposed policy tensor (e.g. `(4672, B)` instead of `(B, 4672)`) from Python to `search()`. The C++ binding checks only total element count `B * 4672` without verifying `strides(0) == 4672` and `strides(1) == 1`, mapping row-major strides across transposed data and silently scrambling move priors.
+- **Why tests miss it** PyTorch forward passes produce contiguous `(B, 4672)` arrays in standard training pipelines.
+- **Fix** Add `py::array::c_style | py::array::forcecast` flags and explicitly check `info.strides[0] == 4672 * sizeof(float)`.
+- **Merged from** BIND-02
+
+---
+
+### Issue ZC-004: `const_cast` in `batch_evaluator` allows in-place state mutation
+- **Severity**: Critical
+- **Locus**: cpp/src/bindings.cpp:188-195
+- **Section/Aliases**: BIND / BIND-03
+
+### ZC-004 — `const_cast` in `batch_evaluator` allows in-place state mutation
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** BIND
+- **Locus** `cpp/src/bindings.cpp:188-195`
+- **Invariant** Evaluation callbacks must never mutate the internal state of C++ MCTS search nodes.
+- **Reproduction** In a custom Python evaluator callback, mutate the state passed into the evaluator (`game.apply_action(...)`). The C++ binding uses `const_cast<ChessGame&>` to wrap the node's game object, allowing Python code to silently corrupt the MCTS tree's search state.
+- **Why tests miss it** Standard evaluators only call `game.get_planes()` and do not attempt mutation.
+- **Fix** Pass a const reference or pass game copies/read-only buffer views across the pybind11 boundary.
+- **Merged from** BIND-03
+
+---

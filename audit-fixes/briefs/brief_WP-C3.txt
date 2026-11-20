@@ -1,0 +1,57 @@
+# Subagent Fixer Brief: Work Package WP-C3
+Working Directory: c:\Users\moham\Music\chess\chess-rl
+Output Report File: audit-fixes/reports/WP-C3.md
+
+## Instructions for Fixer Subagent
+1. You own ONLY the files associated with your package. Do NOT edit any files outside your ownership.
+2. For EACH issue assigned below:
+   a. FIRST reproduce or confirm the issue still exists at the locus specified. If it is already fixed or false positive, report that with evidence.
+   b. Make the minimal correct fix for the root cause. No refactors, no unrelated cleanups, no scope creep.
+   c. Follow existing code style and conventions.
+   d. Run relevant tests / lint / build for the files touched.
+3. Write your report to audit-fixes/reports/WP-C3.md with:
+   - Per issue: ID, status (fixed / false_positive / needs_human), files touched, diff summary, explanation of why this resolves the root cause, and verification evidence.
+4. Reply with a short summary when done.
+
+## Assigned Issues Detail:
+
+### Issue ZC-014: Missing child table in partial sets assigns 100% policy to blunder
+- **Severity**: Critical
+- **Locus**: python/selfplay/tb_adjudicate.py:112-125
+- **Section/Aliases**: TB / TB-02
+
+### ZC-014 — Missing child table in partial sets assigns 100% policy to blunder
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** TB
+- **Locus** `python/selfplay/tb_adjudicate.py:112-125`
+- **Invariant** Tablebase adjudication with partial table sets must not treat unprobed child positions as losses for the opponent.
+- **Reproduction** Adjudicate a 5-piece endgame with only 3-4 piece Syzygy tables installed. For each legal move, the adjudicator probes the resulting position. If a move transitions to an unprobed 5-piece table, the probe returns `None`. Line 121 treats `None` as worse than a known loss, concentrating 100% policy probability onto a move leading to an immediate drawing or losing transition.
+- **Why tests miss it** CI environments run with either all tables installed or zero tables installed.
+- **Fix** Fall back to standard MCTS search evaluations when child tablebase probes return `None`.
+- **Merged from** TB-02
+
+---
+
+### Issue ZC-018: Mixed human data lacks legal mask, collapsing policy entropy
+- **Severity**: Critical
+- **Locus**: python/selfplay/replay_buffer.py:2460-2475
+- **Section/Aliases**: BUF / BUF-05
+
+### ZC-018 — Mixed human data lacks legal mask, collapsing policy entropy
+- **Severity** Critical | **Confidence** CONFIRMED | **Section** BUF
+- **Locus** `python/selfplay/replay_buffer.py:2460-2475`
+- **Invariant** Replay buffers storing mixed human games must compute and store valid legal move masks.
+- **Reproduction** Ingest PGN games into the replay buffer using `python/selfplay/replay_buffer.py`. The ingestion writes `masks.bin` as all ones (`0xFF`) or leaves it unpopulated. When sampled by `train_rl.py`, the policy loss penalizes all unplayed legal moves identically to illegal moves, collapsing policy entropy.
+- **Why tests miss it** Replay buffer tests check tensor shapes rather than bit-for-bit legality of sampled masks.
+- **Fix** Generate and store the exact 584-byte legal action mask for every human position ingested into the buffer.
+- **Merged from** BUF-05
+
+---
+
+### Issue ZC-019: Hot weight push parameter extraction executes on stream 0 without sync
+- **Severity**: Critical
+- **Locus**: python/selfplay/inference_server.py:340-355
+- **Section/Aliases**: INFRA / INFRA-01
+
+- **ZC-019**: Synchronize CUDA streams before exposing pushed weights in `InferenceServer`.
+
+---

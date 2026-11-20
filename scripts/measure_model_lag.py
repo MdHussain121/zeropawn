@@ -53,6 +53,94 @@ from python.selfplay.worker import SelfPlayWorker
 from python.train.train_rl import RLTrainer
 
 
+def seed_replay_buffer(buffer: ReplayBuffer, num_positions: int = 5000) -> None:
+    """Populate replay buffer with real training positions to satisfy pacing min fill."""
+    print(f"Pre-seeding replay buffer with {num_positions} real positions...")
+    cand_dirs = [
+        Path("data/dataset_training/train"),
+        Path("data/dataset_scaled/train"),
+        Path("data/dataset_training/val"),
+    ]
+    train_dir = None
+    for cand in cand_dirs:
+        if cand.is_dir() and (cand / "planes.bin").is_file():
+            train_dir = cand
+            break
+
+    from python.selfplay.worker import SavedPosition
+
+    positions: List[SavedPosition] = []
+    if train_dir is not None:
+        planes_file = train_dir / "planes.bin"
+        moves_file = train_dir / "moves.bin"
+        outcomes_file = train_dir / "outcomes.bin"
+
+        n_samples = int(planes_file.stat().st_size / (19 * 8 * 8 * 4))
+        n_seed = min(num_positions, n_samples)
+
+        planes_m = np.memmap(planes_file, dtype=np.float32, mode="r", shape=(n_samples, 19, 8, 8))
+        moves_m = (
+            np.memmap(moves_file, dtype=np.int16, mode="r", shape=(n_samples,))
+            if moves_file.is_file()
+            else None
+        )
+        outcomes_m = (
+            np.memmap(outcomes_file, dtype=np.int8, mode="r", shape=(n_samples,))
+            if outcomes_file.is_file()
+            else None
+        )
+
+        for i in range(n_seed):
+            vis = np.zeros(4672, dtype=np.float32)
+            if moves_m is not None:
+                mv = int(moves_m[i])
+                if 0 <= mv < 4672:
+                    vis[mv] = 1.0
+                else:
+                    vis[0] = 1.0
+            else:
+                vis[0] = 1.0
+
+            outcome = 1
+            if outcomes_m is not None:
+                raw_o = int(outcomes_m[i])
+                outcome = 1 if raw_o == 0 else (0 if raw_o > 0 else 2)
+
+            positions.append(
+                SavedPosition(
+                    planes=np.array(planes_m[i], dtype=np.float32),
+                    visits=vis,
+                    outcome=outcome,
+                    is_full_search=True,
+                    model_version=0,
+                    game_id=i + 1,
+                )
+            )
+    else:
+        # Fallback: synthesize valid game positions using ChessGame
+        game = zeropawn_cpp.ChessGame()
+        p0 = zeropawn_cpp.encode_state(game)
+        for i in range(num_positions):
+            vis = np.zeros(4672, dtype=np.float32)
+            vis[0] = 1.0
+            positions.append(
+                SavedPosition(
+                    planes=np.copy(p0),
+                    visits=vis,
+                    outcome=1,
+                    is_full_search=True,
+                    model_version=0,
+                    game_id=i + 1,
+                )
+            )
+
+    buffer.add_positions(positions)
+    print(
+        f"Replay buffer successfully seeded: {len(buffer)} positions "
+        f"(total_added={buffer.total_added})"
+    )
+
+
 def run_model_lag_measurement(
     duration_sec: float = 1800.0, max_reuse_ratio: float = 8.0, push_freq: int = 200
 ):
@@ -76,18 +164,21 @@ def run_model_lag_measurement(
     shutil.rmtree(buf_dir, ignore_errors=True)
     buf_dir.mkdir(parents=True, exist_ok=True)
 
+    human_data_dir = (
+        "data/dataset_training/train"
+        if Path("data/dataset_training/train").is_dir()
+        else "data/dataset_scaled/train"
+    )
     buffer = ReplayBuffer(
         buffer_dir=buf_dir,
         capacity=500_000,
-        human_data_dir="data/dataset_scaled/train",
+        human_data_dir=human_data_dir,
         gpu_device=device,
         create_new=True,
     )
 
-    # Pre-seed buffer to 50,000 to represent having reached min_buffer_fill 50,000
-    print("Pre-seeding replay buffer to min_buffer_fill = 50,000 positions...")
-    buffer.size = 50000
-    buffer.total_added = 50000
+    # Pre-seed buffer with real positions to reach initial training fill
+    seed_replay_buffer(buffer, num_positions=5000)
 
     trainer_model = ChessNet(num_blocks=12, num_filters=128).to(device)
     trainer_model.load_state_dict(server.model.state_dict())

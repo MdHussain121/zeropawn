@@ -69,11 +69,23 @@ def format_progress_line(
 
 
 def _flush_print(msg: str) -> None:
-    print(ascii_safe(msg), flush=True)
+    try:
+        print(ascii_safe(msg), flush=True)
+    except (BrokenPipeError, IOError):
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except Exception:
+            pass
 
 
 def _flush_print_stderr(msg: str) -> None:
-    print(ascii_safe(msg), flush=True, file=sys.stderr)
+    try:
+        print(ascii_safe(msg), flush=True, file=sys.stderr)
+    except (BrokenPipeError, IOError):
+        try:
+            sys.stderr = open(os.devnull, "w")
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -410,32 +422,44 @@ def short_hash(path: str) -> str:
 def emit_report(text: str, output_fn: Optional[Callable[[str], None]] = None) -> str:
     """Emit report text to stdout or active output context; returns the sanitized text."""
     clean = ascii_safe(text)
-    if output_fn is not None:
-        output_fn(clean)
-    else:
-        try:
-            from python.cli.output_context import OutputContext
+    try:
+        if output_fn is not None:
+            output_fn(clean)
+        else:
+            try:
+                from python.cli.output_context import OutputContext
 
-            ctx = OutputContext.get_current()
-            ctx.render_report(clean)
+                ctx = OutputContext.get_current()
+                ctx.render_report(clean)
+            except Exception:
+                _flush_print(clean)
+    except (BrokenPipeError, IOError):
+        try:
+            sys.stdout = open(os.devnull, "w")
         except Exception:
-            _flush_print(clean)
+            pass
     return clean
 
 
 def emit_error(text: str, output_fn: Optional[Callable[[str], None]] = None) -> str:
     """Emit diagnostics to stderr or active output context; returns the sanitized text."""
     clean = ascii_safe(text)
-    if output_fn is not None:
-        output_fn(clean)
-    else:
-        try:
-            from python.cli.output_context import OutputContext
+    try:
+        if output_fn is not None:
+            output_fn(clean)
+        else:
+            try:
+                from python.cli.output_context import OutputContext
 
-            ctx = OutputContext.get_current()
-            ctx.render_error(clean)
+                ctx = OutputContext.get_current()
+                ctx.render_error(clean)
+            except Exception:
+                _flush_print_stderr(clean)
+    except (BrokenPipeError, IOError):
+        try:
+            sys.stderr = open(os.devnull, "w")
         except Exception:
-            _flush_print_stderr(clean)
+            pass
     return clean
 
 
@@ -519,5 +543,8 @@ class ProgressReporter:
         )
         self.last_report_time = now
         self._limiter.notify(current_time=now)
-        self.output_fn(line)
+        try:
+            self.output_fn(line)
+        except (BrokenPipeError, IOError):
+            self.output_fn = lambda _: None
         return line

@@ -55,6 +55,12 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     p_build.add_argument(
         "--min-frequency", type=int, default=5, help="Master-game frequency threshold"
     )
+    p_build.add_argument(
+        "--force",
+        "-f",
+        action="store_true",
+        help="Force overwrite if output file already exists.",
+    )
     p_build.set_defaults(func=run_book_build)
 
     # 2. Evaluate
@@ -118,6 +124,12 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "run's run_manifest.json)",
     )
     p_train.add_argument(
+        "--warm-start",
+        type=str,
+        default=None,
+        help="Warm-start from a supervised baseline checkpoint (exempt from opening run manifest equality check).",
+    )
+    p_train.add_argument(
         "--checkpoint-dir",
         type=str,
         default="models/checkpoints_opening",
@@ -178,6 +190,18 @@ def run_book_build(args: argparse.Namespace) -> int:
     setup_environment()
     print_banner("Building Curated Opening Database")
     from python.cli.common import REPO_ROOT
+
+    out_path = Path(args.output)
+    if not out_path.is_absolute():
+        out_path = REPO_ROOT / out_path
+
+    # Check if target file already exists upfront (protect canonical book and existing artifacts)
+    if out_path.exists() and not getattr(args, "force", False):
+        print_error(
+            f"Refusing to overwrite existing book artifact at '{out_path}'. "
+            "Pass --force to overwrite."
+        )
+        return 1
 
     corpus = OpeningCorpus(min_game_frequency=args.min_frequency)
 
@@ -248,9 +272,6 @@ def run_book_build(args: argparse.Namespace) -> int:
         )
         return 1
 
-    out_path = Path(args.output)
-    if not out_path.is_absolute():
-        out_path = REPO_ROOT / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     exported = corpus.export_curated_db(out_path, include_all=False)
@@ -264,20 +285,22 @@ def run_book_build(args: argparse.Namespace) -> int:
 
     print_success(f"Exported curated opening book to {exported}")
 
-    # Synchronize to CWD and REPO_ROOT if they differ
+    # Synchronize to CWD and REPO_ROOT only if target is the canonical book or --force is given
+    canonical_repo = (REPO_ROOT / "data/openings/curated_book.json").resolve()
     try:
-        locations = [
-            REPO_ROOT / "data/openings/curated_book.json",
-            Path("data/openings/curated_book.json"),
-        ]
-        content = exported.read_text(encoding="utf-8")
-        for loc in locations:
-            try:
-                if not loc.resolve().samefile(exported.resolve()):
-                    loc.parent.mkdir(parents=True, exist_ok=True)
-                    loc.write_text(content, encoding="utf-8")
-            except Exception:
-                pass
+        if exported.resolve() == canonical_repo or getattr(args, "force", False):
+            locations = [
+                REPO_ROOT / "data/openings/curated_book.json",
+                Path("data/openings/curated_book.json"),
+            ]
+            content = exported.read_text(encoding="utf-8")
+            for loc in locations:
+                try:
+                    if not loc.resolve().samefile(exported.resolve()):
+                        loc.parent.mkdir(parents=True, exist_ok=True)
+                        loc.write_text(content, encoding="utf-8")
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -404,12 +427,15 @@ def run_book_train(args: argparse.Namespace) -> int:
         d for d in [getattr(args, "puzzle_data", None), getattr(args, "syzygy_data", None)] if d
     ]
 
+    resume_ckpt = getattr(args, "warm_start", None) or args.resume
+    is_warm_start = bool(getattr(args, "warm_start", None))
+
     try:
         res = train_opening_policy(
             opening_data_dir=dataset_dir,
             general_data_dir=getattr(args, "general_data", None),
             extra_data_dirs=extra_dirs,
-            resume_checkpoint=args.resume,
+            resume_checkpoint=resume_ckpt,
             output_checkpoint_dir=args.checkpoint_dir,
             epochs=args.epochs,
             batch_size=args.batch_size,
@@ -418,6 +444,7 @@ def run_book_train(args: argparse.Namespace) -> int:
             allow_superseded_resume=bool(getattr(args, "allow_superseded_resume", False)),
             allow_resume_config_drift=bool(getattr(args, "allow_resume_config_drift", False)),
             allow_missing_run_manifest=bool(getattr(args, "allow_missing_run_manifest", False)),
+            warm_start=is_warm_start,
             seed=getattr(args, "seed", None),
         )
     except DefaultCheckpointError as e:
