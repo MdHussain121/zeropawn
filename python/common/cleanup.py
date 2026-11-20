@@ -68,6 +68,63 @@ def _rm_file(path: Path) -> bool:
         return False
 
 
+def is_file_locked_or_in_use(path: Path) -> bool:
+    """Check if a file or its companion lock file is actively locked by a running process (ZC-237)."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    from python.common.artifacts import _lock_file_handle, _unlock_file_handle
+
+    # 1. Check companion lock file (<path>.lock)
+    lock_path = path.with_name(path.name + ".lock")
+    if lock_path.is_file():
+        try:
+            with open(lock_path, "a+b") as fh:
+                if not _lock_file_handle(fh):
+                    return True
+                _unlock_file_handle(fh)
+        except (PermissionError, OSError):
+            return True
+
+    # 2. Check the file itself for write/exclusive access
+    try:
+        with open(path, "r+b") as fh:
+            if not _lock_file_handle(fh):
+                return True
+            _unlock_file_handle(fh)
+    except (PermissionError, OSError):
+        return True
+
+    return False
+
+
+def is_buffer_in_use(buf: Path) -> bool:
+    """Check if any buffer file or lockfile in buffer directory is actively locked (ZC-237)."""
+    buf = Path(buf)
+    if not buf.is_dir():
+        return False
+    from python.common.artifacts import _lock_file_handle, _unlock_file_handle
+
+    # 1. Check all lockfiles in buffer directory (*.lock)
+    for lock_path in buf.glob("*.lock"):
+        if lock_path.is_file():
+            try:
+                with open(lock_path, "a+b") as fh:
+                    if not _lock_file_handle(fh):
+                        return True
+                    _unlock_file_handle(fh)
+            except (PermissionError, OSError):
+                return True
+
+    # 2. Check if any buffer file is held/in-use
+    for name in BUFFER_FILES:
+        p = buf / name
+        if p.is_file() and is_file_locked_or_in_use(p):
+            return True
+
+    return False
+
+
 def cleanup_buffer(buffer_dir: str | Path) -> dict[str, int]:
     """Close-safe delete of preallocated replay memmaps.
 
@@ -78,9 +135,19 @@ def cleanup_buffer(buffer_dir: str | Path) -> dict[str, int]:
     stats = {"deleted": 0, "failed": 0, "freed_bytes": 0}
     if not buf.is_dir():
         return stats
+
+    # If the buffer is actively in-use (has held locks or locked files), do not delete metadata (ZC-237)
+    buffer_active = is_buffer_in_use(buf)
+
     for name in BUFFER_FILES:
         p = buf / name
         if p.is_file():
+            # Check for active process locks / lockfiles before deleting buffer metadata (ZC-237)
+            if name in ("meta.json", "meta.tmp"):
+                if buffer_active or is_file_locked_or_in_use(p):
+                    logger.debug("cleanup_buffer: skipping in-use metadata %s", p)
+                    stats["failed"] += 1
+                    continue
             try:
                 stats["freed_bytes"] += p.stat().st_size
             except OSError:

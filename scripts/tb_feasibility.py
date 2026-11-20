@@ -146,8 +146,24 @@ def analyze_dataset(path: str, name: str, max_games: Optional[int] = None) -> No
     adjudicated_draws = sum(
         1 for it in reaches_le5 if it.get("cat") in ("draw", "cursed-win", "blessed-loss")
     )
-    new_draws = unreached_draws + adjudicated_draws
-    new_decisive = len(games) - new_draws
+    # ZC-190 (TB-06): Treat probe network errors as inconclusive.
+    # Failed probes must never flip a drawn game into a decisive win.
+    inconclusive_draws = sum(
+        1 for it in reaches_le5 if it.get("cat") is None and it["orig_result"] in ("1/2-1/2", "draw")
+    )
+    inconclusive_decisive = sum(
+        1 for it in reaches_le5 if it.get("cat") is None and it["orig_result"] not in ("1/2-1/2", "draw")
+    )
+    new_draws = unreached_draws + adjudicated_draws + inconclusive_draws
+
+    orig_decisive = len(games) - orig_draws
+    unreached_decisive = orig_decisive - sum(
+        1 for it in reaches_le5 if it["orig_result"] not in ("1/2-1/2", "draw")
+    )
+    adjudicated_decisive = sum(
+        1 for it in reaches_le5 if it.get("cat") in ("win", "loss")
+    )
+    new_decisive = unreached_decisive + adjudicated_decisive + inconclusive_decisive
     mean_saved = sum(plies_saved_list) / len(plies_saved_list) if plies_saved_list else 0.0
 
     subset_note = "" if max_games is None else f" (subset {len(games)} of {total_available} (D))"
@@ -159,7 +175,8 @@ def analyze_dataset(path: str, name: str, max_games: Optional[int] = None) -> No
                 ("dataset", f"{name}{subset_note}"),
                 ("draw_to_win", f"{draw_to_win} games ({draw_conv} of draws) (M)"),
                 ("cursed_blessed", f"cursed={cursed_wins} blessed={blessed_losses} (M)"),
-                ("network_failures", f"{network_failures} (unresolved API probes) (M)"),
+                ("network_failures", f"{network_failures} (unresolved API probes, inconclusive) (M)"),
+                ("inconclusive", f"{network_failures} (M)"),
                 ("plies_saved_avg", f"{mean_saved:.1f} (M)"),
                 (
                     "draw_rate_orig",

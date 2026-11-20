@@ -235,16 +235,22 @@ class WorkerBatchAggregator:
 
         need_flush = False
         batch_to_dispatch = None
+        arr_time = time.perf_counter()
         with self.lock:
             if not self.pending:
-                self.first_arrival_time = time.perf_counter()
-            self.pending.append((state, res_box, evt))
+                self.first_arrival_time = arr_time
+            self.pending.append((state, res_box, evt, arr_time))
             need_flush = len(self.pending) >= self.max_batch_size
             if need_flush:
                 if self.pipelined:
-                    batch_to_dispatch = self.pending
-                    self.pending = []
-                self.first_arrival_time = None
+                    batch_to_dispatch = self.pending[: self.max_batch_size]
+                    self.pending = self.pending[self.max_batch_size :]
+                if not self.pending:
+                    self.first_arrival_time = None
+                else:
+                    self.first_arrival_time = (
+                        self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
+                    )
             elif len(self.pending) == 1:
                 # Notify dispatcher so it can compute remaining wait time
                 self.cond.notify()
@@ -301,13 +307,19 @@ class WorkerBatchAggregator:
                     state = zeropawn_cpp.encode_state(g)
                 res_box: List[Any] = [None, None, None]  # [policy, scalar_val, error]
                 evt = threading.Event()
+                arr_time = time.perf_counter()
                 if not self.pending:
-                    self.first_arrival_time = time.perf_counter()
-                self.pending.append((state, res_box, evt))
+                    self.first_arrival_time = arr_time
+                self.pending.append((state, res_box, evt, arr_time))
                 entries.append((state, res_box, evt))
                 if len(self.pending) >= self.max_batch_size:
                     need_flush = True
-                    self.first_arrival_time = None
+                    if not self.pending:
+                        self.first_arrival_time = None
+                    else:
+                        self.first_arrival_time = (
+                            self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
+                        )
             if not need_flush and len(self.pending) == len(entries):
                 self.cond.notify()
         if need_flush:
@@ -370,9 +382,14 @@ class WorkerBatchAggregator:
         with self.lock:
             if not self.pending:
                 return
-            batch = self.pending
-            self.pending = []
-            self.first_arrival_time = None
+            batch = self.pending[: self.max_batch_size]
+            self.pending = self.pending[self.max_batch_size :]
+            if not self.pending:
+                self.first_arrival_time = None
+            else:
+                self.first_arrival_time = (
+                    self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
+                )
         self._flush_batch(batch)
 
     def _flush_batch(self, batch: List[Any]) -> None:
@@ -520,9 +537,14 @@ class WorkerBatchAggregator:
                     if self.pending:
                         needs_flush = True
                         if self.pipelined:
-                            batch_to_dispatch = self.pending
-                            self.pending = []
-                        self.first_arrival_time = None
+                            batch_to_dispatch = self.pending[: self.max_batch_size]
+                            self.pending = self.pending[self.max_batch_size :]
+                        if not self.pending:
+                            self.first_arrival_time = None
+                        else:
+                            self.first_arrival_time = (
+                                self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
+                            )
 
             if needs_flush:
                 with self._window_lock:
@@ -619,21 +641,22 @@ class WorkerBatchAggregator:
             for i in range(n):
                 res_box: List[Any] = [None, None, None]
                 evt = threading.Event()
+                arr_time = time.perf_counter()
                 if not self.pending:
-                    self.first_arrival_time = time.perf_counter()
-                self.pending.append((rows[i], res_box, evt))
+                    self.first_arrival_time = arr_time
+                self.pending.append((rows[i], res_box, evt, arr_time))
                 if len(self.pending) >= self.max_batch_size:
-                    if self.pipelined:
-                        full_batches.append(self.pending)
-                        self.pending = []
-                    else:
-                        batch = self.pending
-                        self.pending = []
+                    batch = self.pending[: self.max_batch_size]
+                    self.pending = self.pending[self.max_batch_size :]
+                    if not self.pending:
                         self.first_arrival_time = None
-                        full_batches.append(batch)
+                    else:
+                        self.first_arrival_time = (
+                            self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
+                        )
+                    full_batches.append(batch)
                 res_boxes.append((res_box, evt))
-            if not full_batches:
-                # Notify dispatcher so it can compute the remaining wait time
+            if self.pending:
                 self.cond.notify()
 
         if full_batches:
@@ -895,8 +918,10 @@ class SelfPlayGame:
             # lookup() returns (uci_str, meta_dict) — NOT (chess.Move, meta).
             # We do NOT use get_move() (which returns chess.Move); instead we extract
             # the UCI string directly from the tuple and apply it.
+            # ZC-169: Guard opening book lookups by game type (chess only; Connect4 has no opening book)
             if (
-                self.opening_book is not None
+                self.game_type == "chess"
+                and self.opening_book is not None
                 and self.opening_book.enabled
                 and self.ply < self.opening_book.max_depth_plies
             ):

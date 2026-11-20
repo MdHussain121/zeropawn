@@ -136,8 +136,15 @@ def train_opening_step(
         )
 
     total_loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    optimizer.step()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    if not torch.isfinite(grad_norm):
+        logger.warning(
+            "Non-finite gradients encountered (norm %s); skipping optimizer step",
+            float(grad_norm),
+        )
+        optimizer.zero_grad(set_to_none=True)
+    else:
+        optimizer.step()
 
     top1, top3 = compute_accuracy_topk(policy_logits, moves, topk=(1, 3))
     entropy = compute_policy_entropy(policy_logits)
@@ -214,6 +221,12 @@ def evaluate_opening_policy(
     }
 
 
+def _cycle_loader(loader: DataLoader):
+    """Infinite cycle generator yielding batches from a DataLoader (ZC-194)."""
+    while True:
+        yield from loader
+
+
 def train_opening_policy(
     opening_data_dir: Union[str, Path],
     general_data_dir: Optional[Union[str, Path]] = None,
@@ -261,11 +274,14 @@ def train_opening_policy(
     # independent of how many draws the train loaders consumed.
     loader_generator: Optional[torch.Generator] = None
     val_sampler_generator: Optional[torch.Generator] = None
+    gen_loader_generator: Optional[torch.Generator] = None
     if seed is not None:
         loader_generator = torch.Generator()
         loader_generator.manual_seed(int(seed))
         val_sampler_generator = torch.Generator()
         val_sampler_generator.manual_seed(int(seed) + 1_000_003)
+        gen_loader_generator = torch.Generator()
+        gen_loader_generator.manual_seed(int(seed) + 2_000_003)
     # Isolated mixing stream: the general-data mixing decision must not shift
     # when any other consumer touches the global `random` module.
     mixing_rng = random.Random(seed)
@@ -306,11 +322,14 @@ def train_opening_policy(
     if resume_warning:
         logger.warning("%s", resume_warning)
 
-    # Safety check: Never overwrite original baseline
+    # Safety check: Allow checkpointing and overwrite in active directory (ZC-210)
     res_path = provenance.path
     target_best = (output_dir / "best_opening_model.pt").resolve()
     if target_best == res_path:
-        raise ValueError("Output checkpoint cannot be identical to resume_checkpoint")
+        logger.info(
+            "Resuming from active directory checkpoint %s; overwrite and in-place checkpointing permitted",
+            res_path,
+        )
 
     # Load base model
     try:
@@ -474,12 +493,11 @@ def train_opening_policy(
             gen_train_ds,
             batch_size=batch_size,
             shuffle=True,
-            generator=loader_generator,
+            generator=gen_loader_generator,
             worker_init_fn=seed_worker,
             drop_last=True,
             collate_fn=source_aware_collate_fn,
         )
-        gen_iter = iter(gen_train_loader)
         logger.info("Mixed training active: %d general samples loaded", len(gen_train_ds))
 
     # Determine real architecture from loaded model (ZC-100)
@@ -546,10 +564,16 @@ def train_opening_policy(
 
     # Optimizer & Scheduler
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    total_steps = (len(op_train_loader) * epochs) if max_steps is None else max_steps
+    steps_per_epoch = (
+        int(len(op_train_loader) / max(0.01, mixing_ratio_opening))
+        if gen_train_loader is not None
+        else len(op_train_loader)
+    )
+    total_steps = (steps_per_epoch * epochs) if max_steps is None else max_steps
     scheduler = WarmupCosineScheduler(
         optimizer, warmup_steps=min(50, total_steps // 10), total_steps=total_steps, base_lr=lr
     )
+    gen_cycle_iter = _cycle_loader(gen_train_loader) if gen_train_loader is not None else None
 
     logger.info(
         "Starting opening policy training: %d samples, %d total steps on %s",
@@ -567,21 +591,24 @@ def train_opening_policy(
         # reseeding here keeps epochs decorrelated while staying reproducible.
         if loader_generator is not None:
             loader_generator.manual_seed(int(seed) + int(epoch))
+        if gen_loader_generator is not None:
+            gen_loader_generator.manual_seed(int(seed) + 2_000_003 + int(epoch))
         model.train()
-        for batch in op_train_loader:
+        op_iter = iter(op_train_loader)
+        while True:
             if max_steps is not None and step >= max_steps:
                 break
 
-            # If mixing with general data, occasionally train on general batch
-            if gen_train_loader and mixing_rng.random() > mixing_ratio_opening:
-                try:
-                    mix_batch = next(gen_iter)
-                except StopIteration:
-                    gen_iter = iter(gen_train_loader)
-                    mix_batch = next(gen_iter)
-                batch_to_use = mix_batch
+            # Mixing decision without dropping opening batches (ZC-194):
+            # If mixing with general data and random draw selects general data:
+            if gen_cycle_iter is not None and mixing_rng.random() > mixing_ratio_opening:
+                batch_to_use = next(gen_cycle_iter)
             else:
-                batch_to_use = batch
+                try:
+                    batch_to_use = next(op_iter)
+                except StopIteration:
+                    # All primary opening batches for this epoch have been processed
+                    break
 
             tot_l, pol_l, wdl_l, top1, top3, entropy = train_opening_step(
                 model=model,

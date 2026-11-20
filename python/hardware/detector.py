@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 import platform
+import re
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -120,18 +122,189 @@ class HardwareInfo:
         return rows
 
 
+def _parse_cpulist_count(cpulist_str: str) -> int:
+    """Parse a Linux cpulist string (e.g. '0-3,6,8-11') into a core count."""
+    count = 0
+    for part in cpulist_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            try:
+                start, end = part.split("-", 1)
+                count += int(end) - int(start) + 1
+            except ValueError:
+                count += 1
+        else:
+            count += 1
+    return count
+
+
+def _detect_windows_core_efficiency() -> Optional[Tuple[int, int]]:
+    """Query Win32 GetLogicalProcessorInformationEx for P-core and E-core counts.
+
+    Handles Alder Lake, Raptor Lake, and Arrow Lake (where P-cores lack Hyper-Threading
+    so physical cores == logical threads, which defeats simple thread-ratio heuristics).
+    Also guards asymmetric VM cores where all virtual cores share the same EfficiencyClass.
+    """
+    if platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        relation_processor_core = 0
+        kernel32 = ctypes.windll.kernel32
+        if not hasattr(kernel32, "GetLogicalProcessorInformationEx"):
+            return None
+
+        size = wintypes.DWORD(0)
+        kernel32.GetLogicalProcessorInformationEx(
+            relation_processor_core, None, ctypes.byref(size)
+        )
+        if size.value == 0:
+            return None
+
+        buf = (ctypes.c_byte * size.value)()
+        if not kernel32.GetLogicalProcessorInformationEx(
+            relation_processor_core, buf, ctypes.byref(size)
+        ):
+            return None
+
+        offset = 0
+        p_count = 0
+        e_count = 0
+        while offset < size.value:
+            rel = wintypes.DWORD.from_buffer_copy(buf, offset).value
+            entry_size = wintypes.DWORD.from_buffer_copy(buf, offset + 4).value
+            if entry_size == 0:
+                break
+            if rel == relation_processor_core:
+                eff_class = ctypes.c_uint8.from_buffer_copy(buf, offset + 9).value
+                if eff_class > 0:
+                    p_count += 1
+                else:
+                    e_count += 1
+            offset += entry_size
+
+        if p_count > 0 and e_count > 0:
+            return (p_count, e_count)
+        return None
+    except Exception:
+        return None
+
+
+def _detect_linux_core_efficiency() -> Optional[Tuple[int, int]]:
+    """Query Linux sysfs topology or lscpu / cpuinfo for P-core and E-core counts.
+
+    Accurately decomposes Arrow Lake and other hybrid layouts while rejecting
+    asymmetric cloud/VM vCPUs where the hypervisor flag is present without hybrid_cpu.
+    """
+    if platform.system() != "Linux":
+        return None
+    try:
+        cpuinfo_path = Path("/proc/cpuinfo")
+        flags: set[str] = set()
+        if cpuinfo_path.is_file():
+            text = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
+            flags_match = re.search(r"^flags\s*:\s*(.*)$", text, re.MULTILINE)
+            if flags_match:
+                flags = set(flags_match.group(1).split())
+                # Asymmetric VM cores: hypervisor flag present without hybrid_cpu
+                if "hypervisor" in flags and "hybrid_cpu" not in flags:
+                    return None
+
+        # 1. /sys/devices/system/cpu/types (Linux kernel 6.x+ hybrid interface)
+        types_dir = Path("/sys/devices/system/cpu/types")
+        if types_dir.is_dir():
+            p_count = 0
+            e_count = 0
+            for type_entry in types_dir.iterdir():
+                if type_entry.is_dir():
+                    cpus_file = type_entry / "cpus"
+                    if cpus_file.is_file():
+                        cnt = _parse_cpulist_count(cpus_file.read_text().strip())
+                        if "core" in type_entry.name.lower():
+                            p_count += cnt
+                        elif "atom" in type_entry.name.lower():
+                            e_count += cnt
+            if p_count > 0 and e_count > 0:
+                return (p_count, e_count)
+
+        # 2. /sys/devices/system/cpu/cpu*/topology/core_type
+        core_types: Dict[str, set] = {}
+        for ct_file in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology/core_type"):
+            try:
+                ctype = ct_file.read_text().strip().lower()
+                cid_file = ct_file.parent / "core_id"
+                cid = cid_file.read_text().strip() if cid_file.is_file() else ct_file.parent.parent.name
+                core_types.setdefault(ctype, set()).add(cid)
+            except Exception:
+                pass
+        if "core" in core_types and "atom" in core_types:
+            p_c = len(core_types["core"])
+            e_c = len(core_types["atom"])
+            if p_c > 0 and e_c > 0:
+                return (p_c, e_c)
+
+        # 3. Frequency tiering when hybrid_cpu flag is explicitly present
+        if "hybrid_cpu" in flags:
+            freq_to_cores: Dict[int, set] = {}
+            for freq_file in Path("/sys/devices/system/cpu").glob(
+                "cpu[0-9]*/cpufreq/cpuinfo_max_freq"
+            ):
+                try:
+                    freq = int(freq_file.read_text().strip())
+                    cid_file = freq_file.parent.parent / "topology" / "core_id"
+                    cid = cid_file.read_text().strip() if cid_file.is_file() else freq_file.parent.parent.name
+                    freq_to_cores.setdefault(freq, set()).add(cid)
+                except Exception:
+                    pass
+            if len(freq_to_cores) == 2:
+                sorted_freqs = sorted(freq_to_cores.keys(), reverse=True)
+                p_c = len(freq_to_cores[sorted_freqs[0]])
+                e_c = len(freq_to_cores[sorted_freqs[1]])
+                if p_c > 0 and e_c > 0:
+                    return (p_c, e_c)
+
+        return None
+    except Exception:
+        return None
+
+
 def _detect_cpu_topology() -> Tuple[int, int, bool, Optional[int], Optional[int]]:
-    """Detect CPU physical cores, logical threads, and hybrid P/E topology."""
+    """Detect CPU physical cores, logical threads, and hybrid P/E topology (ZC-238)."""
     physical = psutil.cpu_count(logical=False) or 1
     logical = psutil.cpu_count(logical=True) or 1
     is_hybrid = False
     p_cores = None
     e_cores = None
 
-    # Check for Intel Hybrid Architecture (Alder Lake / Raptor Lake: e.g. 10 cores / 16 threads = 6 P-cores with HT (12) + 4 E-cores (4))
-    # Heuristic: if logical != physical and logical != 2 * physical, it's a hybrid architecture:
-    # 2 * P + E = logical, and P + E = physical => P = logical - physical, E = 2 * physical - logical
-    if physical < logical < 2 * physical:
+    # 1. Win32 GetLogicalProcessorInformationEx (Arrow Lake & Alder/Raptor Lake, rejects VMs)
+    win_eff = _detect_windows_core_efficiency()
+    if win_eff is not None:
+        p_cores, e_cores = win_eff
+        return physical, logical, True, p_cores, e_cores
+
+    # 2. Linux sysfs / cpuinfo topology (Arrow Lake & Alder/Raptor Lake, rejects VMs)
+    linux_eff = _detect_linux_core_efficiency()
+    if linux_eff is not None:
+        p_cores, e_cores = linux_eff
+        return physical, logical, True, p_cores, e_cores
+
+    # 3. Fallback heuristic: check for GenuineIntel and reject virtual machines
+    is_intel = False
+    is_vm = False
+    try:
+        proc_str = platform.processor().lower()
+        if "intel" in proc_str or "genuineintel" in proc_str:
+            is_intel = True
+        if any(vm_tag in proc_str for vm_tag in ("qemu", "kvm", "virtual", "vmware", "hyper-v")):
+            is_vm = True
+    except Exception:
+        pass
+
+    if is_intel and not is_vm and physical < logical < 2 * physical:
         calc_p = logical - physical
         calc_e = 2 * physical - logical
         if calc_p > 0 and calc_e > 0:

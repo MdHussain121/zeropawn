@@ -275,6 +275,18 @@ def load_puzzle_items(
             sol_move = moves[1]
             rating = int(row[3]) if len(row) > 3 and row[3].isdigit() else 1500
             theme = row[7] if len(row) > 7 else ""
+
+            # Validate move legality for base sample (ZC-213)
+            try:
+                board = chess.Board(fen)
+                if chess.Move.from_uci(opp_move) not in board.legal_moves:
+                    continue
+                board.push_uci(opp_move)
+                if chess.Move.from_uci(sol_move) not in board.legal_moves:
+                    continue
+            except Exception:
+                continue
+
             # Base sample (first solver ply — audit §1.1, §9.1)
             puzzles.append(
                 PuzzleItem(
@@ -322,6 +334,23 @@ def load_puzzle_items(
             if limit and len(puzzles) >= limit:
                 break
     return puzzles
+
+
+def get_validation_sampler(
+    dataset: Union[torch.utils.data.Dataset, list[Any]],
+    replacement: bool = False,
+    generator: Optional[torch.Generator] = None,
+) -> torch.utils.data.Sampler:
+    """Return a non-replacement sampler for evaluation/validation (ZC-214).
+
+    Validation and evaluation must never sample with replacement to prevent
+    duplicated evaluations and biased benchmark metrics.
+    """
+    if replacement:
+        raise ValueError("Validation sampler must use replacement=False (ZC-214)")
+    from torch.utils.data import SequentialSampler
+
+    return SequentialSampler(dataset)
 
 
 class MistakeLearner:
@@ -392,6 +421,8 @@ class MistakeLearner:
             return False, "invalid_opponent_move", 0.0
 
         g.make_move_uci(puzzle.opponent_move)
+        if not g.is_legal(puzzle.solution_move):
+            return False, "invalid_solution_move", 0.0
         planes = zeropawn_cpp.encode_state(g)
         t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
         if self.device == "cuda":
@@ -421,6 +452,29 @@ class MistakeLearner:
 
         is_correct = best_move == puzzle.solution_move
         return is_correct, (best_move or ""), best_prob
+
+    def evaluate_validation(
+        self,
+        val_puzzles: list[PuzzleItem],
+        sampler: Optional[torch.utils.data.Sampler] = None,
+    ) -> dict[str, Any]:
+        """Evaluate the model on a validation puzzle set using non-replacement sampling (ZC-214)."""
+        if sampler is not None and getattr(sampler, "replacement", False):
+            raise ValueError("Validation evaluation must use non-replacement sampling (ZC-214)")
+        solved_count = 0
+        total = len(val_puzzles)
+        results = []
+        for p in val_puzzles:
+            is_solved, chosen_move, prob = self.evaluate_puzzle(p)
+            if is_solved:
+                solved_count += 1
+            results.append((p.puzzle_id, is_solved, chosen_move, prob))
+        return {
+            "total": total,
+            "solved": solved_count,
+            "solve_rate": solved_count / total if total > 0 else 0.0,
+            "results": results,
+        }
 
     def train_on_mistakes(
         self,
@@ -465,6 +519,22 @@ class MistakeLearner:
 
         # Interleave mistakes and anchors
         self._sample_rng.shuffle(training_samples)
+
+        # Validate move legality before masking (ZC-213)
+        valid_training_samples = []
+        for m in training_samples:
+            puzzle_item = m[2]
+            g = zeropawn_cpp.ChessGame(puzzle_item.fen)
+            if not g.is_legal(puzzle_item.opponent_move):
+                continue
+            g.make_move_uci(puzzle_item.opponent_move)
+            if not g.is_legal(puzzle_item.solution_move):
+                continue
+            valid_training_samples.append(m)
+
+        training_samples = valid_training_samples
+        if not training_samples:
+            return {"policy_loss": 0.0, "value_loss": 0.0, "total_loss": 0.0}
 
         planes_np = np.stack([m[0] for m in training_samples])
         targets_np = np.array([m[1] for m in training_samples], dtype=np.int64)
@@ -610,6 +680,8 @@ class MistakeLearner:
             if not g.is_legal(puzzle.opponent_move):
                 continue
             g.make_move_uci(puzzle.opponent_move)
+            if not g.is_legal(puzzle.solution_move):
+                continue
             target_idx = zeropawn_cpp.move_to_index(g, puzzle.solution_move)
             if not (0 <= target_idx < NUM_ACTIONS):
                 continue

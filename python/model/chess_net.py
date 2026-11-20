@@ -11,6 +11,7 @@ Contract Specifications:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -52,6 +53,7 @@ class ChessNet(nn.Module):
         self.num_actions = num_actions
         self.num_filters = num_filters
         self.num_blocks = num_blocks
+        self.in_channels = in_channels
 
         # 1. Conv Stem
         self.stem_conv = nn.Conv2d(in_channels, num_filters, kernel_size=3, padding=1, bias=False)
@@ -131,8 +133,11 @@ class ChessNet(nn.Module):
         the single softmax of the consumption chain — callers must not apply
         another one.  All production consumers (UCI, match, puzzles, CLI,
         self-play aggregator) compute this same quantity from probabilities.
+
+        Upcasts to float32 before computing softmax and value to prevent bfloat16/float16
+        quantization jitter (ZC-174).
         """
-        probs = F.softmax(wdl_logits, dim=-1)
+        probs = F.softmax(wdl_logits.float(), dim=-1)
         return probs[..., 0] - probs[..., 2]
 
     def predict_value(self, x: torch.Tensor) -> torch.Tensor:
@@ -167,6 +172,56 @@ class ChessNet(nn.Module):
         load_state_dict_weights(self, state_dict, strict=strict)
 
 
+def log_softmax_fp32(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Execute log_softmax in float32 to prevent underflow in autocast bfloat16/float16 (ZC-176)."""
+    return F.log_softmax(logits.float(), dim=dim)
+
+
+def _validate_arch(
+    checkpoint: dict[str, Any],
+    model: ChessNet | nn.Module,
+    num_blocks: int,
+    num_filters: int,
+    path: str | Path = "",
+    in_channels: int | None = None,
+) -> None:
+    """Validate checkpoint architecture against target model specifications (ZC-175)."""
+    expected_in_channels = in_channels if in_channels is not None else getattr(model, "in_channels", None)
+    ckpt_in_channels = checkpoint.get("in_channels", checkpoint.get("arch_in_channels"))
+    if ckpt_in_channels is not None and expected_in_channels is not None:
+        if int(ckpt_in_channels) != int(expected_in_channels):
+            raise ValueError(
+                f"Architecture mismatch loading '{path}': checkpoint in_channels={ckpt_in_channels} "
+                f"!= expected in_channels={expected_in_channels}."
+            )
+    ckpt_blocks = checkpoint.get("arch_blocks", checkpoint.get("num_blocks"))
+    if ckpt_blocks is not None and int(ckpt_blocks) != int(num_blocks):
+        raise ValueError(
+            f"Architecture mismatch loading '{path}': checkpoint num_blocks={ckpt_blocks} "
+            f"!= requested num_blocks={num_blocks}."
+        )
+    ckpt_filters = checkpoint.get("arch_filters", checkpoint.get("num_filters"))
+    if ckpt_filters is not None and int(ckpt_filters) != int(num_filters):
+        raise ValueError(
+            f"Architecture mismatch loading '{path}': checkpoint num_filters={ckpt_filters} "
+            f"!= requested num_filters={num_filters}."
+        )
+    weights = checkpoint.get("model", checkpoint.get("state_dict", checkpoint))
+    if isinstance(weights, dict):
+        stem_w = weights.get("stem_conv.weight")
+        if stem_w is not None and hasattr(stem_w, "shape") and len(stem_w.shape) == 4:
+            if expected_in_channels is not None and int(stem_w.shape[1]) != int(expected_in_channels):
+                raise ValueError(
+                    f"Architecture mismatch loading '{path}': checkpoint stem_conv has "
+                    f"{stem_w.shape[1]} input channels != expected {expected_in_channels}."
+                )
+            if int(stem_w.shape[0]) != int(num_filters):
+                raise ValueError(
+                    f"Architecture mismatch loading '{path}': checkpoint stem_conv has "
+                    f"{stem_w.shape[0]} filters != expected {num_filters}."
+                )
+
+
 def load_state_dict_weights(
     model: ChessNet,
     state_dict: dict[str, Any],
@@ -175,10 +230,10 @@ def load_state_dict_weights(
     """Load weights into a ChessNet instance with architecture validation.
 
     Validates that the source state_dict or checkpoint metadata (arch_blocks,
-    arch_filters, num_blocks, num_filters) matches the target model's actual
-    filter width and residual block depth before loading. Raises ValueError with
-    descriptive architectural diagnostics on mismatch rather than unhandled shape
-    errors.
+    arch_filters, num_blocks, num_filters, in_channels) matches the target model's actual
+    filter width, residual block depth, and input channel count before loading.
+    Raises ValueError with descriptive architectural diagnostics on mismatch rather than
+    unhandled shape errors.
 
     Args:
         model: Target ChessNet model instance.
@@ -195,7 +250,15 @@ def load_state_dict_weights(
     if not isinstance(weights, dict):
         raise TypeError(f"Extracted weights payload is {type(weights).__name__}, not a dict")
 
-    # 1. Metadata check: arch_blocks / num_blocks
+    # 1. Metadata check: in_channels (ZC-175)
+    arch_in_channels = state_dict.get("arch_in_channels", state_dict.get("in_channels"))
+    if arch_in_channels is not None and int(arch_in_channels) != model.in_channels:
+        raise ValueError(
+            f"Architecture mismatch: checkpoint metadata specifies arch_in_channels={arch_in_channels}, "
+            f"but target model has in_channels={model.in_channels}."
+        )
+
+    # 2. Metadata check: arch_blocks / num_blocks
     arch_blocks = state_dict.get("arch_blocks", state_dict.get("num_blocks"))
     if arch_blocks is not None and int(arch_blocks) != model.num_blocks:
         raise ValueError(
@@ -203,7 +266,7 @@ def load_state_dict_weights(
             f"but target model has num_blocks={model.num_blocks}."
         )
 
-    # 2. Metadata check: arch_filters / num_filters
+    # 3. Metadata check: arch_filters / num_filters
     arch_filters = state_dict.get("arch_filters", state_dict.get("num_filters"))
     if arch_filters is not None and int(arch_filters) != model.num_filters:
         raise ValueError(
@@ -211,7 +274,7 @@ def load_state_dict_weights(
             f"but target model has num_filters={model.num_filters}."
         )
 
-    # 3. Shape/structure inference validation from weights tensors
+    # 4. Shape/structure inference validation from weights tensors
     block_indices = [
         int(k.split(".")[1])
         for k in weights.keys()
@@ -232,6 +295,12 @@ def load_state_dict_weights(
             raise ValueError(
                 f"Architecture mismatch: weights specify stem_conv with {inferred_filters} filters, "
                 f"but target model has num_filters={model.num_filters}."
+            )
+        inferred_in_channels = int(stem_weight.shape[1])
+        if inferred_in_channels != model.in_channels:
+            raise ValueError(
+                f"Architecture mismatch: weights specify stem_conv with {inferred_in_channels} input channels, "
+                f"but target model has in_channels={model.in_channels}."
             )
 
     model.load_state_dict(weights, strict=strict)

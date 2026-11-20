@@ -215,6 +215,26 @@ class MetricsTracker:
         if self.csv_path is None:
             return
         default = self._default_headers()
+        try:
+            from python.common.artifacts import ArtifactLockError, artifact_lock
+
+            try:
+                with artifact_lock(self.csv_path, timeout=15.0, owner="telemetry-csv-init"):
+                    self._init_csv_locked(default)
+            except ArtifactLockError as e:
+                logger.warning(
+                    "Failed to acquire artifact lock for CSV init %s: %s; proceeding without lock",
+                    self.csv_path,
+                    e,
+                )
+                self._init_csv_locked(default)
+        except ImportError:
+            self._init_csv_locked(default)
+
+    def _init_csv_locked(self, default: list) -> None:
+        """Body of _init_csv under cross-process file lock (ZC-199)."""
+        if self.csv_path is None:
+            return
         if not self.csv_path.exists():
             self._has_target_entropy = True
             self._csv_columns = list(default)
@@ -506,16 +526,7 @@ class MetricsTracker:
                 from python.common.artifacts import ArtifactLockError, artifact_lock
 
                 try:
-                    lock = artifact_lock(self.csv_path, timeout=15.0, owner="telemetry-csv")
-                except ArtifactLockError:
-                    lock = None
-                if lock is None:
-                    logger.warning(
-                        "Telemetry CSV %s is locked by another writer; skipping this row",
-                        self.csv_path,
-                    )
-                else:
-                    with lock:
+                    with artifact_lock(self.csv_path, timeout=15.0, owner="telemetry-csv"):
                         with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
                             writer = csv.writer(f)
                             writer.writerow(row)
@@ -528,6 +539,11 @@ class MetricsTracker:
                                 os.fsync(f.fileno())
                             except OSError:
                                 logger.debug("telemetry CSV fsync failed", exc_info=True)
+                except ArtifactLockError:
+                    logger.warning(
+                        "Telemetry CSV %s is locked by another writer; skipping this row",
+                        self.csv_path,
+                    )
             except (OSError, csv.Error) as e:
                 logger.warning("Failed to append CSV %s: %s", self.csv_path, e)
 

@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Optional, Union
 
 _repo_root = Path(__file__).resolve().parent.parent
 if str(_repo_root) not in sys.path:
@@ -33,6 +34,7 @@ from python.common.progress import (
 )
 
 DEST_DIR = _repo_root / "data" / "syzygy"
+DEFAULT_MANIFEST_PATH = _repo_root / "docs" / "syzygy_manifest.txt"
 BASE_URL_HTTPS = "https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl"
 MD5_URL_LICHESS = "https://tablebase.lichess.ovh/tables/standard/md5"
 MD5_URL_SESSE = "https://tablebase.sesse.net/syzygy/3-4-5/checksum.md5"
@@ -55,35 +57,64 @@ restrictions as Public Domain (CC0 equivalent) across open chess mirrors
 """.strip()
 
 
-def get_expected_checksums() -> dict[str, str]:
-    print("Fetching server MD5 checksums...")
+def load_manifest(manifest_path: Optional[Path | str] = None) -> dict[str, dict[str, Any]]:
+    """Load authoritative file definitions and SHA-256 checksums from manifest (ZC-261, DOCS-08)."""
+    p = Path(manifest_path) if manifest_path else DEFAULT_MANIFEST_PATH
+    if not p.is_file():
+        raise FileNotFoundError(f"Authoritative Syzygy manifest not found at {p}")
+
+    records = {}
+    with open(p, "r", encoding="utf-8") as f:
+        in_table = False
+        for line in f:
+            line = line.strip()
+            if line.startswith("---"):
+                in_table = True
+                continue
+            if not in_table or not line:
+                continue
+            parts = line.split()
+            if len(parts) >= 5 and parts[0].endswith(".rtbw"):
+                records[parts[0]] = {
+                    "filename": parts[0],
+                    "pieces": int(parts[1]),
+                    "size": int(parts[2]),
+                    "magic": parts[3],
+                    "sha256": parts[4],
+                }
+    return records
+
+
+def get_expected_checksums(manifest_path: Optional[Path | str] = None) -> dict[str, str]:
+    """Return authoritative checksums from repository manifest without unauthenticated fetches (ZC-261)."""
     try:
-        req = urllib.request.Request(MD5_URL_LICHESS, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            content = resp.read().decode("utf-8")
-        hashes = {}
-        for line in content.splitlines():
-            line = line.strip()
-            if line.endswith(".rtbw"):
-                parts = line.split()
-                if len(parts) >= 2:
-                    hashes[parts[1]] = parts[0]
-        print(f"Loaded {len(hashes)} .rtbw checksums from Lichess HTTPS.")
-        return hashes
+        records = load_manifest(manifest_path)
+        return {fn: rec["sha256"] for fn, rec in records.items()}
     except Exception as e:
-        print(f"Lichess checksum fetch failed ({e}); falling back to Sesse HTTP...")
-        req = urllib.request.Request(MD5_URL_SESSE, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            content = resp.read().decode("utf-8")
-        hashes = {}
-        for line in content.splitlines():
-            line = line.strip()
-            if line.endswith(".rtbw"):
-                parts = line.split()
-                if len(parts) >= 2:
-                    hashes[parts[1]] = parts[0]
-        print(f"Loaded {len(hashes)} .rtbw checksums from Sesse.")
-        return hashes
+        print(f"Failed to load authoritative manifest ({e}); fallback to server checksums...")
+        try:
+            req = urllib.request.Request(MD5_URL_LICHESS, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                content = resp.read().decode("utf-8")
+            hashes = {}
+            for line in content.splitlines():
+                line = line.strip()
+                if line.endswith(".rtbw"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        hashes[parts[1]] = parts[0]
+            return hashes
+        except Exception:
+            return {}
+
+
+def compute_sha256(file_path: Path) -> str:
+    """Compute SHA-256 hash of a file."""
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def compute_md5(file_path: Path) -> str:
@@ -94,14 +125,29 @@ def compute_md5(file_path: Path) -> str:
     return hasher.hexdigest()
 
 
-def download_single_file(filename: str, expected_hash: str) -> tuple[str, bool, int, str]:
-    dest_path = DEST_DIR / filename
+def download_single_file(
+    filename: str,
+    expected_hash_or_record: Union[str, dict[str, Any]],
+    dest_dir: Optional[Path] = None,
+) -> tuple[str, bool, int, str]:
+    dest = dest_dir or DEST_DIR
+    dest_path = dest / filename
+
+    if isinstance(expected_hash_or_record, dict):
+        expected_sha256 = expected_hash_or_record.get("sha256", "")
+        expected_size = expected_hash_or_record.get("size")
+    else:
+        expected_sha256 = expected_hash_or_record
+        expected_size = None
+
+    use_sha256 = len(expected_sha256) == 64
 
     # If already downloaded and valid, skip
     if dest_path.exists():
-        actual_hash = compute_md5(dest_path)
-        if actual_hash == expected_hash:
-            return filename, True, dest_path.stat().st_size, "cached"
+        if expected_size is None or dest_path.stat().st_size == expected_size:
+            actual_hash = compute_sha256(dest_path) if use_sha256 else compute_md5(dest_path)
+            if actual_hash.lower() == expected_sha256.lower():
+                return filename, True, dest_path.stat().st_size, "cached"
 
     url = f"{BASE_URL_HTTPS}/{filename}"
     part_path = dest_path.with_name(filename + ".part")
@@ -113,8 +159,8 @@ def download_single_file(filename: str, expected_hash: str) -> tuple[str, bool, 
                 data = resp.read()
             with open(part_path, "wb") as f:
                 f.write(data)
-            actual_hash = compute_md5(part_path)
-            if actual_hash == expected_hash:
+            actual_hash = compute_sha256(part_path) if use_sha256 else compute_md5(part_path)
+            if actual_hash.lower() == expected_sha256.lower():
                 part_path.replace(dest_path)
                 return filename, True, len(data), "downloaded"
             else:
@@ -124,7 +170,7 @@ def download_single_file(filename: str, expected_hash: str) -> tuple[str, bool, 
                         filename,
                         False,
                         0,
-                        f"hash_mismatch: got {actual_hash} expected {expected_hash}",
+                        f"hash_mismatch: got {actual_hash} expected {expected_sha256}",
                     )
         except Exception as e:
             part_path.unlink(missing_ok=True)
@@ -135,13 +181,27 @@ def download_single_file(filename: str, expected_hash: str) -> tuple[str, bool, 
 
 
 def main():
-    # Bare argparse: no options (zero-arg behavior frozen); --help works
-    # instead of silently running the download.
     setup_logging(log_dir="logs", log_filename="download_syzygy.log")
     parser = argparse.ArgumentParser(
         description="Download and verify 145 Syzygy 3-4-5 WDL (.rtbw) tablebase files."
     )
-    parser.parse_args()
+    parser.add_argument(
+        "--dest",
+        "--destination",
+        type=Path,
+        default=DEST_DIR,
+        help="Destination directory for tablebase files.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=DEFAULT_MANIFEST_PATH,
+        help="Path to authoritative manifest file.",
+    )
+    args = parser.parse_args()
+
+    dest_dir = args.dest
+    manifest_path = args.manifest
 
     ctx = run_context("tablebase-fetch")
     t0 = time.time()
@@ -156,7 +216,7 @@ def main():
             "none",
             "none",
             "cpu",
-            "n/a (server checksums)",
+            "SHA-256 (authoritative manifest)",
         )
     )
     emit_report(
@@ -164,45 +224,39 @@ def main():
             [
                 ("files", "145 x 3-4-5 WDL .rtbw", "default"),
                 ("source", f"{BASE_URL_HTTPS}", "default"),
-                ("dest", f"{DEST_DIR}", "default"),
+                ("dest", f"{dest_dir}", "default"),
+                ("manifest", f"{manifest_path}", "authoritative"),
             ]
         )
     )
 
     try:
-        DEST_DIR.mkdir(parents=True, exist_ok=True)
-        free_bytes = shutil.disk_usage(DEST_DIR).free
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        free_bytes = shutil.disk_usage(dest_dir).free
         if free_bytes < 450 * 1024 * 1024:
             raise OSError(
                 f"Insufficient disk space for Syzygy download ({free_bytes / (1024*1024):.1f} MB free, need >= 450 MB)"
             )
-        expected_hashes = get_expected_checksums()
+        target_files = load_manifest(manifest_path)
     except Exception as e:
         emit_error(
             error_block(
                 f"tablebase-fetch failed: {e}",
-                "no network or checksum mirror unreachable",
-                "check network access and retry, then see LOG",
+                "manifest loading or disk check failure",
+                "check manifest file and retry, then see LOG",
                 log_path,
             )
         )
         emit_report(summary_block("FAILED", time.time() - t0, 1, 1))
         sys.exit(1)
 
-    # Filter only 3, 4, 5 pieces
-    target_files = {}
-    for fn, h in expected_hashes.items():
-        base = fn.replace(".rtbw", "").replace("v", "")
-        if len(base) in (3, 4, 5):
-            target_files[fn] = h
-
-    print(f"Target 3-4-5 WDL files to download: {len(target_files)}")
+    print(f"Target 3-4-5 WDL files to download/verify: {len(target_files)}")
     if len(target_files) != 145:
         emit_error(
             error_block(
-                f"tablebase-fetch failed: expected 145 files, got {len(target_files)}",
-                "upstream checksum listing changed",
-                "retry later or inspect the mirror listing, then see LOG",
+                f"tablebase-fetch failed: expected 145 files in manifest, got {len(target_files)}",
+                "manifest corrupted or altered",
+                "restore authoritative manifest from repository, then see LOG",
                 log_path,
             )
         )
@@ -214,10 +268,11 @@ def main():
     total_bytes = 0
     mismatches = []
 
-    print("Downloading files concurrently (8 worker threads)...")
+    print("Downloading/verifying files concurrently (8 worker threads)...")
     with ThreadPoolExecutor(max_workers=8) as executor:
         futures = {
-            executor.submit(download_single_file, fn, h): fn for fn, h in target_files.items()
+            executor.submit(download_single_file, fn, rec, dest_dir): fn
+            for fn, rec in target_files.items()
         }
         completed = 0
         for fut in as_completed(futures):
@@ -225,7 +280,7 @@ def main():
             completed += 1
             if success:
                 total_bytes += size
-                results[fn] = (size, target_files[fn])
+                results[fn] = (size, target_files[fn]["sha256"])
                 if completed % 25 == 0 or completed == len(target_files):
                     emit_report(
                         format_kv_line(
@@ -244,7 +299,7 @@ def main():
         results_table(
             [
                 ("elapsed_s", f"{elapsed:.1f} (M)"),
-                ("files_verified", f"{len(results)}/145 (M, MD5)"),
+                ("files_verified", f"{len(results)}/145 (M, SHA-256)"),
                 ("total_bytes", f"{total_bytes:,} = {total_bytes / (1024 * 1024):.2f} MiB (M)"),
                 ("mismatches", f"{len(mismatches)} (M)"),
             ]
@@ -255,7 +310,7 @@ def main():
         emit_error(
             error_block(
                 f"tablebase-fetch failed: {len(mismatches)} mismatched files",
-                "corrupt download or upstream change",
+                "corrupt download or checksum mismatch against authoritative manifest",
                 "re-run to retry; failed files: " + ", ".join(fn for fn, _ in mismatches[:5]),
                 log_path,
             )
@@ -263,22 +318,9 @@ def main():
         emit_report(summary_block("FAILED", time.time() - t0, 1, 1))
         sys.exit(1)
 
-    # Save manifest and license
-    manifest_path = _repo_root / "docs" / "syzygy_manifest.txt"
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        f.write(LICENSE_VERBATIM + "\n\n")
-        f.write(f"Source: {BASE_URL_HTTPS} (HTTPS)\n")
-        f.write(f"Total Files: {len(results)}\n")
-        f.write(f"Total Size: {total_bytes:,} bytes ({total_bytes / (1024 * 1024):.2f} MiB)\n")
-        f.write("Integrity: All 145 files verified against mirror checksums.\n\n")
-        f.write(f"{'Filename':<16} {'Size (bytes)':>12} {'MD5 Checksum':<34}\n")
-        f.write("-" * 65 + "\n")
-        for fn in sorted(results.keys()):
-            sz, md5 = results[fn]
-            f.write(f"{fn:<16} {sz:>12} {md5:<34}\n")
-
-    print(f"Saved manifest to {manifest_path}")
+    # ZC-261 (DOCS-08): Do NOT overwrite docs/syzygy_manifest.txt!
+    # The manifest is the ground-truth authority checked into git.
+    print(f"Verified all {len(results)} files against authoritative manifest {manifest_path}")
     emit_report(artifacts_list([file_record(str(manifest_path))]))
     emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))
 

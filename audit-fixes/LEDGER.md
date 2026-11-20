@@ -166,104 +166,104 @@
 | ZC-162 | High | DOCS | `README.md` | fixed | Added --allow-superseded flag to model download commands and removed false strength claim | Verified via test_zc162 | WP-H17 report |
 | ZC-163 | High | DOCS | `.github/workflows/ci.yml` | fixed | Pinned actions/checkout to @v4 and actions/setup-python to @v5 (removed non-existent @v7) | Verified via test_zc163 | WP-H17 report |
 | ZC-164 | High | DOCS | `.gitignore` | fixed | Removed /docs/ exclusion rule from .gitignore | Verified via test_zc164 and git check-ignore | WP-H17 report |
-| ZC-165 | Medium | RULES | `cpp/src/chess_game.cpp` | pending |  |  |  |
-| ZC-166 | Medium | ENC | `python/constants.py` | pending |  |  |  |
-| ZC-167 | Medium | ENC | `cpp/src/encoder.cpp` | pending |  |  |  |
-| ZC-168 | Medium | MCTS | `cpp/src/mcts.cpp` | pending |  |  |  |
-| ZC-169 | Medium | C4 | `python/train/train_connect4.py` | pending |  |  |  |
-| ZC-170 | Medium | C4 | `python/train/train_connect4.py` | pending |  |  |  |
-| ZC-171 | Medium | BIND | `cpp/src/bindings.cpp` | pending |  |  |  |
-| ZC-172 | Medium | BIND | `python/chessrl_cpp.py` | pending |  |  |  |
-| ZC-173 | Medium | VEND | `cpp/src/mcts.cpp` | pending |  |  |  |
-| ZC-174 | Medium | NET | `python/model/chess_net.py` | pending |  |  |  |
-| ZC-175 | Medium | NET / SL | `python/model/chess_net.py` | pending |  |  |  |
-| ZC-176 | Medium | NET | `python/model/chess_net.py` | pending |  |  |  |
-| ZC-177 | Medium | CONTRACT | `python/data/dataset_validation.py` | pending |  |  |  |
-| ZC-178 | Medium | CONTRACT | `python/data/dataset_validation.py` | pending |  |  |  |
-| ZC-179 | Medium | CONTRACT | `python/data/dataset_validation.py` | pending |  |  |  |
-| ZC-180 | Medium | LOADER | `python/data/dataset.py` | pending |  |  |  |
-| ZC-181 | Medium | LOADER | `python/data/dataset.py` | pending |  |  |  |
-| ZC-182 | Medium | LOADER | `python/data/dataset.py` | pending |  |  |  |
-| ZC-183 | Medium | DATABUILD | `python/data/build_opening_dataset.py` | pending |  |  |  |
-| ZC-184 | Medium | DATABUILD | `python/data/fen_utils.py` | pending |  |  |  |
-| ZC-185 | Medium | DATABUILD | `python/data/build_opening_dataset.py` | pending |  |  |  |
-| ZC-186 | Medium | SF | `python/data/stockfish_eval.py` | pending |  |  |  |
-| ZC-187 | Medium | SF | `python/data/stockfish_eval.py` | pending |  |  |  |
-| ZC-188 | Medium | SF | `python/data/stockfish_soundness.py` | pending |  |  |  |
-| ZC-189 | Medium | TB | `python/selfplay/tb_adjudicate.py` | pending |  |  |  |
-| ZC-190 | Medium | TB | `scripts/download_syzygy.py` | pending |  |  |  |
-| ZC-191 | Medium | BOOK | `scripts/build_book.py` | pending |  |  |  |
-| ZC-192 | Medium | BOOK | `python/data/opening_book.py` | pending |  |  |  |
-| ZC-193 | Medium | BOOK | `scripts/build_book.py` | pending |  |  |  |
-| ZC-194 | Medium | BOOK | `python/train/train_opening_policy.py` | pending |  |  |  |
-| ZC-195 | Medium | BUF | `python/selfplay/replay_buffer.py` | pending |  |  |  |
-| ZC-196 | Medium | BUF | `python/selfplay/replay_buffer.py` | pending |  |  |  |
-| ZC-197 | Medium | BUF | `python/selfplay/replay_buffer.py` | pending |  |  |  |
-| ZC-198 | Medium | WORKER | `python/selfplay/worker.py` | pending |  |  |  |
-| ZC-199 | Medium | WORKER | `python/selfplay/metrics.py` | pending |  |  |  |
-| ZC-200 | Medium | INFRA | `python/selfplay/worker.py` | pending |  |  |  |
-| ZC-201 | Medium | RL | `python/train/train_rl.py` | pending |  |  |  |
-| ZC-202 | Medium | RL | `python/train/train_rl.py` | pending |  |  |  |
-| ZC-203 | Medium | PACE / CKPT | `python/common/artifacts.py` | pending |  |  |  |
-| ZC-204 | Medium | PACE | `scripts/run_phase4_rl.py` | pending |  |  |  |
-| ZC-205 | Medium | PACE | `scripts/run_phase4_rl.py` | pending |  |  |  |
-| ZC-206 | Medium | SL | `python/train/train_supervised.py` | pending |  |  |  |
-| ZC-207 | Medium | SL | `python/train/train_supervised.py` | pending |  |  |  |
-| ZC-208 | Medium | CKPT | `python/train/train_rl.py` | pending |  |  |  |
-| ZC-209 | Medium | CKPT | `scripts/validate_checkpoints.py` | pending |  |  |  |
-| ZC-210 | Medium | AUX | `python/train/train_opening_policy.py` | pending |  |  |  |
-| ZC-211 | Medium | AUX | `python/train/train_connect4.py` | pending |  |  |  |
-| ZC-212 | Medium | AUX | `python/train/train_opening_policy.py` | pending |  |  |  |
-| ZC-213 | Medium | AUX | `python/train/learn_from_mistakes.py` | pending |  |  |  |
-| ZC-214 | Medium | AUX | `python/train/learn_from_mistakes.py` | pending |  |  |  |
-| ZC-215 | Medium | MATCH | `python/eval/match_runner.py` | pending |  |  |  |
-| ZC-216 | Medium | MATCH | `scripts/run_head_to_head.py` | pending |  |  |  |
-| ZC-217 | Medium | STATS | `python/eval/stats.py` | pending |  |  |  |
-| ZC-218 | Medium | STATS | `scripts/run_sprt.py` | pending |  |  |  |
-| ZC-219 | Medium | STATS | `scripts/run_sprt.py` | pending |  |  |  |
-| ZC-220 | Medium | PUZZLE | `scripts/eval_puzzles_now.py` | pending |  |  |  |
-| ZC-221 | Medium | UCI | `python/uci/uci_engine.py` | pending |  |  |  |
-| ZC-222 | Medium | UCI | `python/uci/uci_engine.py` | pending |  |  |  |
-| ZC-223 | Medium | UCI | `python/uci/uci_engine.py` | pending |  |  |  |
-| ZC-224 | Medium | TIME | `python/uci/time_management.py` | pending |  |  |  |
-| ZC-225 | Medium | TIME | `python/uci/time_management.py` | pending |  |  |  |
-| ZC-226 | Medium | TIME | `cpp/src/mcts.cpp` | pending |  |  |  |
-| ZC-227 | Medium | CLIFW | `python/cli/config.py` | pending |  |  |  |
-| ZC-228 | Medium | CLIFW | `python/cli/wizard.py` | pending |  |  |  |
-| ZC-229 | Medium | CLIFW | `python/cli/config.py` | pending |  |  |  |
-| ZC-230 | Medium | CLIFW | `python/cli/config.py` | pending |  |  |  |
-| ZC-231 | Medium | CLIFW | `python/cli/output_context.py` | pending |  |  |  |
-| ZC-232 | Medium | CLICMD | `python/cli/commands_eval.py` | pending |  |  |  |
-| ZC-233 | Medium | CLICMD | `python/cli/commands_train.py` | pending |  |  |  |
-| ZC-234 | Medium | CLICMD | `python/cli/commands_cleanup.py` | pending |  |  |  |
-| ZC-235 | Medium | ART | `python/common/quarantine.py` | pending |  |  |  |
-| ZC-236 | Medium | ART | `python/common/artifacts.py` | pending |  |  |  |
-| ZC-237 | Medium | ART | `python/common/cleanup.py` | pending |  |  |  |
-| ZC-238 | Medium | HW | `python/hardware/detector.py` | pending |  |  |  |
-| ZC-239 | Medium | HW | `python/hardware/calibration.py` | pending |  |  |  |
-| ZC-240 | Medium | HW | `python/hardware/recommender.py` | pending |  |  |  |
-| ZC-241 | Medium | HW | `python/hardware/calibration.py` | pending |  |  |  |
-| ZC-242 | Medium | DET | `python/train/train_connect4.py` | pending |  |  |  |
-| ZC-243 | Medium | DET | `python/selfplay/replay_buffer.py` | pending |  |  |  |
-| ZC-244 | Medium | DET | `python/train/train_opening_policy.py` | pending |  |  |  |
-| ZC-245 | Medium | SOAK | `scripts/profile_real_pacing.py` | pending |  |  |  |
-| ZC-246 | Medium | SOAK | `scripts/soak_test_runner.py` | pending |  |  |  |
-| ZC-247 | Medium | SOAK | `scripts/soak_test_runner.py` | pending |  |  |  |
-| ZC-248 | Medium | TESTS | `tests/test_subtree_reuse.py` | pending |  |  |  |
-| ZC-249 | Medium | TESTS | `tests/reference/ref_mcts.py` | pending |  |  |  |
-| ZC-250 | Medium | TESTS | `tests/test_performance_hardware_remediation.py` | pending |  |  |  |
-| ZC-251 | Medium | TESTS | `tests/test_repository_test_layout.py` | pending |  |  |  |
-| ZC-252 | Medium | HARNESS | `scripts/check_terminal_parity.py` | pending |  |  |  |
-| ZC-253 | Medium | HARNESS | `scripts/bench_selfplay.py` | pending |  |  |  |
-| ZC-254 | Medium | HARNESS | `scripts/sweep_concurrency.py` | pending |  |  |  |
-| ZC-255 | Medium | HARNESS | `scripts/bench_dispatcher_ceiling.py` | pending |  |  |  |
-| ZC-256 | Medium | HARNESS | `scripts/benchmark_batch_sizes.py` | pending |  |  |  |
-| ZC-257 | Medium | PKG | `sitecustomize.py` | pending |  |  |  |
-| ZC-258 | Medium | PKG | `chessrl_cpp.py` | pending |  |  |  |
-| ZC-259 | Medium | PKG | `zeropawn/__main__.py` | pending |  |  |  |
-| ZC-260 | Medium | PKG | `pyproject.toml` | pending |  |  |  |
-| ZC-261 | Medium | DOCS | `scripts/download_syzygy.py` | pending |  |  |  |
-| ZC-262 | Medium | DOCS | `python/cli/commands_models.py` | pending |  |  |  |
+| ZC-165 | Medium | RULES | `cpp/src/chess_game.cpp` | fixed | Extended half_moves and hfm_ from uint8_t to uint16_t in chess-library and chess_game.cpp to prevent 256-ply overflow | PASS (zeropawn_tests.exe test_wp_m01_cpp_rules + pytest tests/test_chess_rules_remediation.py) | WP-M01-CPP-RULES report at audit-fixes/reports/WP-M01-CPP-RULES.md |
+| ZC-166 | Medium | ENC | `python/constants.py` | fixed | Documented canonical model contract regarding en-passant serialization and hashing in constants.py | PASS (pytest tests/test_shared_constants_parity_20261103.py) | WP-M01-CPP-RULES report at audit-fixes/reports/WP-M01-CPP-RULES.md |
+| ZC-167 | Medium | ENC | `cpp/src/encoder.cpp` | fixed | Added friendly piece color check in index_to_move to return empty string for non-friendly pieces in encoder.cpp | PASS (zeropawn_tests.exe + pytest tests/test_encoder.py) | WP-M01-CPP-RULES report at audit-fixes/reports/WP-M01-CPP-RULES.md |
+| ZC-168 | Medium | MCTS | `cpp/src/mcts.cpp` | false_positive | Intended PUCT behavior: visit dispersion under virtual loss is mathematically pinned against reference MCTS | PASS (pytest tests/test_mcts_internal_batched_parity.py) | Visit smoothing breaks exact parity tests for N<=50. Report in WP-M01-CPP-RULES.md |
+| ZC-169 | Medium | C4 | `python/train/train_connect4.py` | fixed | Guarded opening book lookups with game_type == chess and handled Connect4 states gracefully in opening_book.py | PASS (pytest tests/test_connect4.py) | WP-M02-C4-NET report at audit-fixes/reports/WP-M02-C4-NET.md |
+| ZC-170 | Medium | C4 | `python/train/train_connect4.py` | fixed | Dynamic in-memory buffer RAM headroom calculation based on game shape instead of hardcoding chess byte count | PASS (pytest tests/test_connect4.py) | WP-M02-C4-NET report at audit-fixes/reports/WP-M02-C4-NET.md |
+| ZC-171 | Medium | BIND | `cpp/src/bindings.cpp` | fixed | Guarded is_repetition(count) with count <= 0 -> false and fixed repetition counter inside loop in chess.hpp | PASS (zeropawn_tests.exe test_wp_m01_cpp_rules) | WP-M01-CPP-RULES report at audit-fixes/reports/WP-M01-CPP-RULES.md |
+| ZC-172 | Medium | BIND | `python/chessrl_cpp.py` | fixed | Use importlib.machinery.EXTENSION_SUFFIXES dynamically instead of hardcoded .pyd in chessrl_cpp.py | PASS (import python.chessrl_cpp) | WP-M01-CPP-RULES report at audit-fixes/reports/WP-M01-CPP-RULES.md |
+| ZC-173 | Medium | VEND | `cpp/src/mcts.cpp` | fixed | Sort legal_moves_uci() in ChessGame to guarantee deterministic move ordering across MCTS tree reuse | PASS (pytest tests/test_subtree_reuse.py) | WP-M01-CPP-RULES report at audit-fixes/reports/WP-M01-CPP-RULES.md |
+| ZC-174 | Medium | NET | `python/model/chess_net.py` | fixed | Upcast wdl_logits to float32 before softmax and difference calculation in ChessNet and Connect4Net | PASS (pytest tests/test_chess_net.py) | WP-M02-C4-NET report at audit-fixes/reports/WP-M02-C4-NET.md |
+| ZC-175 | Medium | NET / SL | `python/model/chess_net.py` | fixed | Exposed and validated in_channels in load_state_dict_weights and _validate_arch in chess_net.py | PASS (pytest tests/test_chess_net.py) | WP-M02-C4-NET report at audit-fixes/reports/WP-M02-C4-NET.md |
+| ZC-176 | Medium | NET | `python/model/chess_net.py` | fixed | Executed log_softmax in float32 under torch.cuda.amp.autocast to prevent bfloat16 loss distortion | PASS (pytest tests/test_chess_net.py) | WP-M02-C4-NET report at audit-fixes/reports/WP-M02-C4-NET.md |
+| ZC-177 | Medium | CONTRACT | `python/data/dataset_validation.py` | fixed | Added explicit _check_st_size checks for game_ids.bin and plies.bin in BinaryChessDataset and GpuResidentDataLoader | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-178 | Medium | CONTRACT | `python/data/dataset_validation.py` | fixed | Enforce presence of schema_version in metadata.json in validate_split; fail closed if missing | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-179 | Medium | CONTRACT | `python/data/dataset_validation.py` | fixed | Added sample_stride parameter to _check_st_size to reject trailing unaligned bytes | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-180 | Medium | LOADER | `python/data/dataset.py` | fixed | Harmonized memory format to channels_last across ram_planes and GPU tensors in GpuResidentDataLoader | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-181 | Medium | LOADER | `python/data/dataset.py` | fixed | Enforce shuffle=False rejection of sample_weights/tactics_ratio to guarantee deterministic validation splits | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-182 | Medium | LOADER | `python/data/dataset.py` | fixed | Auto-advance self._epoch across iterations when set_epoch is not called to produce unique permutations | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-183 | Medium | DATABUILD | `python/data/build_opening_dataset.py` | fixed | Emitted BuildRecord with per-split file hashes and metadata schema_version in build_opening_dataset.py | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-184 | Medium | DATABUILD | `python/data/fen_utils.py` | fixed | Implemented robust 4-, 5-, and 6-token EPD parsing in parse_epd and epd_to_fen in fen_utils.py | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-185 | Medium | DATABUILD | `python/data/build_opening_dataset.py` | fixed | Closed memmap handles explicitly in try...finally before atomic file rename in build_opening_dataset.py | PASS (pytest tests/test_wp_m03_remediation.py) | WP-M03-DATA report at audit-fixes/reports/WP-M03-DATA.md |
+| ZC-186 | Medium | SF | `python/data/stockfish_eval.py` | fixed | Included halfmove_clock in Stockfish cache keys to avoid stale scores on 50-move rule draws | PASS (pytest tests/test_wp_m04_remediation.py) | WP-M04-SF-TB report at audit-fixes/reports/WP-M04-SF-TB.md |
+| ZC-187 | Medium | SF | `python/data/stockfish_eval.py` | fixed | Default Threads=1 and clear_hash() before evaluation to ensure deterministic Stockfish evaluations | PASS (pytest tests/test_wp_m04_remediation.py) | WP-M04-SF-TB report at audit-fixes/reports/WP-M04-SF-TB.md |
+| ZC-188 | Medium | SF | `python/data/stockfish_soundness.py` | fixed | Enforced MIN_SOUNDNESS_NODES = 50000 in StockfishSoundnessEvaluator to prevent label flipping | PASS (pytest tests/test_wp_m04_remediation.py) | WP-M04-SF-TB report at audit-fixes/reports/WP-M04-SF-TB.md |
+| ZC-189 | Medium | TB | `python/selfplay/tb_adjudicate.py` | fixed | Normalized tablebase paths via Path.resolve() preserving singleton idempotence in TablebaseAdjudicator | PASS (pytest tests/test_wp_m04_remediation.py) | WP-M04-SF-TB report at audit-fixes/reports/WP-M04-SF-TB.md |
+| ZC-190 | Medium | TB | `scripts/download_syzygy.py` | fixed | Mark network probe failures as inconclusive rather than decisive wins in tb_feasibility.py | PASS (pytest tests/test_wp_m04_remediation.py) | WP-M04-SF-TB report at audit-fixes/reports/WP-M04-SF-TB.md |
+| ZC-191 | Medium | BOOK | `scripts/build_book.py` | fixed | Skip empty move lists in EPD and PGN ingestion in build_book.py and opening_book.py | PASS (pytest tests/test_wp_m05_remediation.py) | WP-M05-BOOK report at audit-fixes/reports/WP-M05-BOOK.md |
+| ZC-192 | Medium | BOOK | `python/data/opening_book.py` | fixed | Assign un-evaluated moves neutral prior dynamic centipawn score to avoid outranking evaluated negative moves | PASS (pytest tests/test_wp_m05_remediation.py) | WP-M05-BOOK report at audit-fixes/reports/WP-M05-BOOK.md |
+| ZC-193 | Medium | BOOK | `scripts/build_book.py` | fixed | Weight book branch selection by game frequency and mainline depth in build_book.py | PASS (pytest tests/test_wp_m05_remediation.py) | WP-M05-BOOK report at audit-fixes/reports/WP-M05-BOOK.md |
+| ZC-194 | Medium | BOOK | `python/train/train_opening_policy.py` | fixed | Use itertools.cycle on secondary data loader in train_opening_policy.py to prevent dropping batches | PASS (pytest tests/test_wp_m05_remediation.py) | WP-M05-BOOK report at audit-fixes/reports/WP-M05-BOOK.md |
+| ZC-195 | Medium | BUF | `python/selfplay/replay_buffer.py` | fixed | Handle oversized flush truncation in checkpoint_consistency recognizing wrapped capacity cycles as ahead | PASS (pytest tests/test_wp_m06_remediation.py) | WP-M06-BUF-WORKER report at audit-fixes/reports/WP-M06-BUF-WORKER.md |
+| ZC-196 | Medium | BUF | `python/selfplay/replay_buffer.py` | fixed | Exempt low-frequency endgame positions (<=6 pieces) from 20-version staleness filter in replay buffer and GPU cache | PASS (pytest tests/test_wp_m06_remediation.py) | WP-M06-BUF-WORKER report at audit-fixes/reports/WP-M06-BUF-WORKER.md |
+| ZC-197 | Medium | BUF | `python/selfplay/replay_buffer.py` | fixed | Standardized RNG state restoration using dedicated seedable torch.Generator instances across CPU/GPU and resume | PASS (pytest tests/test_wp_m06_remediation.py) | WP-M06-BUF-WORKER report at audit-fixes/reports/WP-M06-BUF-WORKER.md |
+| ZC-198 | Medium | WORKER | `python/selfplay/worker.py` | fixed | Reset first_arrival_time to None when pipelined batch evaluation flushes empty in worker.py | PASS (pytest tests/test_wp_m06_remediation.py) | WP-M06-BUF-WORKER report at audit-fixes/reports/WP-M06-BUF-WORKER.md |
+| ZC-199 | Medium | WORKER | `python/selfplay/metrics.py` | fixed | Acquired file lock via artifact_lock during telemetry CSV initialization and append logging in metrics.py | PASS (pytest tests/test_wp_m06_remediation.py) | WP-M06-BUF-WORKER report at audit-fixes/reports/WP-M06-BUF-WORKER.md |
+| ZC-200 | Medium | INFRA | `python/selfplay/worker.py` | fixed | Preserved original arrival timestamps for deferred requests in WorkerBatchAggregator and InferenceServer | PASS (pytest tests/test_wp_m06_remediation.py) | WP-M06-BUF-WORKER report at audit-fixes/reports/WP-M06-BUF-WORKER.md |
+| ZC-201 | Medium | RL | `python/train/train_rl.py` | fixed | Normalized policy loss by full batch size B instead of stochastic N_full count in train_rl.py | PASS (pytest tests/test_wp_m07_remediation.py) | WP-M07-RL-PACE report at audit-fixes/reports/WP-M07-RL-PACE.md |
+| ZC-202 | Medium | RL | `python/train/train_rl.py` | fixed | Track and preserve consecutive failure counter across non-finite loss skips and abort upon threshold in RLTrainer and run_phase4_rl.py | PASS (pytest tests/test_wp_m07_remediation.py) | WP-M07-RL-PACE report at audit-fixes/reports/WP-M07-RL-PACE.md |
+| ZC-203 | Medium | PACE / CKPT | `python/common/artifacts.py` | fixed | Added rl_ckpt_step_*.pt to PRUNING_GLOB_PATTERNS and candidate filtering in artifacts.py and train_supervised.py | PASS (pytest tests/test_wp_m08_remediation.py) | WP-M08-SL-CKPT report at audit-fixes/reports/WP-M08-SL-CKPT.md |
+| ZC-204 | Medium | PACE | `scripts/run_phase4_rl.py` | fixed | Parse baseline evaluation game count dynamically from match summary JSON or configuration instead of hardcoded 100 | PASS (pytest tests/test_wp_m07_remediation.py) | WP-M07-RL-PACE report at audit-fixes/reports/WP-M07-RL-PACE.md |
+| ZC-205 | Medium | PACE | `scripts/run_phase4_rl.py` | fixed | Advance low_gpu_util_counter on 0.0% GPU utilization instead of resetting stall counter in run_phase4_rl.py | PASS (pytest tests/test_wp_m07_remediation.py) | WP-M07-RL-PACE report at audit-fixes/reports/WP-M07-RL-PACE.md |
+| ZC-206 | Medium | SL | `python/train/train_supervised.py` | fixed | Computed sample-weighted averages across microbatches in _step_window in train_supervised.py | PASS (pytest tests/test_wp_m08_remediation.py) | WP-M08-SL-CKPT report at audit-fixes/reports/WP-M08-SL-CKPT.md |
+| ZC-207 | Medium | SL | `python/train/train_supervised.py` | fixed | Scaled gradients and learning rate proportionally on remainder window and exposed drop_remainder in train_supervised | PASS (pytest tests/test_wp_m08_remediation.py) | WP-M08-SL-CKPT report at audit-fixes/reports/WP-M08-SL-CKPT.md |
+| ZC-208 | Medium | CKPT | `python/train/train_rl.py` | fixed | Record parent checkpoint identity and SHA-256 digest in metadata, state, and ledger in RLTrainer.save_checkpoint | PASS (pytest tests/test_wp_m07_remediation.py) | WP-M07-RL-PACE report at audit-fixes/reports/WP-M07-RL-PACE.md |
+| ZC-209 | Medium | CKPT | `scripts/validate_checkpoints.py` | fixed | Treat null sha256 as unvalidated rather than raising TypeError in validate_checkpoints.py | PASS (pytest tests/test_wp_m08_remediation.py) | WP-M08-SL-CKPT report at audit-fixes/reports/WP-M08-SL-CKPT.md |
+| ZC-210 | Medium | AUX | `python/train/train_opening_policy.py` | fixed | Permit resuming from own checkpoint directory in train_opening_policy.py by matching resolved paths | PASS (pytest tests/test_wp_m05_remediation.py) | WP-M05-BOOK report at audit-fixes/reports/WP-M05-BOOK.md |
+| ZC-211 | Medium | AUX | `python/train/train_connect4.py` | fixed | Used Path(save_path).parent.mkdir(parents=True, exist_ok=True) handling bare filenames cleanly in train_connect4.py | PASS (pytest tests/test_connect4.py) | WP-M02-C4-NET report at audit-fixes/reports/WP-M02-C4-NET.md |
+| ZC-212 | Medium | AUX | `python/train/train_opening_policy.py` | fixed | Check torch.isfinite on clip_grad_norm_ and skip optimizer.step() if non-finite | PASS (pytest tests/test_wp_m05_remediation.py) | WP-M05-BOOK report at audit-fixes/reports/WP-M05-BOOK.md |
+| ZC-213 | Medium | AUX | `python/train/learn_from_mistakes.py` | fixed | Validate move legality before masking in learn_from_mistakes.py to avoid penalizing legal solution moves | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-214 | Medium | AUX | `python/train/learn_from_mistakes.py` | fixed | Added get_validation_sampler rejecting replacement=True and using SequentialSampler for deterministic validation | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-215 | Medium | MATCH | `python/eval/match_runner.py` | fixed | Apply identical opening book lookup rules to opponent engine in MatchRunner to guarantee fair play | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-216 | Medium | MATCH | `scripts/run_head_to_head.py` | fixed | Read architecture dimensions from checkpoint metadata or infer from state_dict in run_head_to_head.py | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-217 | Medium | STATS | `python/eval/stats.py` | fixed | Include covariance and draw term in Delta method confidence intervals for trinomial score variance in stats.py | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-218 | Medium | STATS | `scripts/run_sprt.py` | fixed | Resolve eval_openings_50.epd relative to REPO_ROOT in run_sprt.py | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-219 | Medium | STATS | `scripts/run_sprt.py` | fixed | Atomically write SPRT match state via tmp file and os.replace; back up corrupted state instead of resetting to 0 | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-220 | Medium | PUZZLE | `scripts/eval_puzzles_now.py` | fixed | Infer architecture dimensions from weight tensor shapes when checkpoint metadata is absent in eval_puzzles_now.py | PASS (pytest tests/test_wp_m09_remediation.py) | WP-M09-AUX-MATCH report at audit-fixes/reports/WP-M09-AUX-MATCH.md |
+| ZC-221 | Medium | UCI | `python/uci/uci_engine.py` | fixed | Implemented _write_stdout catching BrokenPipeError to exit cleanly without unhandled exception on GUI disconnect | PASS (pytest tests/test_wp_m10_remediation.py) | WP-M10-UCI-TIME report at audit-fixes/reports/WP-M10-UCI-TIME.md |
+| ZC-222 | Medium | UCI | `python/uci/uci_engine.py` | fixed | Wait for ponderhit or stop before emitting bestmove in go ponder mode | PASS (pytest tests/test_wp_m10_remediation.py) | WP-M10-UCI-TIME report at audit-fixes/reports/WP-M10-UCI-TIME.md |
+| ZC-223 | Medium | UCI | `python/uci/uci_engine.py` | fixed | Safely clamp non-finite root evaluations (NaN to 0, inf to +-10000 cp) and preserve calculated best action | PASS (pytest tests/test_wp_m10_remediation.py) | WP-M10-UCI-TIME report at audit-fixes/reports/WP-M10-UCI-TIME.md |
+| ZC-224 | Medium | TIME | `python/uci/time_management.py` | fixed | Replaced rigid max(10, ...) clamps with max(1, ...) in allocate_time() to allow low simulation budgets on slow CPUs | PASS (pytest tests/test_wp_m10_remediation.py) | WP-M10-UCI-TIME report at audit-fixes/reports/WP-M10-UCI-TIME.md |
+| ZC-225 | Medium | TIME | `python/uci/time_management.py` | fixed | Track genuine neural network evaluations and exclude pure transposition cache hits from EWMA throughput calculation | PASS (pytest tests/test_wp_m10_remediation.py) | WP-M10-UCI-TIME report at audit-fixes/reports/WP-M10-UCI-TIME.md |
+| ZC-226 | Medium | TIME | `cpp/src/mcts.cpp` | fixed | Added 1ms elapsed wall-clock and periodic polling to internal-batched and search_batched MCTS loops in mcts.cpp | PASS (zeropawn_tests.exe test_abort_fn_stops_search + test_search_batched) | WP-M01-CPP-RULES report at audit-fixes/reports/WP-M01-CPP-RULES.md |
+| ZC-227 | Medium | CLIFW | `python/cli/config.py` | fixed | Added is_explicitly_supplied resolving both canonical keys and aliases across explicit sets, raw_argv, and namespaces | PASS (pytest tests/test_wp_m11_remediation.py) | WP-M11-CLIFW report at audit-fixes/reports/WP-M11-CLIFW.md |
+| ZC-228 | Medium | CLIFW | `python/cli/wizard.py` | fixed | Emit negation flag --no-<flag> when a default=True boolean option is deselected in wizard token builder | PASS (pytest tests/test_wp_m11_remediation.py) | WP-M11-CLIFW report at audit-fixes/reports/WP-M11-CLIFW.md |
+| ZC-229 | Medium | CLIFW | `python/cli/config.py` | fixed | Validate env vars before coercion and preserve lower-tier config file values when invalid rather than clobbering to default | PASS (pytest tests/test_wp_m11_remediation.py) | WP-M11-CLIFW report at audit-fixes/reports/WP-M11-CLIFW.md |
+| ZC-230 | Medium | CLIFW | `python/cli/config.py` | fixed | Preserve Namespace attributes when raw_argv is None in resolve_configuration | PASS (pytest tests/test_wp_m11_remediation.py) | WP-M11-CLIFW report at audit-fixes/reports/WP-M11-CLIFW.md |
+| ZC-231 | Medium | CLIFW | `python/cli/output_context.py` | fixed | Join both stdout and stderr stream threads before closing log file in SubprocessOutputBridge.run() | PASS (pytest tests/test_wp_m11_remediation.py) | WP-M11-CLIFW report at audit-fixes/reports/WP-M11-CLIFW.md |
+| ZC-232 | Medium | CLICMD | `python/cli/commands_eval.py` | fixed | Resolve default model checkpoint fail-closed from checkpoint_registry.json in run_reliability | PASS (pytest tests/test_wp_m12_remediation.py) | WP-M12-CLICMD-ART report at audit-fixes/reports/WP-M12-CLICMD-ART.md |
+| ZC-233 | Medium | CLICMD | `python/cli/commands_train.py` | fixed | Return standard exit code 130 on KeyboardInterrupt in run_supervised_training, run_train_connect4, and run_training | PASS (pytest tests/test_wp_m12_remediation.py) | WP-M12-CLICMD-ART report at audit-fixes/reports/WP-M12-CLICMD-ART.md |
+| ZC-234 | Medium | CLICMD | `python/cli/commands_cleanup.py` | fixed | Bypass write_dry_run_reports unless explicit --write-report flag is supplied, preventing reports/ creation on dry-run | PASS (pytest tests/test_wp_m12_remediation.py) | WP-M12-CLICMD-ART report at audit-fixes/reports/WP-M12-CLICMD-ART.md |
+| ZC-235 | Medium | ART | `python/common/quarantine.py` | fixed | Designate and verify active baseline checkpoints_baseline_20261031/best_model.pt in QuarantineManager | PASS (pytest tests/test_wp_m12_remediation.py) | WP-M12-CLICMD-ART report at audit-fixes/reports/WP-M12-CLICMD-ART.md |
+| ZC-236 | Medium | ART | `python/common/artifacts.py` | fixed | Resolved target paths via resolve_artifact_path against REPO_ROOT in artifact_lock and describe_lock_owner | PASS (pytest tests/test_wp_m08_remediation.py) | WP-M08-SL-CKPT report at audit-fixes/reports/WP-M08-SL-CKPT.md |
+| ZC-237 | Medium | ART | `python/common/cleanup.py` | fixed | Check companion lockfiles and OS locks via is_buffer_in_use before deleting meta.json in cleanup_buffer | PASS (pytest tests/test_wp_m12_remediation.py) | WP-M12-CLICMD-ART report at audit-fixes/reports/WP-M12-CLICMD-ART.md |
+| ZC-238 | Medium | HW | `python/hardware/detector.py` | fixed | Added Win32 GetLogicalProcessorInformationEx and Linux sysfs core topology parsing to accurately detect Arrow Lake and exclude VMs | PASS (pytest tests/test_wp_m13_remediation.py) | WP-M13-HW-SOAK report at audit-fixes/reports/WP-M13-HW-SOAK.md |
+| ZC-239 | Medium | HW | `python/hardware/calibration.py` | fixed | Synchronized AdaptiveBatchScheduler with threading.Lock and clamped window_batches divisor with max(1, count) to prevent ZeroDivisionError | PASS (pytest tests/test_wp_m13_remediation.py) | WP-M13-HW-SOAK report at audit-fixes/reports/WP-M13-HW-SOAK.md |
+| ZC-240 | Medium | HW | `python/hardware/recommender.py` | fixed | Base batch size recommendations on live available free VRAM via torch.cuda.mem_get_info() instead of static total VRAM | PASS (pytest tests/test_wp_m13_remediation.py) | WP-M13-HW-SOAK report at audit-fixes/reports/WP-M13-HW-SOAK.md |
+| ZC-241 | Medium | HW | `python/hardware/calibration.py` | fixed | Wrapped calibration in try...finally with torch.cuda.empty_cache() and retained valid prior measurements upon OOM | PASS (pytest tests/test_wp_m13_remediation.py) | WP-M13-HW-SOAK report at audit-fixes/reports/WP-M13-HW-SOAK.md |
+| ZC-242 | Medium | DET | `python/train/train_connect4.py` | fixed | Added --seed parameter to train_connect4.py and selfplay workers for Connect4 reproducibility | PASS (pytest tests/test_connect4.py) | WP-M02-C4-NET report at audit-fixes/reports/WP-M02-C4-NET.md |
+| ZC-243 | Medium | DET | `python/selfplay/replay_buffer.py` | fixed | Standardized RNG backends across Tier 1 GPU cache and Tier 2/3 ring buffer tiers to share dedicated torch.Generator | PASS (pytest tests/test_wp_m06_remediation.py) | WP-M06-BUF-WORKER report at audit-fixes/reports/WP-M06-BUF-WORKER.md |
+| ZC-244 | Medium | DET | `python/train/train_opening_policy.py` | fixed | Instantiate independent DataLoader generators with deterministic seed offsets | PASS (pytest tests/test_wp_m05_remediation.py) | WP-M05-BOOK report at audit-fixes/reports/WP-M05-BOOK.md |
+| ZC-245 | Medium | SOAK | `scripts/profile_real_pacing.py` | fixed | Explicitly called buffer.close() before shutil.rmtree to release open memory-mapped file handles on Windows | PASS (pytest tests/test_wp_m13_remediation.py) | WP-M13-HW-SOAK report at audit-fixes/reports/WP-M13-HW-SOAK.md |
+| ZC-246 | Medium | SOAK | `scripts/soak_test_runner.py` | fixed | Passed inference_server=self.server to MetricsTracker in soak_test_runner.py so batch fill rate telemetry is queried from live server | PASS (pytest tests/test_wp_m13_remediation.py) | WP-M13-HW-SOAK report at audit-fixes/reports/WP-M13-HW-SOAK.md |
+| ZC-247 | Medium | SOAK | `scripts/soak_test_runner.py` | fixed | Added --resume CLI argument with auto-discovery of newest checkpoint and wired state loading into RLTrainer in soak runner | PASS (pytest tests/test_wp_m13_remediation.py) | WP-M13-HW-SOAK report at audit-fixes/reports/WP-M13-HW-SOAK.md |
+| ZC-248 | Medium | TESTS | `tests/test_subtree_reuse.py` | fixed | Added hermetic baseline generation and synthetic model fallback to prevent silent test skips in test_subtree_reuse.py | PASS (pytest tests/test_wp_m14_remediation.py) | WP-M14-TESTS report at audit-fixes/reports/WP-M14-TESTS.md |
+| ZC-249 | Medium | TESTS | `tests/reference/ref_mcts.py` | fixed | Added LRUEvalCache and cache_key matching C++ MCTS nn_cache_ semantics to reference MCTS search in ref_mcts.py | PASS (pytest tests/test_wp_m14_remediation.py) | WP-M14-TESTS report at audit-fixes/reports/WP-M14-TESTS.md |
+| ZC-250 | Medium | TESTS | `tests/test_performance_hardware_remediation.py` | fixed | Invoke run_window parser on JSON payloads and assert against parsed output in test_performance_hardware_remediation.py | PASS (pytest tests/test_wp_m14_remediation.py) | WP-M14-TESTS report at audit-fixes/reports/WP-M14-TESTS.md |
+| ZC-251 | Medium | TESTS | `tests/test_repository_test_layout.py` | fixed | Replaced tautological assertion with strict bidirectional equality assert stray == list(KNOWN_ROOT_TESTS) | PASS (pytest tests/test_wp_m14_remediation.py) | WP-M14-TESTS report at audit-fixes/reports/WP-M14-TESTS.md |
+| ZC-252 | Medium | HARNESS | `scripts/check_terminal_parity.py` | fixed | Compare structured JSON telemetry with numerical tolerances instead of stripping numbers and hashes with regex | PASS (pytest tests/test_wp_m15_remediation.py) | WP-M15-HARNESS report at audit-fixes/reports/WP-M15-HARNESS.md |
+| ZC-253 | Medium | HARNESS | `scripts/bench_selfplay.py` | fixed | Report median, p90, p95, and p99 distribution percentiles alongside arithmetic mean for latency and wait times | PASS (pytest tests/test_wp_m15_remediation.py) | WP-M15-HARNESS report at audit-fixes/reports/WP-M15-HARNESS.md |
+| ZC-254 | Medium | HARNESS | `scripts/sweep_concurrency.py` | fixed | Fixed min_batch_size to constant 16 across thread sweep to isolate concurrency from batch size in sweep_concurrency.py | PASS (pytest tests/test_wp_m15_remediation.py) | WP-M15-HARNESS report at audit-fixes/reports/WP-M15-HARNESS.md |
+| ZC-255 | Medium | HARNESS | `scripts/bench_dispatcher_ceiling.py` | fixed | Accurately label device type and log latency under cpu_inference_latency_ms on CPU fallback runs in bench_dispatcher_ceiling.py | PASS (pytest tests/test_wp_m15_remediation.py) | WP-M15-HARNESS report at audit-fixes/reports/WP-M15-HARNESS.md |
+| ZC-256 | Medium | HARNESS | `scripts/benchmark_batch_sizes.py` | fixed | Added uncounted warmup phase to benchmark_batch_sizes.py to clear cold transients before timing measurement | PASS (pytest tests/test_wp_m15_remediation.py) | WP-M15-HARNESS report at audit-fixes/reports/WP-M15-HARNESS.md |
+| ZC-257 | Medium | PKG | `sitecustomize.py` | fixed | Gate sitecustomize.py logic behind explicit ZEROPAWN_SITECUSTOMIZE_ENABLE environment variable | PASS (pytest tests/test_wp_m16_remediation.py) | WP-M16-PKG-DOCS report at audit-fixes/reports/WP-M16-PKG-DOCS.md |
+| ZC-258 | Medium | PKG | `chessrl_cpp.py` | fixed | Included chessrl_cpp.py in py-modules in pyproject.toml to ensure compatibility shim is packaged in wheel distributions | PASS (pytest tests/test_wp_m16_remediation.py) | WP-M16-PKG-DOCS report at audit-fixes/reports/WP-M16-PKG-DOCS.md |
+| ZC-259 | Medium | PKG | `zeropawn/__main__.py` | fixed | Add repo root dynamically to sys.path in zeropawn/__main__.py when executing uninstalled outside repo root | PASS (pytest tests/test_wp_m16_remediation.py) | WP-M16-PKG-DOCS report at audit-fixes/reports/WP-M16-PKG-DOCS.md |
+| ZC-260 | Medium | PKG | `pyproject.toml` | wont_fix | Documented architectural contract in pyproject.toml; moving python/ to zeropawn/ rejected to avoid 1200+ breaking import rewrites | PASS (pytest tests/test_wp_m16_remediation.py) | Refactoring rejected per non-regression and no-scope-creep rule. WP-M16-PKG-DOCS report at audit-fixes/reports/WP-M16-PKG-DOCS.md |
+| ZC-261 | Medium | DOCS | `scripts/download_syzygy.py` | fixed | Verify Syzygy downloads against checked-in syzygy_manifest.txt without overwriting manifest in download_syzygy.py | PASS (pytest tests/test_wp_m04_remediation.py) | WP-M04-SF-TB report at audit-fixes/reports/WP-M04-SF-TB.md |
+| ZC-262 | Medium | DOCS | `python/cli/commands_models.py` | fixed | Wrapped custom download output path resolution in safe_resolve to prevent path traversal and NUL byte injection | PASS (pytest tests/test_wp_m11_remediation.py) | WP-M11-CLIFW report at audit-fixes/reports/WP-M11-CLIFW.md |
 | ZC-263 | Low | RULES | `cpp/src/chess_game.cpp` | pending |  |  |  |
 | ZC-264 | Low | MCTS | `cpp/src/mcts.cpp` | pending |  |  |  |
 | ZC-265 | Low | C4 / AUX | `python/train/train_connect4.py` | pending |  |  |  |

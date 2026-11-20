@@ -135,6 +135,9 @@ def run_paced_combined(concurrency: int = 6, duration_sec: float = 60.0):
 
     import shutil
 
+    # Explicitly close buffer to release Windows file and memory-map handles before rmtree (ZC-245)
+    if hasattr(buffer, "close"):
+        buffer.close()
     shutil.rmtree(buf_dir, ignore_errors=True)
 
     print("\n--- COMBINED MODE UNDER REAL PACING (REUSE RATIO 8, 50k BUFFER) ---")

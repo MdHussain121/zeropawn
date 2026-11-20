@@ -43,11 +43,27 @@ import zeropawn_cpp
 from python.model.connect4_net import Connect4Net
 
 
+def estimate_connect4_sample_bytes() -> int:
+    """Calculate sample byte size dynamically from Connect4 game shape (ZC-170).
+
+    Connect4 uses:
+      - 3 planes of 6x7 float32: 3 * 6 * 7 * 4 = 504 bytes
+      - 7 action visits float32: 7 * 4 = 28 bytes
+      - outcome (int64): 8 bytes
+      - full_search (bool): 1 byte
+      - version (int32): 4 bytes
+      - game_id (uint64): 8 bytes
+    Total = 553 bytes (compared to chess's 23,573 bytes, avoiding ~42x RAM overestimation).
+    """
+    return (3 * 6 * 7 * 4) + (7 * 4) + 8 + 1 + 4 + 8
+
+
 def play_selfplay_game(
     model: Connect4Net,
     mcts_sims: int = 30,
     temp: float = 1.0,
     device: str | torch.device = "cpu",
+    seed: int | None = None,
 ) -> tuple[list[tuple[np.ndarray, np.ndarray, int]], int]:
     dev = torch.device(device)
     model.eval()
@@ -57,7 +73,14 @@ def play_selfplay_game(
     cfg.add_noise = True
     cfg.dirichlet_alpha = 1.0  # Appropriate for Connect 4 (7 actions)
     cfg.dirichlet_weight = 0.25
-    cfg.seed = random.randint(1, 1000000)
+    if seed is not None:
+        cfg.seed = int(seed)
+        rng = np.random.default_rng(seed)
+        py_rng = random.Random(seed)
+    else:
+        cfg.seed = random.randint(1, 1000000)
+        rng = np.random
+        py_rng = random
     mcts = zeropawn_cpp.MCTS(cfg)
 
     def eval_fn(g: Any) -> tuple[list[float], float]:
@@ -78,15 +101,15 @@ def play_selfplay_game(
 
         trajectory.append((state_arr, visits, current_p))
 
-        # Sample or pick best action
+        # Sample or pick best action (ZC-242: use seeded generators)
         legal = game.legal_actions()
         if step < 10 and temp > 0:
             probs = visits[legal]
             if probs.sum() > 1e-6:
                 probs = probs / probs.sum()
-                action = np.random.choice(legal, p=probs)
+                action = rng.choice(legal, p=probs)
             else:
-                action = random.choice(legal)
+                action = py_rng.choice(legal)
         else:
             action = res.best_action
 
@@ -115,10 +138,20 @@ def train_connect4(
     epochs: int = 3,
     batch_size: int = 32,
     save_path: str = "models/connect4_model.pt",
+    seed: int | None = None,
 ) -> str:
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    # ZC-211: Handle bare filename save_path (Path.parent.mkdir handles "." cleanly)
+    Path(save_path).parent.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Training Connect 4 on {device}...")
+
+    # ZC-242: Propagate seed to random, numpy, and torch
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
 
     model = Connect4Net().to(device)
     optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -127,7 +160,10 @@ def train_connect4(
     start_time = time.time()
 
     for g in range(1, num_games + 1):
-        samples, winner = play_selfplay_game(model, mcts_sims=sims, device=device)
+        game_seed = (seed * 10000 + g) if seed is not None else None
+        samples, winner = play_selfplay_game(
+            model, mcts_sims=sims, device=device, seed=game_seed
+        )
         buffer.extend(samples)
 
         if len(buffer) >= batch_size and g % 5 == 0:
@@ -142,9 +178,9 @@ def train_connect4(
 
             p_logits, wdl_logits = model(states)
 
-            # Losses
-            p_loss = F.cross_entropy(p_logits, target_p)
-            v_loss = F.cross_entropy(wdl_logits, target_wdl)
+            # Losses (ZC-176: execute in float32 for numerical stability)
+            p_loss = F.cross_entropy(p_logits.float(), target_p)
+            v_loss = F.cross_entropy(wdl_logits.float(), target_wdl)
             loss = p_loss + 0.5 * v_loss
 
             if not torch.isfinite(loss.detach()):

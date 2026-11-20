@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 import numpy as np
 
 _repo_root = Path(__file__).resolve().parent.parent.parent
@@ -145,7 +145,7 @@ class StockfishEvaluator:
     def __init__(
         self,
         stockfish_path: Optional[Path | str] = None,
-        threads: int = 4,
+        threads: int = 1,
         hash_mb: int = 64,
     ) -> None:
         if stockfish_path is None:
@@ -242,12 +242,30 @@ class StockfishEvaluator:
                 break
         return lines
 
-    def evaluate_fen(self, fen: str, nodes: int = 10000, timeout: float = 30.0) -> float:
+    def clear_hash(self) -> None:
+        """Clear Stockfish transposition table for deterministic evaluations (ZC-187, SF-06)."""
+        if self.is_alive():
+            self._send_cmd("setoption name Clear Hash")
+            self._send_cmd("isready")
+            if hasattr(self, "_wait_for"):
+                self._wait_for("readyok", timeout=5.0)
+            self.flush_queue()
+
+    def evaluate_fen(
+        self,
+        fen: str,
+        nodes: int = 10000,
+        timeout: float = 30.0,
+        clear_hash: bool = True,
+    ) -> float:
         """Evaluate a FEN position at fixed node count; returns centipawns."""
         if not self.is_alive():
             raise RuntimeError(
                 f"Stockfish process is not running (exit code {self.proc.poll() if self.proc else 'unknown'})"
             )
+
+        if clear_hash:
+            self.clear_hash()
 
         self.flush_queue()
         self._send_cmd(f"position fen {fen}")
@@ -310,12 +328,33 @@ class StockfishEvaluator:
         self.close()
 
 
+def make_stockfish_cache_key(
+    fen_or_board: Any,
+    move: Any = None,
+    nodes: int = 10000,
+) -> str:
+    """Generate Stockfish cache key including halfmove clock for 50-move rule consistency (ZC-186, SF-05)."""
+    import chess
+
+    if isinstance(fen_or_board, str):
+        board = chess.Board(fen_or_board)
+    else:
+        board = fen_or_board
+
+    epd = board.epd(en_passant="pawns")
+    hm = board.halfmove_clock
+    if move is not None:
+        move_str = move.uci() if hasattr(move, "uci") else str(move)
+        return f"{epd}_{hm}_{move_str}_{nodes}"
+    return f"{epd}_{hm}_pos_{nodes}"
+
+
 def generate_value_targets_for_dataset(
     data_dir: Path | str,
     stockfish_path: Path | str = DEFAULT_STOCKFISH_PATH,
     subset_size: int = 50000,
     node_limit: int = 10000,
-    threads: int = 8,
+    threads: int = 1,
 ) -> None:
     """Generate Stockfish WDL targets for a subset of the dataset and save value_targets.bin."""
     from python.cli.common import print_warning
@@ -401,7 +440,7 @@ def main() -> None:
         "--subset", type=int, default=50000, help="Number of positions to evaluate."
     )
     parser.add_argument("--nodes", type=int, default=10000, help="Nodes per position.")
-    parser.add_argument("--threads", type=int, default=8, help="Stockfish threads.")
+    parser.add_argument("--threads", type=int, default=1, help="Stockfish threads.")
 
     args = parser.parse_args()
     generate_value_targets_for_dataset(

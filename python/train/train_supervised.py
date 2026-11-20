@@ -125,8 +125,22 @@ def _validate_arch(
     num_blocks: int,
     num_filters: int,
     path: str | Path,
+    in_channels: Optional[int] = None,
 ) -> None:
-    """Friendly arch check: ckpt header vs expected args and state_dict."""
+    """Friendly arch check: ckpt header vs expected args and state_dict (ZC-175)."""
+    expected_in_channels = (
+        in_channels if in_channels is not None else getattr(model, "in_channels", None)
+    )
+    ckpt_in_channels = checkpoint.get("in_channels", checkpoint.get("arch_in_channels"))
+    if (
+        ckpt_in_channels is not None
+        and expected_in_channels is not None
+        and int(ckpt_in_channels) != int(expected_in_channels)
+    ):
+        raise RuntimeError(
+            f"Architecture mismatch loading '{path}': checkpoint in_channels={ckpt_in_channels} "
+            f"!= requested in_channels={expected_in_channels}. Resume with a matching model."
+        )
     ckpt_blocks = checkpoint.get("num_blocks", None)
     ckpt_filters = checkpoint.get("num_filters", None)
     if ckpt_blocks is not None and int(ckpt_blocks) != int(num_blocks):
@@ -141,6 +155,18 @@ def _validate_arch(
         )
     state = checkpoint.get("model")
     if isinstance(state, dict):
+        stem_w = state.get("stem_conv.weight")
+        if (
+            stem_w is not None
+            and hasattr(stem_w, "shape")
+            and len(stem_w.shape) == 4
+            and expected_in_channels is not None
+        ):
+            if int(stem_w.shape[1]) != int(expected_in_channels):
+                raise RuntimeError(
+                    f"Checkpoint '{path}' is inconsistent: expected {expected_in_channels} input "
+                    f"channels but state_dict stem_conv has {stem_w.shape[1]}."
+                )
         block_ids = set()
         for k in state.keys():
             if k.startswith("blocks."):
@@ -248,8 +274,8 @@ def compute_accuracy_topk(
 def compute_policy_entropy(logits: torch.Tensor) -> float:
     """Compute mean Shannon entropy in nats across batch."""
     with torch.no_grad():
-        probs = F.softmax(logits, dim=-1)
-        log_probs = F.log_softmax(logits, dim=-1)
+        probs = F.softmax(logits.float(), dim=-1)
+        log_probs = F.log_softmax(logits.float(), dim=-1)
         entropy = -(probs * log_probs).sum(dim=-1).mean()
         return float(entropy.item())
 
@@ -343,6 +369,7 @@ def train_step(
     step_optimizer: bool = True,
     zero_grad: bool = True,
     v_total: Optional[int] = None,
+    grad_scale: float = 1.0,
 ) -> tuple[float, float, float, float, float, float, bool, Optional[dict[str, float]]]:
     """Single optimization step or accumulation micro-step.
 
@@ -383,7 +410,7 @@ def train_step(
         )
 
         # Value loss: Cross-Entropy with soft WDL targets + mask for first 10 plies
-        log_wdl = F.log_softmax(wdl_logits, dim=-1)
+        log_wdl = F.log_softmax(wdl_logits.float(), dim=-1)
         ce_wdl = -(value_targets * log_wdl).sum(dim=-1)
 
         # Mask ply < 10 (no value loss) and tactical samples with untrusted value targets ([0, 0, 0])
@@ -433,10 +460,24 @@ def train_step(
 
     grad_diag: Optional[dict[str, float]] = None
     if step_optimizer:
+        if grad_scale != 1.0:
+            for p in model.parameters():
+                if p.grad is not None:
+                    p.grad.data.mul_(grad_scale)
         total_norm, value_norm = _grad_norms(model, device)
         grad_diag = {"total_grad_norm": total_norm, "value_grad_norm": value_norm}
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        if grad_scale != 1.0:
+            saved_lrs = [group.get("lr", 0.0) for group in optimizer.param_groups]
+            for group in optimizer.param_groups:
+                if "lr" in group:
+                    group["lr"] *= grad_scale
+            optimizer.step()
+            for group, orig_lr in zip(optimizer.param_groups, saved_lrs):
+                if "lr" in group:
+                    group["lr"] = orig_lr
+        else:
+            optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
     top1, top3 = compute_accuracy_topk(policy_logits, moves, topk=(1, 3))
@@ -499,7 +540,7 @@ def evaluate(
                 # Validation loss measures true cross-entropy without label smoothing (ZC-092),
                 # summed per-sample for exact averaging over the split.
                 policy_loss = F.cross_entropy(policy_logits, moves, reduction="sum")
-                log_wdl = F.log_softmax(wdl_logits, dim=-1)
+                log_wdl = F.log_softmax(wdl_logits.float(), dim=-1)
                 ce_wdl = -(value_targets * log_wdl).sum(dim=-1)
                 val_mask = ((plies >= 10) & (value_targets.sum(dim=-1) > 0)).float()
                 wdl_loss_sum = (ce_wdl * val_mask).sum().item()
@@ -626,11 +667,15 @@ def save_checkpoint(
         print(f"\n[CHECKPOINT] Saved step {step} state to {checkpoint_path}")
         if keep_last_n >= 0:
             try:
-                from python.common.cleanup import prune_checkpoints
+                try:
+                    from python.common.artifacts import prune_checkpoints
+                except ImportError:
+                    from python.common.cleanup import prune_checkpoints
 
                 parent = Path(checkpoint_path).parent
                 # Only prune periodic step checkpoints, never best/latest.
-                if Path(checkpoint_path).name.startswith("checkpoint_step_"):
+                ckpt_name = Path(checkpoint_path).name
+                if ckpt_name.startswith("checkpoint_step_") or ckpt_name.startswith("rl_ckpt_step_"):
                     prune_checkpoints(parent, keep_last_n=keep_last_n)
             except (OSError, ValueError):
                 logger.debug("supervised checkpoint prune skipped", exc_info=True)
@@ -845,6 +890,7 @@ def train_supervised(
     override_schedule: bool = False,
     checkpoint_identity: str = "auto",
     artifact_ticket: Optional[Any] = None,
+    drop_remainder: bool = False,
     **kwargs: Any,
 ) -> dict[str, float]:
     """Execute supervised training loop.
@@ -1472,12 +1518,19 @@ def train_supervised(
             batch_buffer: list[dict[str, torch.Tensor]] = []
 
             def _step_window(
-                window: list[dict[str, torch.Tensor]], step_t0: float, batch_idx: int = 0
+                window: list[dict[str, torch.Tensor]],
+                step_t0: float,
+                batch_idx: int = 0,
+                accum_target: Optional[int] = None,
             ) -> None:
                 nonlocal global_step, epoch_samples, last_checkpoint_time
                 w_size = len(window)
                 if w_size == 0:
                     return
+
+                target_accum = accum_target if accum_target is not None else w_size
+                is_remainder = w_size < target_accum
+                grad_scale = (w_size / target_accum) if (is_remainder and target_accum > 0) else 1.0
 
                 # Calculate total valid WDL samples across this effective window
                 v_total = 0
@@ -1503,9 +1556,11 @@ def train_supervised(
                         step_optimizer=is_last,
                         zero_grad=is_first,
                         v_total=v_total,
+                        grad_scale=grad_scale,
                     )
+                    mb_size = b["planes"].shape[0]
                     if not skip:
-                        window_losses.append((tot, pol, wdl, t1, t3, ent))
+                        window_losses.append((tot, pol, wdl, t1, t3, ent, mb_size))
                     if grad_diag is not None:
                         window_grad_diag = grad_diag
                     if skip:
@@ -1527,21 +1582,29 @@ def train_supervised(
                 else:
                     # When skipped, report the current LR without advancing scheduler
                     lr = optimizer.param_groups[0].get("lr", 0.0) if optimizer.param_groups else 0.0
-                effective_samples = w_size * micro_bs
-                epoch_samples += effective_samples
+                total_w_samples = (
+                    sum(x[6] for x in window_losses)
+                    if window_losses
+                    else sum(b["planes"].shape[0] for b in window)
+                )
+                epoch_samples += total_w_samples
 
                 if window_losses:
-                    avg_tot = sum(x[0] for x in window_losses) / len(window_losses)
-                    avg_pol = sum(x[1] for x in window_losses) / len(window_losses)
-                    avg_wdl = sum(x[2] for x in window_losses) / len(window_losses)
-                    avg_top1 = sum(x[3] for x in window_losses) / len(window_losses)
-                    avg_top3 = sum(x[4] for x in window_losses) / len(window_losses)
-                    avg_ent = sum(x[5] for x in window_losses) / len(window_losses)
+                    sum_samples = sum(x[6] for x in window_losses)
+                    if sum_samples > 0:
+                        avg_tot = sum(x[0] * x[6] for x in window_losses) / sum_samples
+                        avg_pol = sum(x[1] * x[6] for x in window_losses) / sum_samples
+                        avg_wdl = sum(x[2] * x[6] for x in window_losses) / sum_samples
+                        avg_top1 = sum(x[3] * x[6] for x in window_losses) / sum_samples
+                        avg_top3 = sum(x[4] * x[6] for x in window_losses) / sum_samples
+                        avg_ent = sum(x[5] * x[6] for x in window_losses) / sum_samples
+                    else:
+                        avg_tot = avg_pol = avg_wdl = avg_top1 = avg_top3 = avg_ent = 0.0
                 else:
                     avg_tot = avg_pol = avg_wdl = avg_top1 = avg_top3 = avg_ent = 0.0
 
                 step_time = time.time() - step_t0
-                sps = effective_samples / max(1e-4, step_time)
+                sps = total_w_samples / max(1e-4, step_time)
 
                 if global_step % 20 == 0:
                     writer.add_scalar("loss/total", avg_tot, global_step)
@@ -1624,15 +1687,32 @@ def train_supervised(
                 current_batch_idx = b_idx + 1
                 batch_buffer.append(batch)
                 if len(batch_buffer) == accum_steps:
-                    _step_window(batch_buffer, step_t0, batch_idx=current_batch_idx)
+                    _step_window(
+                        batch_buffer,
+                        step_t0,
+                        batch_idx=current_batch_idx,
+                        accum_target=accum_steps,
+                    )
                     batch_buffer = []
                     step_t0 = time.time()
                     if max_steps is not None and global_step >= max_steps:
                         break
 
             if batch_buffer and (max_steps is None or global_step < max_steps):
-                _step_window(batch_buffer, step_t0, batch_idx=current_batch_idx)
-                batch_buffer = []
+                if drop_remainder:
+                    logger.debug(
+                        "Dropping partial accumulation remainder of %d batches (drop_remainder=True)",
+                        len(batch_buffer),
+                    )
+                    batch_buffer = []
+                else:
+                    _step_window(
+                        batch_buffer,
+                        step_t0,
+                        batch_idx=current_batch_idx,
+                        accum_target=accum_steps,
+                    )
+                    batch_buffer = []
 
             if max_steps is not None and global_step >= max_steps:
                 max_val_batches = 2 if (max_steps is not None and max_steps <= 20) else None

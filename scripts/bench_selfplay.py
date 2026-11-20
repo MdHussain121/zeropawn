@@ -814,16 +814,25 @@ class BenchmarkRunner:
         return summary
 
     @staticmethod
-    def _summarize_rows(rows: List[Dict[str, Any]]) -> Dict[str, float]:
-        """Compute mean of numeric columns over counted rows."""
+    def _summarize_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Compute mean and distribution percentiles of numeric columns over counted rows."""
         if not rows:
             return {}
-        summary = {}
+        summary: Dict[str, Any] = {}
         for key in rows[0]:
             if key in ("timestamp_sec", "phase", "throttle_reasons", "per_core_cpu_util"):
                 continue
             vals = [float(r[key]) for r in rows if r.get(key) is not None]
-            summary[key] = float(np.mean(vals)) if vals else 0.0
+            if not vals:
+                summary[key] = 0.0
+                continue
+            summary[key] = float(np.mean(vals))
+            # Latency and wait-time distributions are skewed; report median, p90, p95, p99 percentiles alongside mean
+            if "latency" in key or "wait_time" in key or key in ("inference_latency_ms", "queue_wait_time_ms"):
+                summary[f"{key}_median"] = round(float(np.median(vals)), 2)
+                summary[f"{key}_p90"] = round(float(np.percentile(vals, 90)), 2)
+                summary[f"{key}_p95"] = round(float(np.percentile(vals, 95)), 2)
+                summary[f"{key}_p99"] = round(float(np.percentile(vals, 99)), 2)
         return summary
 
     def run_benchmark(self) -> Dict[str, Any]:
@@ -851,6 +860,10 @@ class BenchmarkRunner:
                 "cv_pct": round(cv_pct, 2),
                 "min": round(float(np.min(vals)), 2),
                 "max": round(float(np.max(vals)), 2),
+                "median": round(float(np.median(vals)), 2),
+                "p90": round(float(np.percentile(vals, 90)), 2),
+                "p95": round(float(np.percentile(vals, 95)), 2),
+                "p99": round(float(np.percentile(vals, 99)), 2),
             }
 
         result = {
@@ -910,6 +923,16 @@ class BenchmarkRunner:
                 range_str = f"[{stats['min']:.1f}, {stats['max']:.1f}]"
                 print(
                     f"{k:<28} | {stats['mean']:>12.2f} | {stats['std']:>10.2f} | {stats['cv_pct']:>7.2f}% | {range_str:>22}"
+                )
+        latency_keys = [k for k in ("inference_latency_ms", "queue_wait_time_ms") if k in agg]
+        if latency_keys:
+            print("\nLATENCY PERCENTILES:")
+            print(f"{'Metric':<28} | {'Mean':>10} | {'Median':>10} | {'p90':>10} | {'p95':>10} | {'p99':>10}")
+            print("-" * 88)
+            for k in latency_keys:
+                stats = agg[k]
+                print(
+                    f"{k:<28} | {stats['mean']:>10.2f} | {stats.get('median', 0.0):>10.2f} | {stats.get('p90', 0.0):>10.2f} | {stats.get('p95', 0.0):>10.2f} | {stats.get('p99', 0.0):>10.2f}"
                 )
         print("=" * 90 + "\n")
 

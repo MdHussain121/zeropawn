@@ -71,13 +71,15 @@ def benchmark_single_config(
     duration_sec: float = 300.0,
     concurrent_games: int = 128,
     checkpoint_path: str = "models/checkpoints_scaled/best_model.pt",
+    warmup_sec: float = 30.0,
 ) -> Dict[str, Any]:
     """Run a single self-play configuration and record throughput metrics."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"\n{'=' * 72}")
     print(f"BENCHMARKING: Max Batch Size = {batch_size} | Timeout = {timeout_ms:.1f}ms")
     print(
-        f"Duration: {duration_sec:.0f}s ({duration_sec / 60:.1f} min) | Concurrent Games: {concurrent_games} | Device: {device}"
+        f"Warmup: {warmup_sec:.0f}s | Duration: {duration_sec:.0f}s ({duration_sec / 60:.1f} min) | "
+        f"Concurrent Games: {concurrent_games} | Device: {device}"
     )
     print(f"{'=' * 72}", flush=True)
 
@@ -121,6 +123,23 @@ def benchmark_single_config(
     print("Starting worker threads...", flush=True)
     worker.start()
 
+    if warmup_sec > 0:
+        print(f"Starting warmup phase ({warmup_sec:.0f}s uncounted)...", flush=True)
+        warmup_start = time.perf_counter()
+        next_warmup_sample = warmup_start + 1.0
+        while (time.perf_counter() - warmup_start) < warmup_sec:
+            time.sleep(0.5)
+            now = time.perf_counter()
+            if now >= next_warmup_sample:
+                w_elapsed = now - warmup_start
+                print(f"  [WARMUP {w_elapsed:4.0f}s/{warmup_sec:4.0f}s] Running warmup...", flush=True)
+                next_warmup_sample = now + 1.0
+        print("Warmup finished. Starting counted benchmark measurement...", flush=True)
+
+    warmup_evals = server.total_evaluations
+    warmup_batches = server.total_batches
+    warmup_batch_sum = server.total_batch_size_sum
+
     start_time = time.perf_counter()
     next_sample_time = start_time + 1.0
 
@@ -134,9 +153,11 @@ def benchmark_single_config(
                 next_sample_time = now + 1.0
 
                 elapsed = now - start_time
-                current_evals = server.total_evaluations
+                current_evals = server.total_evaluations - warmup_evals
                 current_sims_per_sec = current_evals / max(1e-5, elapsed)
-                avg_b = server.total_batch_size_sum / max(1, server.total_batches)
+                current_batches = server.total_batches - warmup_batches
+                current_batch_sum = server.total_batch_size_sum - warmup_batch_sum
+                avg_b = current_batch_sum / max(1, current_batches)
                 fill_pct = (avg_b / batch_size) * 100.0
                 print(
                     f"  [{elapsed:4.0f}s/{duration_sec:4.0f}s] "
@@ -150,17 +171,20 @@ def benchmark_single_config(
         worker.stop()
 
     elapsed_total = time.perf_counter() - start_time
-    total_simulations = server.total_evaluations
-    sims_per_sec = total_simulations / max(1e-5, elapsed_total)
-    avg_batch_size = server.total_batch_size_sum / max(1, server.total_batches)
+    counted_simulations = server.total_evaluations - warmup_evals
+    sims_per_sec = counted_simulations / max(1e-5, elapsed_total)
+    counted_batches = server.total_batches - warmup_batches
+    counted_batch_sum = server.total_batch_size_sum - warmup_batch_sum
+    avg_batch_size = counted_batch_sum / max(1, counted_batches)
     batch_fill_rate = avg_batch_size / batch_size
     avg_gpu_util = float(np.mean(gpu_util_samples)) if gpu_util_samples else 0.0
 
     return {
         "max_batch_size": batch_size,
         "timeout_ms": timeout_ms,
+        "warmup_sec": warmup_sec,
         "duration_sec": elapsed_total,
-        "total_simulations": total_simulations,
+        "total_simulations": counted_simulations,
         "sims_per_sec": sims_per_sec,
         "avg_batch_size": avg_batch_size,
         "batch_fill_rate": batch_fill_rate,
@@ -176,6 +200,12 @@ def main() -> None:
         type=float,
         default=300.0,
         help="Duration in seconds per configuration (default: 300s = 5 min)",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=float,
+        default=30.0,
+        help="Warmup duration in seconds before measurement (default: 30s)",
     )
     parser.add_argument(
         "--timeout", type=float, default=3.0, help="Max wait timeout in ms (default: 3.0ms)"
@@ -213,6 +243,7 @@ def main() -> None:
         parameters_table(
             [
                 ("duration", args.duration, "user" if args.duration != 300.0 else "default"),
+                ("warmup", args.warmup, "user" if args.warmup != 30.0 else "default"),
                 ("timeout", args.timeout, "user" if args.timeout != 3.0 else "default"),
                 (
                     "concurrent_games",
@@ -247,6 +278,7 @@ def main() -> None:
             duration_sec=args.duration,
             concurrent_games=args.concurrent_games,
             checkpoint_path=args.checkpoint,
+            warmup_sec=args.warmup,
         )
         results.append(res)
 

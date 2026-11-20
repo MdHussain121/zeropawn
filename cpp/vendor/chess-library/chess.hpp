@@ -1895,10 +1895,10 @@ class Board {
         U64 hash;
         CastlingRights castling;
         Square enpassant;
-        std::uint8_t half_moves;
+        std::uint16_t half_moves;
         Piece captured_piece;
 
-        State(const U64& hash, const CastlingRights& castling, const Square& enpassant, const std::uint8_t& half_moves,
+        State(const U64& hash, const CastlingRights& castling, const Square& enpassant, const std::uint16_t& half_moves,
               const Piece& captured_piece)
             : hash(hash),
               castling(castling),
@@ -2508,7 +2508,8 @@ class Board {
      * @return
      */
     [[nodiscard]] bool isRepetition(int count = 2) const noexcept {
-        std::uint8_t c = 0;
+        if (count <= 0) return false;
+        int c = 0;
 
         // We start the loop from the back and go forward in moves, at most to the
         // last move which reset the half-move counter because repetitions cant
@@ -2516,8 +2517,10 @@ class Board {
         const auto size = static_cast<int>(prev_states_.size());
 
         for (int i = size - 2; i >= 0 && i >= size - hfm_ - 1; i -= 2) {
-            if (prev_states_[i].hash == key_) c++;
-            if (c == count) return true;
+            if (prev_states_[i].hash == key_) {
+                c++;
+                if (c >= count) return true;
+            }
         }
 
         return false;
@@ -3125,7 +3128,7 @@ class Board {
     std::uint16_t plies_ = 0;
     Color stm_           = Color::WHITE;
     Square ep_sq_        = Square::NO_SQ;
-    std::uint8_t hfm_    = 0;
+    std::uint16_t hfm_   = 0;
 
     bool chess960_ = false;
 

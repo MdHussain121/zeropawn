@@ -95,10 +95,12 @@ def delta_method_elo_ci(
     losses: int,
     confidence: float = 0.95,
 ) -> tuple[Optional[float], Optional[float]]:
-    """Wald delta-method interval directly on the Elo scale.
+    """Wald delta-method interval directly on the Elo scale with trinomial variance (ZC-217).
 
     d(Elo)/ds = 400 / (ln(10) * s * (1 - s))
-    SE_elo = (400 / ln(10)) * sqrt(1 / (n * s * (1 - s)))
+    Single-game score variance including draw rate:
+      var(s) = (w + 0.25 * d - s^2) / n
+    SE_elo = (400 / (ln(10) * s * (1 - s))) * sqrt(max(0, var(s)))
     Returns (None, None) for score <= 0 or >= 1 (unbounded).
     """
     n = wins + draws + losses
@@ -111,7 +113,14 @@ def delta_method_elo_ci(
     elo = score_to_elo(s)
     if elo is None:
         return (None, None)
-    se_elo = (400.0 / math.log(10.0)) * math.sqrt(1.0 / (n * s * (1.0 - s)))
+
+    # Trinomial score variance including draw rate (ZC-217)
+    w = wins / n
+    d = draws / n
+    var_s = (w + 0.25 * d - s * s) / n
+    se_s = math.sqrt(max(0.0, var_s))
+    deriv = 400.0 / (math.log(10.0) * s * (1.0 - s))
+    se_elo = deriv * se_s
     return (elo - z * se_elo, elo + z * se_elo)
 
 

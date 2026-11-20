@@ -207,13 +207,6 @@ def validate_split(
         compute_hashes: compute exact SHA-256 for every array file (required
             for receipts; disable only for quick structural feedback).
     """
-    # DEBUG
-    try:
-        with open("C:/Users/moham/Music/chess/debug.log", "a") as f:
-            f.write(f"DEBUG: validate_split: split_dir={split_dir}\n")
-    except Exception:
-        pass
-
     split_dir = Path(split_dir)
     report = ValidationReport(dataset_dir=str(split_dir), role=role.name if role else None)
 
@@ -256,12 +249,28 @@ def validate_split(
         )
 
     declared_schema = metadata.get("schema_version")
-    if declared_schema is not None and str(declared_schema) != SCHEMA_VERSION:
+    if declared_schema is None:
+        report.add(
+            CheckResult(
+                "schema_version",
+                CheckStatus.FAIL,
+                "metadata missing required schema_version field",
+            )
+        )
+    elif str(declared_schema) != SCHEMA_VERSION:
         report.add(
             CheckResult(
                 "schema_version",
                 CheckStatus.FAIL,
                 f"metadata schema_version {declared_schema!r} != current {SCHEMA_VERSION!r}",
+            )
+        )
+    else:
+        report.add(
+            CheckResult(
+                "schema_version",
+                CheckStatus.PASS,
+                f"schema_version={declared_schema}",
             )
         )
 

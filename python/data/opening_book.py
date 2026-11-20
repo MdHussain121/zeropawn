@@ -110,6 +110,8 @@ class OpeningBook:
             self.positions = {}
             for item in data.get("lines", []):
                 uci_moves = item.get("uci", [])
+                if not uci_moves:
+                    continue
                 eco = item.get("eco")
                 name = item.get("name")
                 count = item.get("count", 1)
@@ -169,6 +171,11 @@ class OpeningBook:
         """Check whether the given position exists in the book."""
         if not self.enabled:
             return False
+        # ZC-169: Guard against non-chess game states (e.g. Connect4)
+        if type(board_or_fen).__name__ == "Connect4" or (
+            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
+        ):
+            return False
         key = self._canonical_key(board_or_fen)
         return key in self.positions and bool(self.positions[key].get("moves"))
 
@@ -206,6 +213,10 @@ class OpeningBook:
         if hasattr(board_or_fen, "get_fen"):
             board = chess.Board(board_or_fen.get_fen())
             return board.epd(en_passant="pawns")
+        if type(board_or_fen).__name__ == "Connect4" or (
+            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
+        ):
+            raise ValueError(f"Opening book does not support {type(board_or_fen).__name__} game states")
         raise TypeError(f"Unsupported board representation: {type(board_or_fen)}")
 
     def _get_board_and_ply(
@@ -222,6 +233,10 @@ class OpeningBook:
             # For C++ ChessGame, attempt history length if available
             ply = getattr(board_or_fen, "history_len", lambda: board.ply())()
             return board, ply
+        if type(board_or_fen).__name__ == "Connect4" or (
+            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
+        ):
+            raise ValueError(f"Opening book does not support {type(board_or_fen).__name__} game states")
         raise TypeError(f"Unsupported board representation: {type(board_or_fen)}")
 
     def get_move(
@@ -248,6 +263,12 @@ class OpeningBook:
             (best_move_uci, metadata) or None if no book move qualifies.
         """
         if not self.enabled or not self.positions:
+            return None
+
+        # ZC-169: Guard against non-chess game states (e.g. Connect4)
+        if type(board_or_fen).__name__ == "Connect4" or (
+            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
+        ):
             return None
 
         board, ply = self._get_board_and_ply(board_or_fen)
@@ -300,13 +321,24 @@ class OpeningBook:
 
         policy = self.policy
 
+        # Neutral prior for un-evaluated moves (ZC-192):
+        # Prevent un-evaluated moves from being preferred over evaluated negative moves.
+        evaluated_cps = [
+            float(ev["stockfish_cp"])
+            for _, ev in candidates
+            if ev.get("stockfish_cp") is not None
+        ]
+        neutral_cp = min(0.0, min(evaluated_cps)) if evaluated_cps else 0.0
+
         if policy == "best":
-            # Highest frequency, tiebreak by stockfish_cp
+            # Highest frequency, tiebreak by stockfish_cp (with neutral prior for unevaluated)
             candidates_sorted = sorted(
                 candidates,
                 key=lambda x: (
                     x[1].get("frequency", 0),
-                    x[1].get("stockfish_cp") if x[1].get("stockfish_cp") is not None else -999.0,
+                    float(x[1]["stockfish_cp"])
+                    if x[1].get("stockfish_cp") is not None
+                    else neutral_cp,
                 ),
                 reverse=True,
             )
@@ -316,12 +348,14 @@ class OpeningBook:
             return active_rng.choice(candidates)
 
         if policy == "score":
-            # Softmax over Stockfish scores
+            # Softmax over Stockfish scores with neutral prior
             scores = []
             for _, ev in candidates:
                 cp = ev.get("stockfish_cp")
                 if cp is None:
-                    cp = 0.0
+                    cp = neutral_cp
+                else:
+                    cp = float(cp)
                 scores.append(cp / (100.0 * self.temperature))
             max_s = max(scores)
             exp_scores = [math.exp(s - max_s) for s in scores]
@@ -335,7 +369,10 @@ class OpeningBook:
             tot_freq = sum(freqs) or 1.0
             norm_freqs = [f / tot_freq for f in freqs]
 
-            scores = [float(ev.get("stockfish_cp", 0.0) or 0.0) for _, ev in candidates]
+            scores = [
+                float(ev["stockfish_cp"]) if ev.get("stockfish_cp") is not None else neutral_cp
+                for _, ev in candidates
+            ]
             max_s = max(scores)
             exp_scores = [math.exp((s - max_s) / (100.0 * self.temperature)) for s in scores]
             tot_exp = sum(exp_scores) or 1.0

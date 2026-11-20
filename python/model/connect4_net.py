@@ -96,11 +96,11 @@ class Connect4Net(nn.Module):
         state_tensor = state_tensor.to(dev)
         p_logits, wdl_logits = self(state_tensor)
 
-        # Policy softmax
-        p_probs = F.softmax(p_logits, dim=-1).squeeze(0).cpu().tolist()
+        # Policy softmax (upcast to float32 to prevent half-precision quantization error)
+        p_probs = F.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().tolist()
 
         # WDL softmax: [P(win), P(draw), P(loss)]
-        wdl_probs = F.softmax(wdl_logits, dim=-1).squeeze(0).cpu()
+        wdl_probs = F.softmax(wdl_logits.float(), dim=-1).squeeze(0).cpu()
         # Search value = P(win) - P(loss)
         scalar_val = (wdl_probs[0] - wdl_probs[2]).item()
 

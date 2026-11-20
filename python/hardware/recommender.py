@@ -155,21 +155,42 @@ def recommend_configuration(
 
     # 3. Batch Size and Aggregation Timeout
     if infer_dev == "cuda":
-        # 8GB VRAM: optimal batch 128-256 leaves ample headroom
-        if hw.gpu_total_vram_mb >= 11000:
+        # Query free VRAM via torch.cuda.mem_get_info() when available (ZC-240)
+        free_vram_mb: Optional[float] = None
+        if hw.cuda_available:
+            try:
+                import torch
+
+                if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+                    free_bytes, _ = torch.cuda.mem_get_info(0)
+                    free_vram_mb = free_bytes / (1024.0 * 1024.0)
+            except Exception:
+                pass
+
+        if free_vram_mb is None or free_vram_mb <= 0.0:
+            free_vram_mb = (
+                hw.gpu_free_vram_mb if hw.gpu_free_vram_mb > 0.0 else hw.gpu_total_vram_mb
+            )
+
+        # Base batch size on available free VRAM rather than only total VRAM (ZC-240)
+        if free_vram_mb >= 9000:
             batch_size = 256
             max_wait_ms = 1.5
-            rationale["inference_max_batch_size"] = "Large VRAM headroom (>= 12GB)"
-        elif hw.gpu_total_vram_mb >= 7000:
+            rationale["inference_max_batch_size"] = (
+                f"Large free VRAM headroom ({free_vram_mb:.0f} MB free, >= 9GB)"
+            )
+        elif free_vram_mb >= 4500:
             batch_size = 128
             max_wait_ms = 1.5
             rationale["inference_max_batch_size"] = (
-                "Safe 8GB GDDR6 laptop VRAM profile (<1.5 GB NN allocation)"
+                f"Safe profile for available VRAM ({free_vram_mb:.0f} MB free)"
             )
         else:
             batch_size = 64
             max_wait_ms = 1.0
-            rationale["inference_max_batch_size"] = "Constrained VRAM (<6GB)"
+            rationale["inference_max_batch_size"] = (
+                f"Constrained available VRAM ({free_vram_mb:.0f} MB free < 4.5GB)"
+            )
         rationale["inference_max_wait_ms"] = (
             "Full arrival-window aggregation (averaging 15-17 items/batch)"
         )

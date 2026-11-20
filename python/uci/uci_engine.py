@@ -32,6 +32,7 @@ Protocol notes (audits S8-01 / S8-02 / S5-09.4):
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import threading
 import time
@@ -178,6 +179,11 @@ class UCIEngine:
         # with the in-search abort predicate, a rolling simulation-rate
         # estimate used for clock allocation, and the running search thread.
         self._stop_event = threading.Event()
+        self._broken_pipe: bool = False
+        self._is_pondering: bool = False
+        self._ponder_event = threading.Event()
+        self._search_eval_count: int = 0
+        self._last_eval_count: Optional[int] = None
         self._search_thread: Optional[threading.Thread] = None
         self._search_state_lock = threading.Lock()
         # Conservative initial sims/s estimate; measured serial rate on this
@@ -207,6 +213,24 @@ class UCIEngine:
         else:
             self._init_done = True
 
+    def _write_stdout(self, text: str, flush: bool = True) -> bool:
+        """Write to stdout and optionally flush, catching BrokenPipeError cleanly (ZC-221)."""
+        try:
+            sys.stdout.write(text)
+            if flush:
+                sys.stdout.flush()
+            return True
+        except BrokenPipeError:
+            self._broken_pipe = True
+            self._stop_event.set()
+            return False
+
+    def _wait_for_ponder(self) -> None:
+        """Wait for ponderhit or stop before emitting bestmove during go ponder (ZC-222)."""
+        if getattr(self, "_is_pondering", False):
+            while getattr(self, "_is_pondering", False) and not self._stop_event.is_set():
+                self._ponder_event.wait(timeout=0.02)
+
     # ------------------------------------------------------------------
     # Time management (F-3)
     # ------------------------------------------------------------------
@@ -228,9 +252,10 @@ class UCIEngine:
 
         if "nodes" in arg_dict:
             try:
-                return (max(10, int(arg_dict["nodes"])), None, False)
+                # ZC-224: Allow simulation cap to scale down to 1 on slow hardware.
+                return (max(1, int(arg_dict["nodes"])), None, False)
             except (TypeError, ValueError):
-                return (max(10, self.default_sims), None, False)
+                return (max(1, self.default_sims), None, False)
 
         # Mode-aware rate (audit H-3): prefer the per-configuration EWMA from
         # SearchTimeManager; engines and tests without one fall back to the
@@ -261,9 +286,10 @@ class UCIEngine:
             budget_ms = max(1.0, movetime_ms - margin_ms)
             if tm is not None and tp_key is not None:
                 # SearchTimeManager applies its own movetime margin (0.9).
-                sims = max(10, min(10000, tm.sims_for_budget(tp_key, movetime_ms, "movetime")))
+                # ZC-224: Allow simulation cap to scale down to 1.
+                sims = max(1, min(10000, tm.sims_for_budget(tp_key, movetime_ms, "movetime")))
             else:
-                sims = max(10, int((budget_ms / 1000.0) * rate))
+                sims = max(1, int((budget_ms / 1000.0) * rate))
             return (sims, now + budget_ms / 1000.0, False)
 
         # Clock play: wtime/btime with optional increment. Keep the historical
@@ -276,7 +302,7 @@ class UCIEngine:
                 total_time_ms = max(0.0, float(arg_dict[time_key]))
                 inc_ms = max(0.0, float(arg_dict.get(inc_key, 0.0)))
             except (TypeError, ValueError):
-                return (max(10, self.default_sims), None, False)
+                return (max(1, self.default_sims), None, False)
             mtg = None
             if "movestogo" in arg_dict:
                 try:
@@ -291,13 +317,14 @@ class UCIEngine:
                 # allocate_clock_ms preserves the established /30 + inc policy
                 # with the /40 movestogo clamp; SearchTimeManager applies the
                 # soft 0.8 clock margin.
-                sims = max(10, min(10000, tm.sims_for_budget(tp_key, allocated_ms, "clock")))
+                # ZC-224: Allow simulation cap to scale down to 1.
+                sims = max(1, min(10000, tm.sims_for_budget(tp_key, allocated_ms, "clock")))
             else:
-                sims = max(20, int((allocated_ms / 1000.0) * rate))
+                sims = max(1, int((allocated_ms / 1000.0) * rate))
             return (sims, now + allocated_ms / 1000.0, False)
 
         # No clock information: fixed simulation budget (legacy behavior).
-        return (max(10, self.default_sims), None, False)
+        return (max(1, self.default_sims), None, False)
 
     def _make_abort_fn(self, deadline_ms: Optional[float]):
         """Build the in-search abort predicate.
@@ -316,25 +343,16 @@ class UCIEngine:
 
         return abort
 
-    def _update_rate_estimate(self, sims: int, elapsed_sec: float) -> None:
+    def _update_rate_estimate(self, count: int, elapsed_sec: float) -> None:
         """EWMA-update the rolling sims/s estimate used for clock allocation.
 
-        Known interaction (audit S8-02, deliberately accepted): the C++ MCTS
-        NN-cache serves leaf evals for repeated positions without re-running
-        the network, so a cache-hit-heavy search records an inflated sims/s
-        rate here, which inflates the soft simulation caps derived for later
-        ``go movetime``/clock moves (a repeat search can run far more "sims"
-        than its movetime alone would allow). This is accepted because the
-        wall-clock deadline remains the real budget: the in-search abort
-        predicate (``_make_abort_fn``) stops the search at the next ~32-sim
-        poll once the deadline passes, bounding any overshoot. Excluding
-        cache-hit searches would need fresh-eval counts from the native
-        layer; do not compensate by inflating the time margins here — that
-        changes play strength.
+        ZC-225: Count only genuine neural network evaluations (or non-cached expansions)
+        in throughput EWMA, preventing transposition/NN cache hits from inflating
+        throughput to 20,000 sims/s.
         """
-        if elapsed_sec <= 0.0 or sims <= 0:
+        if elapsed_sec <= 0.0 or count <= 0:
             return
-        measured = sims / elapsed_sec
+        measured = count / elapsed_sec
         # Guard against absurd one-off spikes (e.g., an aborted 1-sim search).
         if measured <= 0 or measured > 100_000:
             return
@@ -364,7 +382,9 @@ class UCIEngine:
             "Command arrived during active search; requesting stop and waiting up to %.1fs",
             timeout,
         )
+        self._is_pondering = False
         self._stop_event.set()
+        self._ponder_event.set()
         thread.join(timeout=timeout)
         if thread.is_alive():
             self._search_stalled = True
@@ -375,11 +395,10 @@ class UCIEngine:
                 "GIL-released search may reference them (remediation F-03).",
                 timeout,
             )
-            sys.stdout.write(
+            self._write_stdout(
                 "info string engine busy: previous search has not finished; "
                 "state-mutating commands are refused until it completes\n"
             )
-            sys.stdout.flush()
             return False
         self._search_stalled = False
         return True
@@ -453,11 +472,11 @@ class UCIEngine:
             logger.info("Required model initialization completed (%s)", context)
             return True
         reason = self._init_error or "unknown initialization error"
-        sys.stdout.write(f"info string engine initialization failed: {reason}\n")
-        sys.stdout.flush()
+        self._write_stdout(f"info string engine initialization failed: {reason}\n")
         return False
 
     def _eval_callback(self, game: Any) -> Tuple[Any, float]:
+        self._search_eval_count += 1
         if self.model is None:
             num_actions = game.num_actions()
             return (np.full(num_actions, 1.0 / num_actions, dtype=np.float32), 0.0)
@@ -490,6 +509,7 @@ class UCIEngine:
     def _eval_batch_callback(self, games: List[Any]) -> List[Tuple[Any, float]]:
         if not games:
             return []
+        self._search_eval_count += len(games)
         if self.model is None:
             num_actions = games[0].num_actions()
             uniform_policy = np.full(num_actions, 1.0 / num_actions, dtype=np.float32)
@@ -551,8 +571,8 @@ class UCIEngine:
             self.last_engine_action = None
             self.last_engine_move = None
             self.prev_moves_at_search = None
-            sys.stdout.write("bestmove 0000\n")
-            sys.stdout.flush()
+            self._wait_for_ponder()
+            self._write_stdout("bestmove 0000\n")
             self._bestmove_emitted = True
             return "0000"
 
@@ -563,8 +583,8 @@ class UCIEngine:
             self.last_engine_action = None
             self.last_engine_move = None
             self.prev_moves_at_search = None
-            sys.stdout.write("bestmove 0000\n")
-            sys.stdout.flush()
+            self._wait_for_ponder()
+            self._write_stdout("bestmove 0000\n")
             self._bestmove_emitted = True
             return "0000"
 
@@ -589,10 +609,10 @@ class UCIEngine:
                     # measurement harnesses can distinguish a book reply from
                     # a searched one. No search runs here and the go budgets
                     # (nodes/movetime) are intentionally not honored.
-                    sys.stdout.write(f"info string book move {book_move}\n")
-                    sys.stdout.write(f"info depth 1 nodes 1 score cp 0 pv {book_move}\n")
-                    sys.stdout.write(f"bestmove {book_move}\n")
-                    sys.stdout.flush()
+                    self._write_stdout(f"info string book move {book_move}\n")
+                    self._write_stdout(f"info depth 1 nodes 1 score cp 0 pv {book_move}\n")
+                    self._wait_for_ponder()
+                    self._write_stdout(f"bestmove {book_move}\n")
                     self._bestmove_emitted = True
                     return book_move
 
@@ -600,6 +620,7 @@ class UCIEngine:
         # deadline and stop requests from inside the C++ search loop.
         self._last_search_ran = True
         self.prev_moves_at_search = list(self.prev_moves)
+        self._search_eval_count = 0
         res = self.mcts.search(
             self.game, sims, self._eval_callback, self._eval_batch_callback, abort_fn
         )
@@ -607,6 +628,8 @@ class UCIEngine:
         best_move = self.game.action_to_string(best_action)
         actual_sims = int(getattr(res, "new_simulations", sims))
         self._last_actual_sims = actual_sims
+        eval_count = self._search_eval_count
+        self._last_eval_count = eval_count
         # Honest fallback (pre-push audit 2026-11-05, Low): an abort at the
         # wall-clock deadline can complete ZERO simulations (the native
         # SearchResult then carries best_action = -1), and a non-empty tree
@@ -635,19 +658,29 @@ class UCIEngine:
         self.last_engine_move = best_move
 
         elapsed = time.perf_counter() - start
-        self._update_rate_estimate(actual_sims, elapsed)
+        if eval_count > 0:
+            self._update_rate_estimate(eval_count, elapsed)
 
         # Score in centipawns (AlphaZero approx: score_cp = int(root_val * 400))
-        score_cp = int(root_val * 400)
+        # ZC-223: Clamp non-finite scores (NaN, +-inf) to +-10000 cp instead of crashing.
+        if math.isnan(root_val):
+            score_cp = 0
+        elif root_val >= float("inf"):
+            score_cp = 10000
+        elif root_val <= float("-inf"):
+            score_cp = -10000
+        else:
+            score_cp = max(-10000, min(10000, int(root_val * 400)))
+
         # Audit S5-09.4 (UCI-11): the MCTS SearchResult does not expose a
         # search depth, so the previous hardcoded "depth 10" was false.
         # Report the honest constant depth 1 (consistent with the book-move
         # info line above); the completed simulation count travels as nodes.
         if fallback_reason:
-            sys.stdout.write(f"info string {fallback_reason}\n")
-        sys.stdout.write(f"info depth 1 nodes {actual_sims} score cp {score_cp} pv {best_move}\n")
-        sys.stdout.write(f"bestmove {best_move}\n")
-        sys.stdout.flush()
+            self._write_stdout(f"info string {fallback_reason}\n")
+        self._write_stdout(f"info depth 1 nodes {actual_sims} score cp {score_cp} pv {best_move}\n")
+        self._wait_for_ponder()
+        self._write_stdout(f"bestmove {best_move}\n")
         self._bestmove_emitted = True
         return best_move
 
@@ -661,6 +694,7 @@ class UCIEngine:
         self._bestmove_emitted = False
         self._last_search_ran = False
         self._last_actual_sims = None
+        self._last_eval_count = None
         t_start = time.perf_counter()
         try:
             # The current signature accepts both (sims) and (sims, deadline_ms),
@@ -669,9 +703,14 @@ class UCIEngine:
             # the whole search on a deterministic failure (doubling the latency)
             # and masked the original traceback. Real errors propagate once.
             self.search_and_respond(sims, deadline_ms)
+        except BrokenPipeError:
+            self._broken_pipe = True
+            self._stop_event.set()
+            return
         except Exception as e:
             self._last_search_ran = False
             self._last_actual_sims = 0
+            self._last_eval_count = 0
             logger.exception("Search failed during go: %s", e)
             if not getattr(self, "_bestmove_emitted", False):
                 fallback = "0000"
@@ -685,11 +724,11 @@ class UCIEngine:
                 # search must still answer (a GUI never waits forever), the
                 # move must be legal, and the degradation must be announced.
                 reason = " ".join(str(e).split()) or "unknown error"
-                sys.stdout.write(
+                self._write_stdout(
                     f"info string search failed: {reason}; legal fallback move {fallback}\n"
                 )
-                sys.stdout.write(f"bestmove {fallback}\n")
-                sys.stdout.flush()
+                self._wait_for_ponder()
+                self._write_stdout(f"bestmove {fallback}\n")
                 self._bestmove_emitted = True
         finally:
             t_elapsed = time.perf_counter() - t_start
@@ -703,8 +742,8 @@ class UCIEngine:
                         actual_sims = getattr(self, "_last_actual_sims", None)
                         if actual_sims is None:
                             actual_sims = sims
-                        if actual_sims > 0:
-                            tm.record(tp_key, actual_sims, t_elapsed)
+                        eval_count = getattr(self, "_last_eval_count", None)
+                        tm.record(tp_key, actual_sims, t_elapsed, evals=eval_count)
                     except Exception:
                         logger.debug("throughput record failed", exc_info=True)
 
@@ -728,6 +767,19 @@ class UCIEngine:
 
     def handle_line(self, line: str) -> bool:
         """Handle a single UCI protocol command line. Returns False if 'quit'."""
+        if getattr(self, "_broken_pipe", False):
+            return False
+        try:
+            res = self._handle_line_impl(line)
+            if getattr(self, "_broken_pipe", False):
+                return False
+            return res
+        except BrokenPipeError:
+            self._broken_pipe = True
+            self._stop_event.set()
+            return False
+
+    def _handle_line_impl(self, line: str) -> bool:
         line = line.strip()
         if not line:
             return True
@@ -736,41 +788,40 @@ class UCIEngine:
         cmd = tokens[0].lower()
 
         if cmd == "uci":
-            sys.stdout.write("id name ZeroPawn\n")
-            sys.stdout.write("id author ZeroPawn Team\n")
+            self._write_stdout("id name ZeroPawn\n")
+            self._write_stdout("id author ZeroPawn Team\n")
             # Audit S5-09.4 (UCI-08): the C++ engine has no transposition
             # table, so the previously advertised (and inert) "Hash" spin
             # option was removed from the protocol surface — GUIs no longer
             # offer a hash-size control that would silently do nothing.
             ckpt_str = str(self.checkpoint_path) if self.checkpoint_path else "none"
-            sys.stdout.write(f"option name WeightsFile type string default {ckpt_str}\n")
-            sys.stdout.write(
+            self._write_stdout(f"option name WeightsFile type string default {ckpt_str}\n")
+            self._write_stdout(
                 f"option name Simulations type spin default {self.default_sims} min 10 max 10000\n"
             )
-            sys.stdout.write(f"option name CP_UCT type string default {self.c_puct}\n")
-            sys.stdout.write(f"option name FPU type string default {self.fpu_reduction}\n")
-            sys.stdout.write(
+            self._write_stdout(f"option name CP_UCT type string default {self.c_puct}\n")
+            self._write_stdout(f"option name FPU type string default {self.fpu_reduction}\n")
+            self._write_stdout(
                 f"option name ReuseTree type check default {'true' if self.reuse_tree else 'false'}\n"
             )
-            sys.stdout.write(f"option name Device type string default {self.device}\n")
-            sys.stdout.write(
+            self._write_stdout(f"option name Device type string default {self.device}\n")
+            self._write_stdout(
                 f"option name SearchMode type combo default {self.search_mode} var serial var batched\n"
             )
-            sys.stdout.write(
+            self._write_stdout(
                 f"option name BatchSize type spin default {self.batch_size} min 1 max 64\n"
             )
-            sys.stdout.write(
+            self._write_stdout(
                 f"option name OwnBook type check default {'true' if self.use_book else 'false'}\n"
             )
-            sys.stdout.write(f"option name BookFile type string default {self.book_path}\n")
-            sys.stdout.write(
+            self._write_stdout(f"option name BookFile type string default {self.book_path}\n")
+            self._write_stdout(
                 f"option name BookPolicy type combo default {self.book_policy} var frequency var score var weighted_blend var uniform var best\n"
             )
-            sys.stdout.write(
+            self._write_stdout(
                 f"option name BookMaxPly type spin default {self.book_max_ply} min 2 max 100\n"
             )
-            sys.stdout.write("uciok\n")
-            sys.stdout.flush()
+            self._write_stdout("uciok\n")
 
         elif cmd == "isready":
             # Readiness contract (pre-push audit 2026-11-05, Low): readyok is
@@ -785,8 +836,7 @@ class UCIEngine:
             if not self._ensure_initialized("isready"):
                 logger.error("isready: initialization incomplete; readyok withheld")
                 return True
-            sys.stdout.write("readyok\n")
-            sys.stdout.flush()
+            self._write_stdout("readyok\n")
 
         elif cmd == "setoption":
             # Several options rebuild the MCTS object or reload weights; those
@@ -808,8 +858,7 @@ class UCIEngine:
                 if opt_name == "weightsfile":
                     if not self._load_model(opt_val):
                         reason = self._init_error or "failed to load weights file"
-                        sys.stdout.write(f"info string error loading weights: {reason}\n")
-                        sys.stdout.flush()
+                        self._write_stdout(f"info string error loading weights: {reason}\n")
                 elif opt_name in ("move overhead", "move_overhead", "moveoverhead"):
                     self.move_overhead = max(0.0, float(opt_val))
                     if self.time_manager is not None:
@@ -962,20 +1011,18 @@ class UCIEngine:
                                 move_uci,
                                 e,
                             )
-                            sys.stdout.write(
+                            self._write_stdout(
                                 f"info string rejected invalid move in position command: {move_uci}\n"
                             )
-                            sys.stdout.flush()
                             return True
                     else:
                         logger.error(
                             "Illegal move in position command: '%s', rejecting position command and keeping existing position",
                             move_uci,
                         )
-                        sys.stdout.write(
+                        self._write_stdout(
                             f"info string rejected illegal move in position command: {move_uci}\n"
                         )
-                        sys.stdout.flush()
                         return True
 
             # Check if subtree reuse can advance root to resulting position
@@ -1022,16 +1069,25 @@ class UCIEngine:
             i = 0
             while i < len(args):
                 k = args[i]
-                if (
+                if k.lower() in ("infinite", "ponder"):
+                    arg_dict[k.lower()] = True
+                    i += 1
+                elif (
                     i + 1 < len(args)
                     and not args[i + 1].startswith("-")
-                    and args[i + 1] not in ["infinite"]
                 ):
                     arg_dict[k] = args[i + 1]
                     i += 2
                 else:
                     arg_dict[k] = True
                     i += 1
+
+            if arg_dict.get("ponder"):
+                self._is_pondering = True
+                self._ponder_event.clear()
+            else:
+                self._is_pondering = False
+                self._ponder_event.set()
 
             sims, deadline_ms, infinite = self.allocate_time(arg_dict, side)
             if not self._wait_for_running_search():
@@ -1050,20 +1106,28 @@ class UCIEngine:
             if not self._ensure_initialized("go"):
                 reason = self._init_error or "initialization incomplete"
                 logger.error("Refusing 'go': engine not initialized (%s)", reason)
-                sys.stdout.write(f"info string engine not initialized: {reason}\n")
-                sys.stdout.write("bestmove 0000\n")
-                sys.stdout.flush()
+                self._write_stdout(f"info string engine not initialized: {reason}\n")
+                self._wait_for_ponder()
+                self._write_stdout("bestmove 0000\n")
                 return True
             self._start_search(sims, deadline_ms)
+
+        elif cmd == "ponderhit":
+            self._is_pondering = False
+            self._ponder_event.set()
 
         elif cmd == "stop":
             # Honor stop promptly: the in-search abort predicate polls this
             # event every ~32 simulations; the search thread then emits
             # bestmove for the tree built so far.
+            self._is_pondering = False
             self._stop_event.set()
+            self._ponder_event.set()
 
         elif cmd == "quit":
+            self._is_pondering = False
             self._stop_event.set()
+            self._ponder_event.set()
             thread = self._search_thread
             if thread is not None and thread.is_alive():
                 thread.join(timeout=2.0)
@@ -1073,17 +1137,19 @@ class UCIEngine:
 
     def run_stdio_loop(self) -> None:
         """Main stdio loop reading UCI protocol commands."""
-        while True:
+        while not getattr(self, "_broken_pipe", False):
             try:
                 line = sys.stdin.readline()
                 if not line:
                     break
                 if not self.handle_line(line):
                     break
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt, BrokenPipeError):
                 break
         # Clean shutdown: don't leave a search thread writing to a dead pipe.
+        self._is_pondering = False
         self._stop_event.set()
+        self._ponder_event.set()
         thread = self._search_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
@@ -1091,8 +1157,11 @@ class UCIEngine:
 
 def main() -> int:
     """Entry point for standalone UCI engine executable."""
-    engine = UCIEngine()
-    engine.run_stdio_loop()
+    try:
+        engine = UCIEngine()
+        engine.run_stdio_loop()
+    except BrokenPipeError:
+        return 0
     return 0
 
 

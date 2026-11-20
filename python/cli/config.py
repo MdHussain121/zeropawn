@@ -1016,6 +1016,11 @@ class ResolvedConfiguration:
             return self.records.get(ALIAS_MAP[key_or_alias].key)
         return None
 
+    def is_explicitly_supplied(self, key_or_alias: str) -> bool:
+        """Return True if canonical key or alias was explicitly supplied via CLI."""
+        rec = self.get_record(key_or_alias)
+        return rec is not None and rec.source == "cli"
+
     def as_dict(self) -> Dict[str, Any]:
         """Flattened dict of canonical keys and their effective values."""
         return {k: r.effective_value for k, r in self.records.items()}
@@ -1127,19 +1132,33 @@ def load_config_file(
         return {}
 
 
-def _coerce_tier_value(cf: ConfigField, raw: Any, origin: str) -> Any:
+_USE_DEFAULT = object()
+
+
+def _coerce_tier_value(
+    cf: ConfigField,
+    raw: Any,
+    origin: str,
+    fallback: Any = _USE_DEFAULT,
+) -> Any:
     """Validate and coerce a non-CLI tier value (env / config file / preset).
 
-    On validation failure the field's default is returned and a loud warning
-    naming the field is emitted on stderr (CFG-01); never fatal.
+    On validation failure the fallback (or field default) is returned and a loud
+    warning naming the field is emitted on stderr (CFG-01); never fatal.
     """
     is_valid, err = cf.validate(raw)
+    fallback_val = cf.default if fallback is _USE_DEFAULT else fallback
     if not is_valid:
+        fallback_desc = (
+            f"the field default {fallback_val!r}"
+            if fallback is _USE_DEFAULT
+            else f"lower-tier setting {fallback_val!r}"
+        )
         emit_config_warning(
             f"Ignoring invalid {origin} value for '{cf.key}': {raw!r} ({err}) — "
-            f"falling back to the field default {cf.default!r}."
+            f"falling back to {fallback_desc}."
         )
-        return cf.default
+        return fallback_val
     return cf.coerce(raw)
 
 
@@ -1309,6 +1328,87 @@ def _cli_tier_value(cf: ConfigField, cli_dict: Dict[str, Any]) -> Any:
     if negated_hit:
         return False
     return _NO_CLI_VALUE
+
+
+def _is_explicitly_supplied(
+    key_or_alias: str,
+    explicit_keys: Optional[Union[Set[str], List[str], Dict[str, Any], Any]] = None,
+    cli_args: Optional[Union[argparse.Namespace, Dict[str, Any]]] = None,
+    raw_argv: Optional[List[str]] = None,
+    resolved: Optional[ResolvedConfiguration] = None,
+    default_val: Any = None,
+) -> bool:
+    """Detect whether an option was explicitly provided by user rather than defaulted.
+
+    Checks both alias and canonical keys (ZC-227).
+    """
+    cf = CONFIG_REGISTRY.get(key_or_alias) or ALIAS_MAP.get(key_or_alias)
+    canon_key = cf.key if cf else key_or_alias
+    alias = cf.alias if cf else key_or_alias
+
+    # 1. Direct explicit_keys set / dict / collection check
+    if explicit_keys is not None:
+        if isinstance(explicit_keys, (set, list, tuple, dict)):
+            if canon_key in explicit_keys or alias in explicit_keys or key_or_alias in explicit_keys:
+                return True
+            if cf:
+                for flag in cf.cli_flags:
+                    if flag in explicit_keys or flag.lstrip("-").replace("-", "_") in explicit_keys:
+                        return True
+
+    # 2. Programmatic or namespace _explicit_args
+    if cli_args is not None:
+        explicit_ns = getattr(cli_args, "_explicit_args", None)
+        if explicit_ns is not None:
+            if canon_key in explicit_ns or alias in explicit_ns or key_or_alias in explicit_ns:
+                return True
+            if cf:
+                for flag in cf.cli_flags:
+                    if flag.lstrip("-").replace("-", "_") in explicit_ns:
+                        return True
+
+    # 3. Raw argv list
+    argv_to_check = raw_argv
+    if argv_to_check is None and cli_args is not None:
+        argv_to_check = getattr(cli_args, "_raw_argv", None)
+    if argv_to_check is not None:
+        flags = set(cf.cli_flags) if cf else set()
+        flags.add(f"--{alias.replace('_', '-')}")
+        flags.add(f"--{canon_key.replace('.', '-').replace('_', '-')}")
+        for token in argv_to_check:
+            flag_name = token.split("=")[0]
+            if flag_name in flags:
+                return True
+
+    # 4. ResolvedConfiguration provenance records from 5-tier config system
+    resolved_cfg = resolved
+    if resolved_cfg is None and cli_args is not None:
+        resolved_cfg = getattr(cli_args, "_resolved_config", None)
+    if resolved_cfg is not None and hasattr(resolved_cfg, "get_record"):
+        rec = resolved_cfg.get_record(canon_key) or resolved_cfg.get_record(alias)
+        if rec is not None:
+            return rec.source == "cli"
+
+    # 5. Raw Namespace / dict fallback: check both alias and canonical attributes
+    if cli_args is not None:
+        for attr in (alias, canon_key, key_or_alias):
+            if hasattr(cli_args, attr):
+                val = getattr(cli_args, attr)
+                if default_val is not None:
+                    return val != default_val
+                return val is not None
+        if isinstance(cli_args, dict):
+            for attr in (alias, canon_key, key_or_alias):
+                if attr in cli_args:
+                    val = cli_args[attr]
+                    if default_val is not None:
+                        return val != default_val
+                    return val is not None
+
+    return False
+
+
+is_explicitly_supplied = _is_explicitly_supplied
 
 
 def _canonical_command_name(parser: argparse.ArgumentParser, base: str) -> str:
@@ -1491,9 +1591,17 @@ def resolve_configuration(
         for env_name in env_names:
             env_val = get_env(env_name)
             if env_val is not None:
-                effective_val = _coerce_tier_value(cf, env_val, f"environment variable {env_name}")
-                source = "env"
-                is_override = True
+                is_valid, err = cf.validate(env_val)
+                if not is_valid:
+                    # Emit warning but preserve lower-tier setting (config file / preset / default) (ZC-229)
+                    emit_config_warning(
+                        f"Ignoring invalid environment variable {env_name} value for '{cf.key}': {env_val!r} ({err}) — "
+                        f"falling back to lower-tier setting {effective_val!r}."
+                    )
+                else:
+                    effective_val = cf.coerce(env_val)
+                    source = "env"
+                    is_override = True
                 break
 
         # Check Tier 1: Explicit CLI arguments
@@ -1531,15 +1639,21 @@ def resolve_configuration(
                     effective_val = cf.coerce(cli_val)
                     source = "cli"
                     is_override = True
-        elif not is_cli_namespace and cli_dict:
-            # Explicit dictionary passed directly (e.g. in tests).  Every
-            # non-None entry is by construction an explicit value, so the same
-            # S5-01 rule applies: no applicable_workflows demotion.
-            cli_val = _cli_tier_value(cf, cli_dict)
-            if cli_val is not _NO_CLI_VALUE:
-                effective_val = cf.coerce(cli_val)
-                source = "cli"
-                is_override = True
+        elif raw_argv is None and cli_dict:
+            # S5-01 / ZC-230: When raw_argv is None, preserve explicit dictionary or
+            # Namespace keys passed directly (e.g. in tests or programmatic invocation).
+            explicit_attrs = getattr(cli_args, "_explicit_args", None) if is_cli_namespace else None
+            if explicit_attrs is not None:
+                matched = any(attr in explicit_attrs for attr, _ in _candidate_attrs(cf))
+            else:
+                matched = True
+
+            if matched:
+                cli_val = _cli_tier_value(cf, cli_dict)
+                if cli_val is not _NO_CLI_VALUE:
+                    effective_val = cf.coerce(cli_val)
+                    source = "cli"
+                    is_override = True
 
         records[canon_key] = ProvenanceRecord(
             key=canon_key,

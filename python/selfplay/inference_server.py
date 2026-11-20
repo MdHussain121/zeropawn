@@ -598,14 +598,16 @@ def run_inference_server_process(
                 if any(not 0 <= int(s) < capacity for s in slot_list):
                     logger.warning("Slot indices out of bounds [0, %s); ignoring", capacity)
                     continue
+                arr_time = time.monotonic()
                 if not pending_requests:
-                    first_arrival_time = time.monotonic()
+                    first_arrival_time = arr_time
                 pending_requests.append(
                     {
                         "worker_id": worker_id,
                         "slot_indices": slot_list,
                         "req_id": req_id,
                         "unprocessed_slots": list(slot_list),
+                        "arrival_time": arr_time,
                     }
                 )
             except queue.Empty:
@@ -723,7 +725,10 @@ def run_inference_server_process(
                             worker_events[w_id].set()
 
                 pending_requests = [r for r in pending_requests if r["unprocessed_slots"]]
-                first_arrival_time = time.monotonic() if pending_requests else None
+                if not pending_requests:
+                    first_arrival_time = None
+                else:
+                    first_arrival_time = pending_requests[0].get("arrival_time", time.monotonic())
 
     finally:
         for req in pending_requests:

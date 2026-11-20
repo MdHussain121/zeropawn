@@ -39,6 +39,9 @@ from python.selfplay.inference_server import InferenceServer
 from python.selfplay.worker import SelfPlayWorker, GameSummary, SavedPosition
 
 
+DEFAULT_MIN_BATCH_SIZE = 16
+
+
 def get_system_memory() -> Dict[str, float]:
     mem = psutil.virtual_memory()
     free_ram_gb = mem.available / (1024.0**3)
@@ -55,6 +58,7 @@ def run_single_concurrency_bench(
     concurrency: int,
     warmup_sec: float = 120.0,
     counted_sec: float = 300.0,
+    min_batch_size: int = DEFAULT_MIN_BATCH_SIZE,
 ) -> Dict[str, Any]:
     # Check free RAM safety floor before starting
     initial_mem = get_system_memory()
@@ -71,7 +75,7 @@ def run_single_concurrency_bench(
     server = InferenceServer(
         checkpoint_path="models/checkpoints_scaled/best_model.pt",
         device="cuda" if torch.cuda.is_available() else "cpu",
-        min_batch_size=min(48, concurrency * 2),
+        min_batch_size=min_batch_size,
         max_batch_size=128,
         max_wait_ms=1.5,
         use_bfloat16=True,
@@ -305,6 +309,7 @@ def run_single_concurrency_bench(
         "fill_rate": fill_rate,
         "timeout_flush_pct": timeout_flush_pct,
         "total_flushes": total_flushes,
+        "min_batch_size": server.min_batch_size,
         "initial_free_ram_gb": initial_free_ram,
         "min_free_ram_gb": min_free_ram,
         "max_ram_drop_gb": max_ram_drop,
@@ -349,6 +354,12 @@ def main():
         default=[6, 8, 12, 16, 24],
         help="Concurrencies to sweep",
     )
+    parser.add_argument(
+        "--min-batch-size",
+        type=int,
+        default=DEFAULT_MIN_BATCH_SIZE,
+        help=f"Fixed min batch size held constant across thread sweep (default: {DEFAULT_MIN_BATCH_SIZE})",
+    )
     args = parser.parse_args()
 
     results = []
@@ -357,6 +368,7 @@ def main():
             concurrency=c,
             warmup_sec=args.warmup,
             counted_sec=args.counted,
+            min_batch_size=args.min_batch_size,
         )
         results.append(res)
         # Save to CSV immediately
@@ -370,6 +382,7 @@ def main():
                 f,
                 fieldnames=[
                     "concurrency",
+                    "min_batch_size",
                     "aborted",
                     "counted_sec",
                     "sims_per_sec",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+from pathlib import Path
 import time
 
 from rich import box
@@ -37,6 +38,12 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     # 1. Dry run
     p_dry = sub.add_parser(
         "dry-run", help="Generate detailed dry-run manifest and report (non-destructive)."
+    )
+    p_dry.add_argument(
+        "--write-report",
+        action="store_true",
+        default=False,
+        help="Write dry-run reports to reports/ directory (default: False).",
     )
     p_dry.set_defaults(func=run_dry_run)
 
@@ -113,6 +120,12 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         default=1,
         help="Keep newest N TensorBoard event files per log dir (default: 1).",
     )
+    parser.add_argument(
+        "--write-report",
+        action="store_true",
+        default=False,
+        help="Write dry-run reports to reports/ directory (default: False).",
+    )
     parser.set_defaults(func=run_cleanup_default)
 
 
@@ -130,7 +143,10 @@ def run_dry_run(args: argparse.Namespace) -> int:
         return 1
 
     manifest = mgr.generate_dry_run_manifest()
-    md_path, json_path = mgr.write_dry_run_reports(manifest)
+    md_path: Path | None = None
+    json_path: Path | None = None
+    if getattr(args, "write_report", False):
+        md_path, json_path = mgr.write_dry_run_reports(manifest)
 
     # Render summary table in Rich
     table = Table(
@@ -170,8 +186,11 @@ def run_dry_run(args: argparse.Namespace) -> int:
         "Supervised Warm-Start Model:",
         f"VERIFIED PROTECTED (SHA256: {manifest.baseline_model_hash[:16]}...)",
     )
-    summary_panel.add_row("Detailed Markdown Report:", str(md_path))
-    summary_panel.add_row("Machine-Readable JSON:", str(json_path))
+    if md_path and json_path:
+        summary_panel.add_row("Detailed Markdown Report:", str(md_path))
+        summary_panel.add_row("Machine-Readable JSON:", str(json_path))
+    else:
+        summary_panel.add_row("Reports:", "Skipped (dry-run does not write files)")
     summary_panel.add_row("Active Workspace Freed:", manifest.total_candidates_formatted)
     summary_panel.add_row(
         "Physical Disk Space Reclaimed:", "0 B (Same-filesystem atomic move to quarantine)"

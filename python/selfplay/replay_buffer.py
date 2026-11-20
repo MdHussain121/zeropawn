@@ -95,6 +95,37 @@ SCHEMA_VERSION = 2
 # eligibility semantics (audit SR-05).
 STALENESS_WINDOW = 20
 
+# Endgame piece count threshold for staleness eviction exclusion (ZC-196)
+ENDGAME_MAX_PIECES = 6
+
+
+def is_endgame_planes(
+    planes: Union[np.ndarray, torch.Tensor],
+    max_pieces: int = ENDGAME_MAX_PIECES,
+) -> Union[np.ndarray, torch.Tensor, bool]:
+    """Identify endgame positions (<= max_pieces remaining on board) (ZC-196)."""
+    if planes.ndim == 3:
+        if planes.shape[0] < 12:
+            return False if isinstance(planes, np.ndarray) else torch.tensor(False, device=planes.device)
+        if isinstance(planes, torch.Tensor):
+            s = planes[:12].sum()
+            return bool(((s >= 2) & (s <= max_pieces)).item())
+        s = np.sum(planes[:12])
+        return bool(s >= 2 and s <= max_pieces)
+
+    if planes.shape[1] < 12:
+        if isinstance(planes, torch.Tensor):
+            return torch.zeros(planes.shape[0], dtype=torch.bool, device=planes.device)
+        return np.zeros(planes.shape[0], dtype=np.bool_)
+
+    if isinstance(planes, torch.Tensor):
+        piece_counts = planes[:, :12].sum(dim=(1, 2, 3))
+        return (piece_counts >= 2) & (piece_counts <= max_pieces)
+    else:
+        piece_counts = np.sum(planes[:, :12], axis=(1, 2, 3))
+        return (piece_counts >= 2) & (piece_counts <= max_pieces)
+
+
 # Tolerance for "the visit vector is a normalized distribution, not raw counts"
 # (audit SR-15). Stored rows are empirically exact (sum == 1.000000).
 POLICY_SUM_TOLERANCE = 1e-3
@@ -292,6 +323,7 @@ class GpuResidentReplayCache:
         width: int = 8,
         num_actions: int = NUM_ACTIONS,
         device: Optional[Union[str, torch.device]] = None,
+        generator: Optional[torch.Generator] = None,
     ) -> None:
         self.capacity = capacity
         self.in_channels = in_channels
@@ -301,6 +333,7 @@ class GpuResidentReplayCache:
         self.device = torch.device(
             device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
         )
+        self.generator = generator if generator is not None else torch.Generator(device="cpu")
 
         self._write_head = 0
         self.size = 0
@@ -343,6 +376,12 @@ class GpuResidentReplayCache:
         self.gpu_game_ids = torch.zeros(
             (self.capacity,),
             dtype=torch.int64,
+            device=self.device,
+        )
+        # Low-frequency endgame indicator to prevent starvation under staleness window (ZC-196)
+        self.gpu_is_endgame = torch.zeros(
+            (self.capacity,),
+            dtype=torch.bool,
             device=self.device,
         )
         # Rows more than the staleness window behind the freshest row, or of
@@ -430,6 +469,8 @@ class GpuResidentReplayCache:
                 else torch.full((n,), NO_GAME_ID, dtype=torch.int64, device=self.device)
             )
 
+        is_eg_t = is_endgame_planes(p_t)
+
         if n >= self.capacity:
             # Audit RL-12: the full-overwrite fast path mutates the ring
             # counters and every cache tensor, so it must hold the same lock
@@ -443,6 +484,7 @@ class GpuResidentReplayCache:
                 self.gpu_full_search.copy_(f_t[-self.capacity :])
                 self.gpu_versions.copy_(ver_t[-self.capacity :])
                 self.gpu_game_ids.copy_(gid_t[-self.capacity :])
+                self.gpu_is_endgame.copy_(is_eg_t[-self.capacity :])
                 self.write_head = 0
                 self.size = self.capacity
                 self.total_added += n
@@ -458,6 +500,7 @@ class GpuResidentReplayCache:
                 self.gpu_full_search[start:end].copy_(f_t)
                 self.gpu_versions[start:end].copy_(ver_t)
                 self.gpu_game_ids[start:end].copy_(gid_t)
+                self.gpu_is_endgame[start:end].copy_(is_eg_t)
             else:
                 part1 = self.capacity - start
                 part2 = n - part1
@@ -467,6 +510,7 @@ class GpuResidentReplayCache:
                 self.gpu_full_search[start : self.capacity].copy_(f_t[:part1])
                 self.gpu_versions[start : self.capacity].copy_(ver_t[:part1])
                 self.gpu_game_ids[start : self.capacity].copy_(gid_t[:part1])
+                self.gpu_is_endgame[start : self.capacity].copy_(is_eg_t[:part1])
 
                 self.gpu_planes[:part2].copy_(p_t[part1:])
                 self.gpu_visits[:part2].copy_(v_t[part1:])
@@ -474,6 +518,7 @@ class GpuResidentReplayCache:
                 self.gpu_full_search[:part2].copy_(f_t[part1:])
                 self.gpu_versions[:part2].copy_(ver_t[part1:])
                 self.gpu_game_ids[:part2].copy_(gid_t[part1:])
+                self.gpu_is_endgame[:part2].copy_(is_eg_t[part1:])
 
             self.write_head = (start + n) % self.capacity
             self.size = min(self.capacity, self.size + n)
@@ -484,12 +529,11 @@ class GpuResidentReplayCache:
 
         Staleness filter (always armed, identical to the ring path): exclude
         rows more than ``STALENESS_WINDOW`` weight pushes behind the freshest
-        row and rows of unknown provenance (version < 0). For a fresh monotonic
-        run this is a no-op — it only bites restored/stale/unknown rows. If too
-        few fresh rows exist the sampler falls back to sampling every row
-        (documented; counted in ``staleness_fallback_count``) rather than
-        returning fewer rows than requested. Sampling is uniform with
-        replacement. ``game_ids`` travels with every returned row (SR-13).
+        row and rows of unknown provenance (version < 0). Rare endgame positions
+        are excluded from eviction (ZC-196). If too few fresh rows exist the sampler
+        falls back to sampling every row (documented; counted in ``staleness_fallback_count``)
+        rather than returning fewer rows than requested. Standardizes on dedicated
+        torch.Generator (ZC-243).
         """
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
@@ -498,18 +542,23 @@ class GpuResidentReplayCache:
                 raise ValueError("GPU cache is empty.")
             cur_versions = self.gpu_versions[: self.size]
             max_ver = int(cur_versions.max().item()) if self.size > 0 else 0
-            valid_mask = (cur_versions >= (max_ver - self.STALENESS_WINDOW)) & (cur_versions >= 0)
+            is_eg = self.gpu_is_endgame[: self.size]
+            valid_mask = ((cur_versions >= (max_ver - self.STALENESS_WINDOW)) | is_eg) & (cur_versions >= 0)
             valid_count = int(valid_mask.sum().item())
             if valid_count >= batch_size:
                 valid_indices = torch.nonzero(valid_mask, as_tuple=True)[0]
-                rand_sub = torch.randint(0, len(valid_indices), (batch_size,), device=self.device)
+                rand_sub = torch.randint(
+                    0, len(valid_indices), (batch_size,), generator=self.generator
+                ).to(self.device)
                 indices = valid_indices[rand_sub]
             else:
                 # Not enough known-fresh rows (e.g. a cache restored without
                 # version info): fall back to sampling everything, but never
                 # pretend unknown rows were fresh.
                 self.staleness_fallback_count += 1
-                indices = torch.randint(0, self.size, (batch_size,), device=self.device)
+                indices = torch.randint(
+                    0, self.size, (batch_size,), generator=self.generator
+                ).to(self.device)
             out = {
                 "planes": self.gpu_planes[indices].clone(),
                 "visits": self.gpu_visits[indices].clone(),
@@ -518,6 +567,18 @@ class GpuResidentReplayCache:
                 "game_ids": self.gpu_game_ids[indices].clone(),
             }
         return out
+
+    def get_rng_state(self) -> Dict[str, Any]:
+        """Return standardized RNG state of the dedicated torch.Generator (ZC-197, ZC-243)."""
+        return {"generator_state": self.generator.get_state().numpy().tobytes().hex()}
+
+    def set_rng_state(self, state: Union[Dict[str, Any], torch.Tensor]) -> None:
+        """Restore standardized RNG state of the dedicated torch.Generator (ZC-197, ZC-243)."""
+        if isinstance(state, dict) and "generator_state" in state:
+            raw = bytes.fromhex(state["generator_state"])
+            self.generator.set_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()))
+        elif isinstance(state, torch.Tensor):
+            self.generator.set_state(state)
 
     def get_by_indices(self, indices: Union[np.ndarray, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Retrieve rows directly from GPU cache by index under lock.
@@ -541,7 +602,7 @@ class GpuResidentReplayCache:
         return self.size
 
     def close(self) -> None:
-        for attr in ("gpu_planes", "gpu_visits", "gpu_outcomes", "gpu_full_search", "gpu_versions"):
+        for attr in ("gpu_planes", "gpu_visits", "gpu_outcomes", "gpu_full_search", "gpu_versions", "gpu_is_endgame"):
             t = getattr(self, attr, None)
             if isinstance(t, torch.Tensor):
                 setattr(self, attr, None)
@@ -720,6 +781,8 @@ class ReplayBuffer:
         allow_uncertified_data: bool = False,
         selfplay_sampling_policy: str = "ring_uniform",
         cache_rng_seed: Optional[int] = None,
+        generator: Optional[torch.Generator] = None,
+        seed: Optional[int] = None,
     ) -> None:
         self.buffer_dir = Path(buffer_dir)
         self.buffer_dir.mkdir(parents=True, exist_ok=True)
@@ -747,6 +810,16 @@ class ReplayBuffer:
         self.gpu_device: Optional[torch.device] = (
             torch.device(gpu_device) if gpu_device is not None else None
         )
+
+        if generator is not None:
+            self.generator = generator
+        elif seed is not None:
+            self.generator = torch.Generator(device="cpu").manual_seed(int(seed))
+        elif cache_rng_seed is not None:
+            self.generator = torch.Generator(device="cpu").manual_seed(int(cache_rng_seed))
+        else:
+            self.generator = torch.Generator(device="cpu")
+        self._is_endgame = np.zeros(self.capacity, dtype=np.bool_)
 
         if selfplay_sampling_policy not in ("ring_uniform", "cache_uniform"):
             raise ValueError(
@@ -868,7 +941,17 @@ class ReplayBuffer:
 
         if self.in_memory:
             # Check host RAM headroom before allocating full ring buffer in RAM
-            needed_bytes = self.capacity * 23573
+            # ZC-170: Calculate sample byte size dynamically from game shape
+            # (planes float32 + visits float32 + outcome int64 + full_search bool + version int32 + game_id uint64)
+            sample_bytes = (
+                (self.in_channels * self.height * self.width * 4)
+                + (self.num_actions * 4)
+                + 8  # outcomes (int64)
+                + 1  # full_search (bool)
+                + 4  # versions (int32)
+                + 8  # game_ids (uint64)
+            )
+            needed_bytes = self.capacity * sample_bytes
             try:
                 available_ram = psutil.virtual_memory().available
             except Exception:
@@ -940,6 +1023,9 @@ class ReplayBuffer:
                 mode="r+",
                 shape=(self.capacity,),
             )
+
+        if self.size > 0:
+            self._is_endgame[: self.size] = is_endgame_planes(self.planes[: self.size])
 
         # Human dataset initialization if provided
         self.human_dataset = None
@@ -1395,7 +1481,30 @@ class ReplayBuffer:
             "size": int(self.size),
             "write_head": int(self.write_head),
             "total_added": int(self.total_added),
+            "rng_state": self.get_rng_state(),
         }
+
+    def get_rng_state(self) -> Dict[str, Any]:
+        """Return standardized RNG state of the dedicated torch.Generator (ZC-197, ZC-243)."""
+        state = {"generator_state": self.generator.get_state().numpy().tobytes().hex()}
+        if self.gpu_cache is not None:
+            state["gpu_cache_rng"] = self.gpu_cache.get_rng_state()
+        return state
+
+    def set_rng_state(self, state: Union[Dict[str, Any], torch.Tensor]) -> None:
+        """Restore standardized RNG state of the dedicated torch.Generator (ZC-197, ZC-243)."""
+        if isinstance(state, dict):
+            if "rng_state" in state and isinstance(state["rng_state"], dict):
+                state = state["rng_state"]
+            if "generator_state" in state:
+                raw = bytes.fromhex(state["generator_state"])
+                self.generator.set_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()))
+            if self.gpu_cache is not None and "gpu_cache_rng" in state:
+                self.gpu_cache.set_rng_state(state["gpu_cache_rng"])
+        elif isinstance(state, torch.Tensor):
+            self.generator.set_state(state)
+            if self.gpu_cache is not None:
+                self.gpu_cache.set_rng_state(state)
 
     @property
     def gpu_cache_coverage(self) -> float:
@@ -1495,6 +1604,16 @@ class ReplayBuffer:
                     "ahead",
                     f"live buffer contains the checkpoint state plus {appended} appended record(s) "
                     f"(size {snap_size}->{live[0]}, head {snap_head}->{live[1]})",
+                )
+            # ZC-195: Oversized flush truncation consistency check.
+            # When flushes totaling >= capacity occur with oversized flush truncation,
+            # exactly `capacity` records were retained in the buffer (SR-11 keeps total_added
+            # counting all offered), completely cycling the buffer past the snapshot.
+            if appended >= self.capacity and live[0] == self.capacity:
+                return (
+                    "ahead",
+                    f"live buffer contains the checkpoint state plus {appended} appended record(s) "
+                    f"(oversized flush wrapped to head {live[1]}, size {snap_size}->{live[0]})",
                 )
         return (
             "mismatch",
@@ -1652,6 +1771,8 @@ class ReplayBuffer:
                     except (AttributeError, ValueError, OSError):
                         logger.debug("memmap close failed for %s", key, exc_info=True)
                     del m
+        if self.size > 0:
+            self._is_endgame[: self.size] = is_endgame_planes(self.planes[: self.size])
 
     def flush_to_disk(self) -> None:
         """Persist buffer state and arrays to disk files."""
@@ -1734,6 +1855,7 @@ class ReplayBuffer:
             width=self.width,
             num_actions=self.num_actions,
             device=dev,
+            generator=self.generator,
         )
 
         # Pre-populate GPU cache with recent positions from buffer if available.
@@ -2204,6 +2326,7 @@ class ReplayBuffer:
             self.full_search[idx] = pos.is_full_search
             self.versions[idx] = pos.model_version
             self.game_ids[idx] = pos.game_id
+            self._is_endgame[idx] = bool(is_endgame_planes(pos.planes))
 
             self.write_head = (self.write_head + 1) % self.capacity
             self.size = min(self.capacity, self.size + 1)
@@ -2304,6 +2427,7 @@ class ReplayBuffer:
             versions_arr = versions_arr[-self.capacity :]
             game_ids_arr = game_ids_arr[-self.capacity :]
         n = len(positions)
+        is_eg = np.asarray(is_endgame_planes(planes_arr), dtype=np.bool_)
 
         with self._lock:
             # Handle potential ring buffer wrap-around
@@ -2316,6 +2440,7 @@ class ReplayBuffer:
                 self.full_search[start:end] = full_search_arr
                 self.versions[start:end] = versions_arr
                 self.game_ids[start:end] = game_ids_arr
+                self._is_endgame[start:end] = is_eg
             else:
                 # Split into two slices: head to end, then 0 to remainder
                 part1 = self.capacity - start
@@ -2327,6 +2452,7 @@ class ReplayBuffer:
                 self.full_search[start : self.capacity] = full_search_arr[:part1]
                 self.versions[start : self.capacity] = versions_arr[:part1]
                 self.game_ids[start : self.capacity] = game_ids_arr[:part1]
+                self._is_endgame[start : self.capacity] = is_eg[:part1]
 
                 self.planes[:part2] = planes_arr[part1:]
                 self.visits[:part2] = visits_arr[part1:]
@@ -2334,6 +2460,7 @@ class ReplayBuffer:
                 self.full_search[:part2] = full_search_arr[part1:]
                 self.versions[:part2] = versions_arr[part1:]
                 self.game_ids[:part2] = game_ids_arr[part1:]
+                self._is_endgame[:part2] = is_eg[part1:]
 
             self.write_head = (start + n) % self.capacity
             self.size = min(self.capacity, self.size + n)
@@ -2384,11 +2511,13 @@ class ReplayBuffer:
             raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
         valid_versions = versions_slice[versions_slice >= 0]
         max_ver = int(valid_versions.max()) if valid_versions.size > 0 else int(versions_slice.max())
+        is_eg = self._is_endgame[: self.size]
         eligible = np.nonzero(
-            (versions_slice >= (max_ver - STALENESS_WINDOW)) & (versions_slice >= 0)
+            ((versions_slice >= (max_ver - STALENESS_WINDOW)) | is_eg) & (versions_slice >= 0)
         )[0]
         if eligible.size >= n:
-            return eligible[np.random.randint(0, eligible.size, size=n)]
+            sub = torch.randint(0, eligible.size, (n,), generator=self.generator).numpy()
+            return eligible[sub]
         if eligible.size < versions_slice.size:
             self.staleness_fallback_count += 1
             now = time.monotonic()
@@ -2401,7 +2530,7 @@ class ReplayBuffer:
                     int(versions_slice.size),
                     STALENESS_WINDOW,
                 )
-        return np.random.randint(0, self.size, size=n)
+        return torch.randint(0, self.size, (n,), generator=self.generator).numpy()
 
     def _selfplay_source_split(self, num_selfplay: int) -> Tuple[int, int, float]:
         """Split a self-play request between GPU cache and ring (audit SR-06).
@@ -2524,18 +2653,22 @@ class ReplayBuffer:
         if num_human > 0 and self.human_dataset is not None:
             if getattr(self, "_human_cache_size", 0) > 0 and self._human_gpu_planes is not None:
                 h_dev = self._human_gpu_planes.device
-                h_indices = torch.randint(0, self._human_cache_size, (num_human,), device=h_dev)
+                h_indices = torch.randint(
+                    0, self._human_cache_size, (num_human,), generator=self.generator
+                ).to(h_dev)
                 h_planes = self._human_gpu_planes[h_indices].cpu().numpy()
                 h_moves = self._human_gpu_moves[h_indices].cpu().numpy()
                 h_outcomes = self._human_gpu_outcomes[h_indices].cpu().numpy()
             elif getattr(self, "_human_cache_size", 0) > 0 and self._human_cache_planes is not None:
-                h_indices = np.random.randint(0, self._human_cache_size, size=num_human)
+                h_indices = torch.randint(
+                    0, self._human_cache_size, (num_human,), generator=self.generator
+                ).numpy()
                 h_planes = self._human_cache_planes[h_indices]
                 h_moves = self._human_cache_moves[h_indices]
                 h_outcomes = self._human_cache_outcomes[h_indices]
             else:
                 human_len = len(self.human_dataset)
-                h_indices = np.random.randint(0, human_len, size=num_human)
+                h_indices = torch.randint(0, human_len, (num_human,), generator=self.generator).numpy()
                 h_planes = np.array(self.human_dataset.planes[h_indices], dtype=np.float32)
                 h_moves = np.array(self.human_dataset.moves[h_indices], dtype=np.int64)
                 h_outcomes = np.array(self.human_dataset.outcomes[h_indices], dtype=np.int64)
@@ -2567,13 +2700,15 @@ class ReplayBuffer:
             if self._tactical_gpu_planes is not None:
                 t_dev = self._tactical_gpu_planes.device
                 t_indices = torch.randint(
-                    0, self._tactical_cache_size, (num_tactical,), device=t_dev
-                )
+                    0, self._tactical_cache_size, (num_tactical,), generator=self.generator
+                ).to(t_dev)
                 t_planes = self._tactical_gpu_planes[t_indices].cpu().numpy()
                 t_moves = self._tactical_gpu_moves[t_indices].cpu().numpy()
                 t_outcomes = self._tactical_gpu_outcomes[t_indices].cpu().numpy()
             elif self._tactical_cache_planes is not None:
-                t_indices = np.random.randint(0, self._tactical_cache_size, size=num_tactical)
+                t_indices = torch.randint(
+                    0, self._tactical_cache_size, (num_tactical,), generator=self.generator
+                ).numpy()
                 t_planes = self._tactical_cache_planes[t_indices]
                 t_moves = self._tactical_cache_moves[t_indices]
                 t_outcomes = self._tactical_cache_outcomes[t_indices]
@@ -2626,7 +2761,7 @@ class ReplayBuffer:
 
         # Shuffle mini-batch to interleave human, tactical, and self-play samples
         # (audit RL-40: over the ASSEMBLED length — never index past it).
-        perm = np.random.permutation(len(planes))
+        perm = torch.randperm(len(planes), generator=self.generator).numpy()
         batch = {
             "planes": planes[perm],
             "visits": visits[perm],
@@ -2834,7 +2969,9 @@ class ReplayBuffer:
                 and self._human_gpu_planes is not None
                 and self._human_gpu_planes.device == dev
             ):
-                h_indices = torch.randint(0, self._human_cache_size, (num_human,), device=dev)
+                h_indices = torch.randint(
+                    0, self._human_cache_size, (num_human,), generator=self.generator
+                ).to(dev)
                 h_planes = self._human_gpu_planes[h_indices]
                 h_moves = self._human_gpu_moves[h_indices]
                 h_outcomes = self._human_gpu_outcomes[h_indices]
@@ -2861,7 +2998,9 @@ class ReplayBuffer:
                     getattr(self, "_human_cache_size", 0) > 0
                     and self._human_cache_planes is not None
                 ):
-                    h_indices = np.random.randint(0, self._human_cache_size, size=num_human)
+                    h_indices = torch.randint(
+                        0, self._human_cache_size, (num_human,), generator=self.generator
+                    ).numpy()
                     h_planes_np = self._human_cache_planes[h_indices]
                     h_moves_np = self._human_cache_moves[h_indices]
                     h_outcomes_np = self._human_cache_outcomes[h_indices]
@@ -2872,24 +3011,16 @@ class ReplayBuffer:
                         0,
                         self._human_cache_size,
                         (num_human,),
-                        device=self._human_gpu_planes.device,
-                    )
+                        generator=self.generator,
+                    ).to(self._human_gpu_planes.device)
                     h_planes_np = self._human_gpu_planes[h_indices].cpu().numpy()
                     h_moves_np = self._human_gpu_moves[h_indices].cpu().numpy()
                     h_outcomes_np = self._human_gpu_outcomes[h_indices].cpu().numpy()
                 else:
-                    # Audit RL-10: draw the human contribution uniformly from
-                    # the whole dataset, exactly like every other human path
-                    # (GPU cache, CPU cache, numpy sampler). Outcome-255 rows
-                    # are consumed as policy-only supervision and masked out
-                    # of the WDL loss by ignore_index=255; filtering them on
-                    # this path alone made the disk fallback disagree with
-                    # the cache paths, and its empty/partial-result branch
-                    # could shrink or crash the batch (audit RL-40). Value
-                    # supervision accounting is reported by the trainer from
-                    # the batch's outcome/game-id provenance instead.
                     human_len = len(self.human_dataset)
-                    h_indices = np.random.randint(0, human_len, size=num_human)
+                    h_indices = torch.randint(
+                        0, human_len, (num_human,), generator=self.generator
+                    ).numpy()
                     h_planes_np = np.array(self.human_dataset.planes[h_indices], dtype=np.float32)
                     h_moves_np = np.array(self.human_dataset.moves[h_indices], dtype=np.int64)
                     h_outcomes_np = np.array(self.human_dataset.outcomes[h_indices], dtype=np.int64)
@@ -2925,7 +3056,9 @@ class ReplayBuffer:
         # 3. Sample from tactical pool
         if num_tactical > 0 and getattr(self, "_tactical_cache_size", 0) > 0:
             if self._tactical_gpu_planes is not None and self._tactical_gpu_planes.device == dev:
-                t_indices = torch.randint(0, self._tactical_cache_size, (num_tactical,), device=dev)
+                t_indices = torch.randint(
+                    0, self._tactical_cache_size, (num_tactical,), generator=self.generator
+                ).to(dev)
                 t_planes = self._tactical_gpu_planes[t_indices]
                 t_moves = self._tactical_gpu_moves[t_indices]
                 t_outcomes = self._tactical_gpu_outcomes[t_indices]
@@ -2949,7 +3082,9 @@ class ReplayBuffer:
                 )
             else:
                 if self._tactical_cache_planes is not None:
-                    t_indices = np.random.randint(0, self._tactical_cache_size, size=num_tactical)
+                    t_indices = torch.randint(
+                        0, self._tactical_cache_size, (num_tactical,), generator=self.generator
+                    ).numpy()
                     t_planes_np = self._tactical_cache_planes[t_indices]
                     t_moves_np = self._tactical_cache_moves[t_indices]
                     t_outcomes_np = self._tactical_cache_outcomes[t_indices]
@@ -2958,8 +3093,8 @@ class ReplayBuffer:
                         0,
                         self._tactical_cache_size,
                         (num_tactical,),
-                        device=self._tactical_gpu_planes.device,
-                    )
+                        generator=self.generator,
+                    ).to(self._tactical_gpu_planes.device)
                     t_planes_np = self._tactical_gpu_planes[t_indices].cpu().numpy()
                     t_moves_np = self._tactical_gpu_moves[t_indices].cpu().numpy()
                     t_outcomes_np = self._tactical_gpu_outcomes[t_indices].cpu().numpy()
@@ -3022,7 +3157,7 @@ class ReplayBuffer:
             # requested source now delivers exactly its requested rows, but
             # the permutation must never index past the assembled batch even
             # if a source under-delivers (the historical stale-tactical crash).
-            perm = torch.randperm(planes.shape[0], device=dev)
+            perm = torch.randperm(planes.shape[0], generator=self.generator).to(dev)
             planes = planes[perm]
             visits = visits[perm]
             outcomes = outcomes[perm]

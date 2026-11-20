@@ -1,7 +1,7 @@
 """Quarantine, safe transactional cleanup, and recovery infrastructure for ZeroPawn.
 
 Invariants and Protections:
-- Protected supervised baseline (models/checkpoints_scaled/best_model.pt) is NEVER touched.
+- Protected supervised baseline (models/checkpoints_baseline_20261031/best_model.pt) is NEVER touched.
 - Preserved datasets (data/dataset*, data/*.pgn, data/puzzles, data/openings, data/syzygy) are NEVER touched.
 - Production presets (configs/presets.json), C++ build artifacts, cpp source tree, Git history,
   and user notes are NEVER touched.
@@ -28,10 +28,12 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-# SHA-256 of the certified supervised baseline checkpoint (models/manifest.json,
-# "active_baseline", certified 2026-10-22).
-EXPECTED_BASELINE_HASH_PREFIX = "79a72ef7"
-FULL_BASELINE_SHA256 = "79a72ef746f4bfda2555fe7d0ec04970be7ccd4a39e282e16a05594ed15bc36b"
+# SHA-256 of the certified supervised baseline checkpoint (docs/checkpoint_registry.json,
+# "ckpt-10-supervised_baseline_20261031").
+EXPECTED_BASELINE_HASH_PREFIX = "01cead16"
+FULL_BASELINE_SHA256 = "01cead16a445f5a228e78ec85da6f1e68bcf1e6de15c1f3219edda3b544b74ef"
+LEGACY_BASELINE_HASH_PREFIX = "79a72ef7"
+LEGACY_BASELINE_SHA256 = "79a72ef746f4bfda2555fe7d0ec04970be7ccd4a39e282e16a05594ed15bc36b"
 
 
 def compute_file_sha256(path: Path, max_bytes: Optional[int] = None) -> str:
@@ -106,6 +108,7 @@ class QuarantineManager:
 
     PROTECTED_REL_PATHS: Set[str] = {
         "models/checkpoints_scaled/best_model.pt",
+        "models/checkpoints_baseline_20261031/best_model.pt",
         "models/checkpoints_rl/live_weights.pt",
         "models/checkpoints_rl/live_weights.pt.tmp",
         "models/checkpoints_rl/best_eval.pt",
@@ -171,8 +174,10 @@ class QuarantineManager:
         self.quarantine_dir = self.repo_root / "quarantine"
         self.lock_file = self.quarantine_dir / ".cleanup.lock"
         self.baseline_checkpoint = (
-            self.repo_root / "models" / "checkpoints_scaled" / "best_model.pt"
+            self.repo_root / "models" / "checkpoints_baseline_20261031" / "best_model.pt"
         )
+        self.expected_baseline_sha256 = FULL_BASELINE_SHA256
+        self.expected_baseline_prefix = EXPECTED_BASELINE_HASH_PREFIX
         self.registered_checkpoints: Set[str] = set()
         self.disqualified_hashes: Set[str] = set()
         try:
@@ -186,6 +191,15 @@ class QuarantineManager:
                     sha = ckpt.get("sha256")
                     if sha:
                         self.disqualified_hashes.add(str(sha).lower())
+                if ckpt.get("designated_warm_start"):
+                    p = ckpt.get("path") or ckpt.get("file")
+                    if p:
+                        self.baseline_checkpoint = (
+                            self.repo_root / p if not Path(p).is_absolute() else Path(p)
+                        )
+                    if ckpt.get("sha256"):
+                        self.expected_baseline_sha256 = str(ckpt["sha256"]).lower()
+                        self.expected_baseline_prefix = self.expected_baseline_sha256[:8]
         except Exception as exc:
             logger.debug("QuarantineManager: could not load checkpoint registry: %s", exc)
 
@@ -271,24 +285,29 @@ class QuarantineManager:
                 return True, f"Protected directory tree: {prefix}"
 
         # Never touch the baseline model even if accessed via symlink or alternate path
-        if p == self.baseline_checkpoint.resolve():
-            return True, "Supervised warm-start baseline (models/checkpoints_scaled/best_model.pt)"
+        if self.baseline_checkpoint and p == self.baseline_checkpoint.resolve():
+            return True, f"Supervised warm-start baseline ({self.baseline_checkpoint})"
 
         return False, ""
 
     def verify_baseline_checkpoint(self) -> Tuple[bool, str]:
         """Verify the protected warm-start checkpoint exists and has valid SHA-256."""
         if not self.baseline_checkpoint.is_file():
+            try:
+                rel = self.baseline_checkpoint.relative_to(self.repo_root).as_posix()
+            except ValueError:
+                rel = str(self.baseline_checkpoint)
             return (
                 False,
-                "Protected baseline model (models/checkpoints_scaled/best_model.pt) not found!",
+                f"Protected baseline model ({rel}) not found!",
             )
 
         computed_sha256 = compute_file_sha256(self.baseline_checkpoint)
-        if not computed_sha256.lower().startswith(EXPECTED_BASELINE_HASH_PREFIX):
+        expected_prefix = getattr(self, "expected_baseline_prefix", EXPECTED_BASELINE_HASH_PREFIX)
+        if not computed_sha256.lower().startswith(expected_prefix.lower()):
             return False, (
                 f"Baseline SHA-256 prefix mismatch! Computed: {computed_sha256}, "
-                f"Expected prefix: {EXPECTED_BASELINE_HASH_PREFIX}"
+                f"Expected prefix: {expected_prefix}"
             )
 
         return True, computed_sha256
@@ -628,7 +647,7 @@ class QuarantineManager:
                 "",
                 "The following core assets are strictly preserved and excluded from all cleanup operations:",
                 "",
-                "- `models/checkpoints_scaled/best_model.pt` (Supervised warm-start baseline)",
+                "- `models/checkpoints_baseline_20261031/best_model.pt` (Supervised warm-start baseline)",
                 "- `data/dataset_scaled/`, `data/dataset_elite2500/`, `data/dataset_tactics/` (Preserved datasets)",
                 "- `data/filtered_2200.pgn`, `data/elite_2500.pgn`, `data/puzzles/` (Source games and puzzles)",
                 "- `data/openings/*` (Curated opening book and benchmark suites)",

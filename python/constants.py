@@ -1,4 +1,14 @@
-"""Shared constants for ZeroPawn (mirrors cpp/include/zeropawn/encoder.hpp)."""
+"""Shared constants for ZeroPawn (mirrors cpp/include/zeropawn/encoder.hpp).
+
+Canonical Model I/O & En-Passant Semantics (ZC-166):
+    ZeroPawn strictly enforces canonical `isEpSquareValid` semantics across all surfaces:
+    The en-passant square exists in `ChessGame.get_fen()`, the Zobrist hash
+    (`ChessGame.get_hash()`), and encoder plane 16 if and only if an en-passant capture
+    is fully legal for the side to move (`isEpSquareValid`).
+    Phantom en-passant squares (where a pawn advanced two squares but no enemy pawn
+    can legally capture en-passant) are never hashed, never written to FEN, and never
+    encoded into plane 16. This matches python-chess's default `en_passant="legal"` convention.
+"""
 
 NUM_PLANES: int = 19
 BOARD_SIZE: int = 8

@@ -10,11 +10,15 @@ Provides three explicit output modes:
 
 from __future__ import annotations
 
+import collections
 import contextvars
 import enum
+import os
+import subprocess
 import sys
 import threading
-from typing import Any, Dict, Optional
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 from rich import box
 from rich.console import Console
@@ -400,3 +404,179 @@ def set_output_mode(mode: OutputMode | str) -> None:
 def get_output_mode() -> OutputMode:
     """Return current output mode."""
     return OutputContext.get_current().mode
+
+
+def _stream_reader(
+    stream: Any,
+    is_stderr: bool,
+    recent_lines: Deque[Tuple[bool, str]],
+    output_ctx: OutputContext,
+    stop_event: threading.Event,
+    log_fp: Any,
+    log_lock: threading.Lock,
+) -> None:
+    """Read lines from a process stream, write to output context and log file."""
+    try:
+        while not stop_event.is_set():
+            line = stream.readline()
+            if not line:
+                break
+            line = line.rstrip("\r\n")
+            recent_lines.append((is_stderr, line))
+
+            if log_fp:
+                with log_lock:
+                    if not log_fp.closed:
+                        log_fp.write(line + "\n")
+                        log_fp.flush()
+
+            if output_ctx.mode == OutputMode.RICH:
+                if is_stderr:
+                    output_ctx.err_console.print(f"[dim red]{line}[/dim red]")
+                else:
+                    output_ctx.console.print(line)
+            elif output_ctx.mode == OutputMode.PROTOCOL:
+                target = sys.stderr if is_stderr else sys.stdout
+                target.write(line + "\n")
+                target.flush()
+            else:
+                target = sys.stderr if is_stderr else sys.stdout
+                target.write(line + "\n")
+                target.flush()
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+        # Note: log_fp is NOT closed here because it is shared between stdout
+        # and stderr reader threads. The runner joins both threads before closing (ZC-231).
+
+
+class SubprocessOutputBridge:
+    """Manages concurrent stream consumption, live formatting, and process control for child processes."""
+
+    def __init__(
+        self,
+        cmd: Sequence[str],
+        op_name: str = "operation",
+        output_context: Optional[OutputContext] = None,
+        log_path: Optional[str | Path] = None,
+        buffer_lines: int = 50,
+        cwd: Optional[Path | str] = None,
+        env: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.cmd = list(cmd)
+        self.op_name = op_name
+        self.output_ctx = output_context or OutputContext.get_current()
+        self.log_path = Path(log_path) if log_path else None
+        self.buffer_lines = buffer_lines
+        self.cwd = Path(cwd) if cwd else Path.cwd()
+        self.env = env
+        self.recent_lines: Deque[Tuple[bool, str]] = collections.deque(maxlen=buffer_lines)
+        self.stop_event = threading.Event()
+        self._proc: Optional[subprocess.Popen] = None
+        self._exit_code: Optional[int] = None
+        self.stdout_thread: Optional[threading.Thread] = None
+        self.stderr_thread: Optional[threading.Thread] = None
+
+    def get_history(self) -> List[str]:
+        """Return history of recent output lines."""
+        return [line for _, line in self.recent_lines]
+
+    def cancel(self) -> None:
+        """Terminate the subprocess tree."""
+        self.stop_event.set()
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def run(self, timeout: Optional[float] = None) -> int:
+        """Execute the command and stream output concurrently until termination."""
+        run_env = os.environ.copy() if self.env is None else self.env.copy()
+        run_env["PYTHONUNBUFFERED"] = "1"
+        run_env["PYTHONIOENCODING"] = "utf-8"
+        run_env["ZEROPAWN_OUTPUT_MODE"] = self.output_ctx.mode.value
+
+        log_fp = None
+        log_lock = threading.Lock()
+        if self.log_path:
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_fp = open(self.log_path, "a", encoding="utf-8")
+            except Exception:
+                pass
+
+        try:
+            self._proc = subprocess.Popen(
+                self.cmd,
+                cwd=str(self.cwd),
+                env=run_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+
+            self.stdout_thread = threading.Thread(
+                target=_stream_reader,
+                args=(
+                    self._proc.stdout,
+                    False,
+                    self.recent_lines,
+                    self.output_ctx,
+                    self.stop_event,
+                    log_fp,
+                    log_lock,
+                ),
+                daemon=True,
+            )
+            self.stderr_thread = threading.Thread(
+                target=_stream_reader,
+                args=(
+                    self._proc.stderr,
+                    True,
+                    self.recent_lines,
+                    self.output_ctx,
+                    self.stop_event,
+                    log_fp,
+                    log_lock,
+                ),
+                daemon=True,
+            )
+            self.stdout_thread.start()
+            self.stderr_thread.start()
+
+            self._exit_code = self._proc.wait(timeout=timeout)
+            return self._exit_code
+
+        except subprocess.TimeoutExpired:
+            self.cancel()
+            self._exit_code = 124
+            raise
+        except Exception:
+            self.cancel()
+            self._exit_code = 1
+            raise
+        finally:
+            self.stop_event.set()
+            # ZC-231: Join stderr and stdout reader threads before closing log file
+            if self.stdout_thread is not None and self.stdout_thread.is_alive():
+                self.stdout_thread.join(timeout=2.0)
+            if self.stderr_thread is not None and self.stderr_thread.is_alive():
+                self.stderr_thread.join(timeout=2.0)
+            if log_fp:
+                try:
+                    log_fp.close()
+                except Exception:
+                    pass

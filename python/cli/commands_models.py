@@ -11,7 +11,12 @@ import torch
 from rich import box
 from rich.table import Table
 
-from python.cli.common import REPO_ROOT, get_default_checkpoint_path, load_engine_model
+from python.cli.common import (
+    REPO_ROOT,
+    get_default_checkpoint_path,
+    load_engine_model,
+    safe_resolve,
+)
 from python.cli.models import (
     compare_models,
     discover_checkpoints,
@@ -584,9 +589,14 @@ def run_models_download(args: argparse.Namespace) -> int:
 
     # Determine which model targets to process
     if custom_output:
-        # Explicit output file targets a single model
+        # Explicit output file targets a single model (ZC-262: safe_resolve validation)
+        try:
+            dest = safe_resolve(custom_output)
+        except (ValueError, OSError) as e:
+            console.print(f"[bold red]Invalid download destination '{custom_output}': {e}[/bold red]")
+            return 1
         spec = MODEL_CATALOG.get(model_choice if model_choice != "both" else "finetuned")
-        targets = [(spec, Path(custom_output).resolve())]
+        targets = [(spec, dest)]
     elif model_choice == "both":
         targets = [
             (MODEL_CATALOG["finetuned"], MODEL_CATALOG["finetuned"]["dest"]),

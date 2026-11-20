@@ -658,6 +658,7 @@ class MatchRunner:
     """Manages the 100-game match between ChessNet MCTS and Stockfish reference."""
 
     use_book: bool = True
+    opponent_use_book: bool = True
     book_path: Optional[str] = "data/openings/curated_book.json"
     book_policy: str = "weighted_blend"
     book_sha256: Optional[str] = None
@@ -685,6 +686,7 @@ class MatchRunner:
         reuse_tree: bool = False,
         enable_value_adjudication: bool = False,
         cap_policy: str = "exclude",
+        opponent_use_book: Optional[bool] = None,
     ) -> None:
         self.model = model
         self.device = device
@@ -713,6 +715,7 @@ class MatchRunner:
 
         # Opening book support with provenance (Audit F-05)
         self.use_book = use_book
+        self.opponent_use_book = use_book if opponent_use_book is None else bool(opponent_use_book)
         self.book_path = str(book_path) if book_path else None
         self.book_policy = book_policy
         self.book_sha256 = None
@@ -1033,7 +1036,25 @@ class MatchRunner:
                         consecutive_winning = 0
                         consecutive_hopeless = 0
             else:
-                move_uci = ctx.stockfish.get_move(game.get_fen())
+                # Opponent turn: apply identical opening book lookup rules (ZC-215)
+                book_move = None
+                book = getattr(self, "opening_book", None)
+                opp_use_book = getattr(self, "opponent_use_book", getattr(self, "use_book", False))
+                if book is not None and opp_use_book:
+                    try:
+                        import chess
+
+                        py_board = chess.Board(game.get_fen())
+                        book_move = book.get_move(py_board, rng=game_rng)
+                    except Exception:
+                        book_move = None
+
+                if book_move:
+                    move_uci = book_move.uci()
+                    book_moves_count += 1
+                else:
+                    move_uci = ctx.stockfish.get_move(game.get_fen())
+
                 if (
                     getattr(self, "reuse_tree", False)
                     and last_engine_action is not None
@@ -1434,6 +1455,7 @@ class MatchRunner:
                 1 for g in games if g.get("adjudication_reason") == "value_cutoff_loss"
             ),
             "use_book": self.use_book,
+            "opponent_use_book": self.opponent_use_book,
             "book_path": self.book_path,
             "book_sha256": self.book_sha256,
             "book_policy": self.book_policy,

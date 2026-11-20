@@ -138,19 +138,31 @@ class SearchTimeManager:
         self._ewma: dict[ThroughputKey, float] = {}
         self._samples: dict[ThroughputKey, int] = {}
 
-    def record(self, key: ThroughputKey, sims: int, elapsed_sec: float) -> None:
+    def record(
+        self,
+        key: ThroughputKey,
+        sims: int,
+        elapsed_sec: float,
+        evals: Optional[int] = None,
+    ) -> None:
         """Record one completed search (sims simulated in elapsed_sec seconds).
+
+        ZC-225: Count only genuine neural network evaluations (or non-cached expansions)
+        in throughput EWMA. If ``evals`` is provided, it is used as the observation count.
+        Searches where evals <= 0 (e.g. 100% cache hits) are ignored so transposition
+        cache hits do not inflate EWMA throughput up to 20,000 sims/s.
 
         Implausible observations are ignored: sub-millisecond timings are
         measurement noise, and rates beyond ``_MAX_PLAUSIBLE_RATE`` indicate a
         search served entirely from the NN cache (no real inference) — either
         would inflate the estimate and overcommit later clocked moves.
         """
-        if sims <= 0 or elapsed_sec <= 0:
+        count = evals if evals is not None else sims
+        if count <= 0 or elapsed_sec <= 0:
             return
         if elapsed_sec < _MIN_ELAPSED_SEC:
             return
-        rate = sims / elapsed_sec
+        rate = count / elapsed_sec
         if rate > _MAX_PLAUSIBLE_RATE:
             return
         prev = self._ewma.get(key)

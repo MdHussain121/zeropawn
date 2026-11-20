@@ -80,6 +80,8 @@ def load_eco_table() -> list[dict]:
                         board.push(mv)
                 except Exception:
                     continue
+                if not ucis:
+                    continue
                 eco.append({"eco": parts[0], "name": parts[1], "uci": ucis})
         except Exception as e:
             print(f"  ECO fetch failed for {url}: {e}")
@@ -125,7 +127,10 @@ def build_book(
                 break
             games += 1
             board = game.board()
-            for ply, mv in enumerate(game.mainline_moves()):
+            moves = list(game.mainline_moves())
+            if not moves:
+                continue
+            for ply, mv in enumerate(moves):
                 if ply >= book_plies:
                     break
                 tree[_epd(board)][mv.uci()] += 1
@@ -133,10 +138,24 @@ def build_book(
     print(f"Scanned {games:,} elite games -> {len(tree):,} book nodes")
 
     # 2) extract popular lines: DFS from root following edges with
-    #    count >= min_count, most-played first, up to 2 branches per node
-    #    (keeps strong alternatives, drops rare 3rd+ options).
+    #    count >= min_count, weighted by game frequency and mainline depth,
+    #    up to 2 branches per node (keeps strong alternatives, drops rare 3rd+ options).
     lines: list[dict] = []
     seen_epds: set = set()
+
+    def _branch_metric(board: chess.Board, u: str, count: int, depth: int) -> float:
+        """Weight continuation by immediate count and deepest reachable mainline depth (ZC-193)."""
+        b_temp = board.copy()
+        b_temp.push_uci(u)
+        cur_d = depth + 1
+        while cur_d < book_plies:
+            conts = [(mv_u, c) for mv_u, c in tree.get(_epd(b_temp), {}).items() if c >= min_count]
+            if not conts:
+                break
+            best_next = max(conts, key=lambda x: x[1])
+            b_temp.push_uci(best_next[0])
+            cur_d += 1
+        return count * cur_d
 
     def walk(board: chess.Board, ucis: list[str], depth: int) -> None:
         popular = [(u, c) for u, c in tree.get(_epd(board), {}).items() if c >= min_count]
@@ -149,9 +168,9 @@ def build_book(
                 for u in ucis:
                     cnt = tree.get(_epd(b2), {}).get(u, 0)
                     b2.push_uci(u)
-                lines.append({"fen": board.fen(), "uci": list(ucis), "pop": cnt})
+                lines.append({"fen": board.fen(), "uci": list(ucis), "pop": cnt, "plies": len(ucis)})
             return
-        popular.sort(key=lambda x: -x[1])
+        popular.sort(key=lambda x: _branch_metric(board, x[0], x[1], depth), reverse=True)
         # at the ROOT branch into every popular first move (coverage!);
         # deeper nodes take the 2 strongest continuations (mainline + alt)
         branch = popular if depth == 0 else popular[:2]
@@ -163,21 +182,25 @@ def build_book(
     walk(chess.Board(), [], 0)
     print(f"Extracted {len(lines)} raw popular lines")
 
-    # 3) balance across first moves + global cap
+    # 3) balance across first moves + global cap (weighted by game frequency and depth)
     buckets: dict = defaultdict(list)
     for ln in lines:
+        if not ln.get("uci"):
+            continue
         buckets[ln["uci"][0]].append(ln)
     kept: list[dict] = []
     for _first, bucket in buckets.items():
-        bucket.sort(key=lambda ln: -ln["pop"])
+        bucket.sort(key=lambda ln: -(ln["pop"] * ln.get("plies", len(ln["uci"]))))
         kept.extend(bucket[:max_per_first])
-    kept.sort(key=lambda ln: -ln["pop"])
+    kept.sort(key=lambda ln: -(ln["pop"] * ln.get("plies", len(ln["uci"]))))
     kept = kept[:max_lines]
 
     # 4) ECO tags + SAN + legality verification
     eco_table = load_eco_table()
     verified: list[dict] = []
     for ln in kept:
+        if not ln.get("uci"):
+            continue
         try:
             b = chess.Board()
             sans: list[str] = []

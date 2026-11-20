@@ -78,6 +78,11 @@ def build_preset_tokens(
             if a.type == "bool":
                 if val:
                     arg_list.append(a.flag)
+                else:
+                    # Emit --no-<flag> when default=True option is deselected (ZC-228)
+                    flag_name = a.flag.lstrip("-")
+                    neg_flag = f"--{flag_name[3:]}" if flag_name.startswith("no-") else f"--no-{flag_name}"
+                    arg_list.append(neg_flag)
             elif val is not None:
                 arg_list.extend([a.flag, str(val)])
 
@@ -300,6 +305,11 @@ def run_configuration_wizard(
                     elif a.type == "bool":
                         if val:
                             cmd_tokens.append(a.flag)
+                        else:
+                            # Emit --no-<flag> when default=True option is deselected (ZC-228)
+                            flag_name = a.flag.lstrip("-")
+                            neg_flag = f"--{flag_name[3:]}" if flag_name.startswith("no-") else f"--no-{flag_name}"
+                            cmd_tokens.append(neg_flag)
                     elif val is not None:
                         cmd_tokens.extend([a.flag, str(val)])
             if selected_model and op.requires_model != "none":
@@ -485,6 +495,12 @@ def enter_custom_arguments_mode(
 
     updated_params = dict(current_params)
     flag_to_arg: Dict[str, OpArgument] = {a.flag: a for a in op.arguments}
+    neg_to_arg: Dict[str, OpArgument] = {}
+    for a in op.arguments:
+        if a.type == "bool" and a.flag:
+            flag_name = a.flag.lstrip("-")
+            neg_flag = f"--{flag_name[3:]}" if flag_name.startswith("no-") else f"--no-{flag_name}"
+            neg_to_arg[neg_flag] = a
 
     i = 0
     unknown_flags = []
@@ -514,6 +530,10 @@ def enter_custom_arguments_mode(
                     else:
                         console.print(f"[bold red]Flag {token} requires a value.[/bold red]")
                         i += 1
+            elif token in neg_to_arg:
+                arg_def = neg_to_arg[token]
+                updated_params[arg_def.name] = False
+                i += 1
             else:
                 unknown_flags.append(token)
                 i += 1

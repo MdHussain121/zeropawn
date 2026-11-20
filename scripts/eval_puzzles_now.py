@@ -152,10 +152,31 @@ def main() -> None:
     # state_dict, all of which survive the weights_only unpickler; any payload
     # carrying arbitrary pickled objects now fails closed instead of executing.
     ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
-    step = ckpt.get("step", "unknown")
-    num_blocks = ckpt.get("num_blocks", 12)
-    num_filters = ckpt.get("num_filters", 128)
-    state_dict = ckpt.get("model", ckpt.get("state_dict", ckpt))
+    step = ckpt.get("step", "unknown") if isinstance(ckpt, dict) else "unknown"
+
+    state_dict = ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
+
+    # Infer architecture from metadata or weight tensor shapes (ZC-220)
+    num_blocks = ckpt.get("num_blocks") or ckpt.get("arch_blocks") if isinstance(ckpt, dict) else None
+    num_filters = ckpt.get("num_filters") or ckpt.get("arch_filters") if isinstance(ckpt, dict) else None
+
+    if isinstance(state_dict, dict):
+        if num_filters is None:
+            stem = state_dict.get("stem_conv.weight")
+            if stem is not None and hasattr(stem, "shape") and len(stem.shape) > 0:
+                num_filters = int(stem.shape[0])
+        if num_blocks is None:
+            block_ids = set()
+            for key in state_dict:
+                if str(key).startswith("blocks."):
+                    parts = str(key).split(".")
+                    if len(parts) > 1 and parts[1].isdigit():
+                        block_ids.add(int(parts[1]))
+            if block_ids:
+                num_blocks = len(block_ids)
+
+    num_blocks = int(num_blocks or 12)
+    num_filters = int(num_filters or 128)
 
     model = ChessNet(num_blocks=num_blocks, num_filters=num_filters)
     model.load_state_dict(state_dict)

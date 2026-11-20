@@ -21,12 +21,56 @@ Reference mirrors:
 
 from __future__ import annotations
 
+import collections
 import math
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 # Optional per-batch diagnostic trace (populated only when TRACE is not None).
 TRACE: Optional[List[dict]] = None
+
+
+def cache_key(game) -> int:
+    """Compute 64-bit cache key matching MCTS::cache_key(state) semantics (SR-02 / ZC-249)."""
+    h = game.get_hash()
+    draw_hist = 0
+    if hasattr(game, "draw_history_key"):
+        draw_hist = game.draw_history_key()
+    elif hasattr(game, "half_move_clock") and hasattr(game, "is_repetition"):
+        draw_hist = (int(game.half_move_clock()) << 1) | (1 if game.is_repetition(1) else 0)
+    return ((h ^ (draw_hist * 0xBF58476D1CE4E5B9 + 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF)
+
+
+class LRUEvalCache:
+    """LRU evaluation and transposition cache matching MCTS::nn_cache_ semantics (ZC-249)."""
+
+    def __init__(self, capacity: int = 100000):
+        self.capacity = capacity if capacity > 0 else 100000
+        self.cache: collections.OrderedDict[int, Tuple[List[float], float]] = collections.OrderedDict()
+
+    def lookup(self, key: int) -> Optional[Tuple[List[float], float]]:
+        if key in self.cache:
+            self.cache.move_to_end(key, last=True)
+            return self.cache[key]
+        return None
+
+    def insert(self, key: int, policy: List[float], value: float) -> None:
+        if key in self.cache:
+            self.cache[key] = (list(policy), float(value))
+            self.cache.move_to_end(key, last=True)
+            return
+        if len(self.cache) >= self.capacity:
+            self.cache.popitem(last=False)
+        self.cache[key] = (list(policy), float(value))
+
+    def clear(self) -> None:
+        self.cache.clear()
+
+    def __len__(self) -> int:
+        return len(self.cache)
+
+    def __contains__(self, key: int) -> bool:
+        return key in self.cache
 
 
 @dataclass
@@ -43,7 +87,21 @@ class RefNode:
     scored: bool = False  # legacy path: has set_priors been applied
 
 
-def _make_node(game, eval_fn, is_root: bool, cfg) -> RefNode:
+def _make_node(game, eval_fn, is_root: bool, cfg, cache: Optional[LRUEvalCache] = None) -> RefNode:
+    if game.is_terminal() or not game.legal_actions():
+        return _build_node(
+            game, [], game.terminal_value() if game.is_terminal() else 0.0, is_root, cfg
+        )
+
+    if cache is not None:
+        h = cache_key(game)
+        cached = cache.lookup(h)
+        if cached is not None:
+            return _build_node(game, cached[0], cached[1], is_root, cfg)
+        policy, value = eval_fn(game)
+        cache.insert(h, policy, value)
+        return _build_node(game, policy, value, is_root, cfg)
+
     policy, value = eval_fn(game)
     return _build_node(game, policy, value, is_root, cfg)
 
@@ -199,9 +257,21 @@ def _aggregate(root: RefNode, num_actions: int) -> Tuple[int, float, List[float]
 # ---------------------------------------------------------------------------
 
 
-def reference_serial_search(root_game, num_sims: int, eval_fn: Callable, cfg: dict):
+def reference_serial_search(
+    root_game,
+    num_sims: int,
+    eval_fn: Callable,
+    cfg: dict,
+    cache: Optional[LRUEvalCache] = None,
+):
+    if cache is None:
+        cache = cfg.get("cache")
+    if cache is None:
+        cap = cfg.get("nn_cache_cap", 100000)
+        cache = LRUEvalCache(capacity=cap)
+
     game = root_game.clone()
-    root = _make_node(game, eval_fn, True, cfg)
+    root = _make_node(game, eval_fn, True, cfg, cache)
     if not root.legal_actions or root.is_terminal:
         return (-1, root.terminal_val, [0.0] * root_game.num_actions())
     for _ in range(num_sims):
@@ -218,7 +288,7 @@ def reference_serial_search(root_game, num_sims: int, eval_fn: Callable, cfg: di
                 parent_q = -(curr.values[idx] / float(curr.visits[idx]))
             sim.apply_action(curr.legal_actions[idx])
             if curr.children[idx] is None:
-                curr.children[idx] = _make_node(sim, eval_fn, False, cfg)
+                curr.children[idx] = _make_node(sim, eval_fn, False, cfg, cache)
                 curr = curr.children[idx]
                 break
             curr = curr.children[idx]
@@ -233,10 +303,21 @@ def reference_serial_search(root_game, num_sims: int, eval_fn: Callable, cfg: di
 
 
 def reference_internal_batched_search(
-    root_game, num_sims: int, eval_fn: Callable, cfg: dict, B: int
+    root_game,
+    num_sims: int,
+    eval_fn: Callable,
+    cfg: dict,
+    B: int,
+    cache: Optional[LRUEvalCache] = None,
 ):
+    if cache is None:
+        cache = cfg.get("cache")
+    if cache is None:
+        cap = cfg.get("nn_cache_cap", 100000)
+        cache = LRUEvalCache(capacity=cap)
+
     game = root_game.clone()
-    root = _make_node(game, eval_fn, True, cfg)
+    root = _make_node(game, eval_fn, True, cfg, cache)
     if not root.legal_actions or root.is_terminal:
         return (-1, root.terminal_val, [0.0] * root_game.num_actions())
     B = max(1, int(B))
@@ -278,7 +359,12 @@ def reference_internal_batched_search(
                     elif not sim.legal_actions():
                         needs_eval, leaf_val = False, 0.0
                     else:
-                        needs_eval = True
+                        h = cache_key(sim)
+                        cached = cache.lookup(h)
+                        if cached is not None:
+                            needs_eval, leaf_val = False, cached[1]
+                        else:
+                            needs_eval = True
                     break
                 curr = curr.children[idx]
             if collided:
@@ -316,21 +402,30 @@ def reference_internal_batched_search(
                     "root_vl": list(root.vl),
                 }
             )
-        # Evaluation step: each needs_eval leaf is evaluated exactly once
-        # (state-pure evaluator => batch wrapper produces identical results).
+        # Evaluation step: evaluate each needs_eval leaf, insert into cache, and create node
         for cand in candidates:
             if cand["needs_eval"]:
                 policy, val = eval_fn(cand["sim"])
                 cand["leaf_val"] = val
+                h = cache_key(cand["sim"])
+                cache.insert(h, policy, val)
                 cand["parent"].children[cand["idx"]] = _build_node(
                     cand["sim"], policy, val, False, cfg
                 )
-        # Terminal / non-eval leaves: construct node without invoking eval_fn (ZC-144)
+        # Terminal / cached leaves: construct node without invoking eval_fn (ZC-144, ZC-249)
         for cand in candidates:
             if not cand["needs_eval"] and cand["parent"] is not None:
-                cand["parent"].children[cand["idx"]] = _build_node(
-                    cand["sim"], [], cand["leaf_val"], False, cfg
-                )
+                if cand["sim"].is_terminal() or not cand["sim"].legal_actions():
+                    cand["parent"].children[cand["idx"]] = _build_node(
+                        cand["sim"], [], cand["leaf_val"], False, cfg
+                    )
+                else:
+                    h = cache_key(cand["sim"])
+                    cached = cache.lookup(h)
+                    policy = cached[0] if cached is not None else []
+                    cand["parent"].children[cand["idx"]] = _build_node(
+                        cand["sim"], policy, cand["leaf_val"], False, cfg
+                    )
         for cand in candidates:
             _backup(cand["path"], cand["leaf_val"], vl_unit)
         sims_done += len(candidates)

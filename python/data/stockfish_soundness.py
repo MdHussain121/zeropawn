@@ -29,6 +29,7 @@ from python.data.stockfish_eval import DEFAULT_STOCKFISH_PATH, StockfishEvaluato
 logger = logging.getLogger(__name__)
 
 DEFAULT_CACHE_PATH = Path("data/openings/stockfish_eval_cache.json")
+MIN_SOUNDNESS_NODES: int = 50000
 
 
 class StockfishSoundnessEvaluator:
@@ -39,15 +40,15 @@ class StockfishSoundnessEvaluator:
         stockfish_path: Union[str, Path] = DEFAULT_STOCKFISH_PATH,
         soundness_threshold_cp: float = -30.0,
         allowable_drop_cp: float = 50.0,
-        nodes: int = 25000,
-        threads: int = 2,
+        nodes: int = MIN_SOUNDNESS_NODES,
+        threads: int = 1,
         hash_mb: int = 32,
         cache_path: Optional[Union[str, Path]] = DEFAULT_CACHE_PATH,
     ) -> None:
         self.stockfish_path = Path(stockfish_path)
         self.soundness_threshold_cp = soundness_threshold_cp
         self.allowable_drop_cp = allowable_drop_cp
-        self.nodes = nodes
+        self.nodes = max(MIN_SOUNDNESS_NODES, int(nodes))
         self.threads = threads
         self.hash_mb = hash_mb
         self.cache_path = Path(cache_path) if cache_path else None
@@ -101,6 +102,8 @@ class StockfishSoundnessEvaluator:
     ) -> Tuple[Optional[float], Optional[int]]:
         """Evaluate a FEN position with Stockfish; returns (cp, mate) from side-to-move perspective."""
         evaluator = self._get_evaluator()
+        if hasattr(evaluator, "clear_hash"):
+            evaluator.clear_hash()
         evaluator.flush_queue()
         evaluator._send_cmd(f"position fen {fen}")
         evaluator._send_cmd(f"go nodes {nodes}")
@@ -167,8 +170,8 @@ class StockfishSoundnessEvaluator:
         if move not in parent_board.legal_moves:
             raise ValueError(f"Move {move.uci()} is not legal in {parent_board.fen()}")
 
-        nodes_budget = nodes or self.nodes
-        cache_key = f"{parent_board.epd(en_passant='pawns')}_{move.uci()}_{nodes_budget}"
+        nodes_budget = max(MIN_SOUNDNESS_NODES, nodes if nodes is not None else self.nodes)
+        cache_key = f"{parent_board.epd(en_passant='pawns')}_{parent_board.halfmove_clock}_{move.uci()}_{nodes_budget}"
 
         if cache_key in self.cache:
             entry = self.cache[cache_key]
@@ -179,7 +182,7 @@ class StockfishSoundnessEvaluator:
 
         # Resolve parent position score for drop measurement (ZC-065)
         if parent_eval_cp is None:
-            parent_cache_key = f"{parent_board.epd(en_passant='pawns')}_pos_{nodes_budget}"
+            parent_cache_key = f"{parent_board.epd(en_passant='pawns')}_{parent_board.halfmove_clock}_pos_{nodes_budget}"
             if parent_cache_key in self.cache:
                 parent_eval_cp = self.cache[parent_cache_key]["cp"]
             else:
@@ -276,8 +279,8 @@ class StockfishSoundnessEvaluator:
             needs_eval = any(not pos.moves[u].stockfish_evaluated for u in moves_to_eval)
             parent_eval_cp: Optional[float] = None
             if needs_eval:
-                nodes_budget = nodes or self.nodes
-                parent_cache_key = f"{board.epd(en_passant='pawns')}_pos_{nodes_budget}"
+                nodes_budget = max(MIN_SOUNDNESS_NODES, nodes if nodes is not None else self.nodes)
+                parent_cache_key = f"{board.epd(en_passant='pawns')}_{board.halfmove_clock}_pos_{nodes_budget}"
                 if parent_cache_key in self.cache:
                     parent_eval_cp = self.cache[parent_cache_key]["cp"]
                 else:

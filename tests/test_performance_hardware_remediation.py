@@ -110,16 +110,16 @@ class TestStartupBlockersRemediation:
 class TestMeasurementInfrastructureRemediation:
     """Verifies fixes for measurement and telemetry infrastructure F-14 and F-15."""
 
-    def test_bench_pipelined_paired_schema_handling(self):
-        """F-14: bench_pipelined_paired reads trial_summaries instead of subscripting int trials."""
-        from scripts.bench_pipelined_paired import build_parser as bench_parser
+    def test_bench_pipelined_paired_schema_handling(self, tmp_path):
+        """F-14: bench_pipelined_paired reads trial_summaries instead of subscripting int trials (ZC-250)."""
+        from scripts.bench_pipelined_paired import build_parser as bench_parser, run_window
 
         parser = bench_parser()
         help_text = parser.format_help()
         assert "--pairs" in help_text
         assert "--warmup-sec" in help_text
 
-        # Test schema parsing logic
+        # Test schema parsing logic by invoking target script's run_window on real JSON payloads
         dummy_sync_summary = {
             "mode": "sync",
             "trials": 1,
@@ -145,12 +145,36 @@ class TestMeasurementInfrastructureRemediation:
             ],
         }
 
-        # Subscripting summary.get("trial_summaries") must return list of dicts without TypeError
-        sync_trials = dummy_sync_summary.get("trial_summaries") or []
-        pipe_trials = dummy_pipe_summary.get("trial_summaries") or []
-        assert isinstance(sync_trials, list) and len(sync_trials) == 1
-        assert sync_trials[0]["simulations_per_sec"] == 500.0
-        assert pipe_trials[0]["simulations_per_sec"] == 525.0
+        sync_dir = tmp_path / "pair0_sync"
+        sync_dir.mkdir(parents=True, exist_ok=True)
+        with open(sync_dir / "selfplay_summary.json", "w", encoding="utf-8") as f:
+            json.dump(dummy_sync_summary, f)
+
+        pipe_dir = tmp_path / "pair0_pipelined"
+        pipe_dir.mkdir(parents=True, exist_ok=True)
+        with open(pipe_dir / "selfplay_summary.json", "w", encoding="utf-8") as f:
+            json.dump(dummy_pipe_summary, f)
+
+        args = argparse.Namespace(
+            warmup_sec=1.0,
+            counted_sec=1.0,
+            concurrency=2,
+            full_sims=10,
+            fast_sims=2,
+            checkpoint_path="dummy.pt",
+            base_seed=42,
+        )
+
+        with patch("subprocess.run", return_value=MagicMock(returncode=0)):
+            sync_res = run_window(args, "sync", 0, tmp_path)
+            pipe_res = run_window(args, "pipelined", 0, tmp_path)
+
+        assert isinstance(sync_res, dict)
+        assert sync_res["simulations_per_sec"] == 500.0
+        assert sync_res["games_per_hour"] == 100.0
+        assert isinstance(pipe_res, dict)
+        assert pipe_res["simulations_per_sec"] == 525.0
+        assert pipe_res["games_per_hour"] == 105.0
 
     def test_metrics_tracker_flush_final_writes_row(self, tmp_path):
         """F-15: flush_final guarantees phase4_telemetry.csv receives at least one row."""

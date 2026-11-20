@@ -40,7 +40,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Iterator, Optional, Sequence, Union
 
 logger = logging.getLogger(__name__)
 
@@ -348,6 +348,83 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+# Patterns targeted for checkpoint pruning (mirrors periodic checkpoints + ZC-203)
+PRUNING_GLOB_PATTERNS: tuple[str, ...] = (
+    "checkpoint_step_*.pt",
+    "phase4_ckpt_v*.pt",
+    "rl_ckpt_step_*.pt",
+)
+
+
+def prune_checkpoints(
+    checkpoint_dir: Union[str, Path],
+    keep_last_n: int = 3,
+    extra_keep: Sequence[str] = (),
+) -> dict[str, int]:
+    """Delete old periodic checkpoints, keep newest N + protected names.
+
+    Targets checkpoint_step_*.pt, phase4_ckpt_v*.pt, and rl_ckpt_step_*.pt patterns (ZC-203).
+    Returns {"deleted": n, "kept": n, "freed_bytes": n}.
+    """
+    ckpt_dir = resolve_artifact_path(checkpoint_dir)
+    stats = {"deleted": 0, "kept": 0, "freed_bytes": 0}
+    if not ckpt_dir.is_dir() or keep_last_n < 0:
+        return stats
+    registered_names: set[str] = set()
+    try:
+        from python.model.checkpoint_registry import find_registry_root, load_registry
+
+        reg_root = find_registry_root(ckpt_dir) or repo_root()
+        reg = load_registry(reg_root)
+        for ckpt in reg.get("checkpoints", []):
+            for key in ("path", "file"):
+                if key in ckpt and ckpt[key]:
+                    registered_names.add(Path(ckpt[key]).name)
+    except Exception as exc:
+        logger.debug("prune_checkpoints: could not load checkpoint registry: %s", exc)
+
+    keep_names = set(PROTECTED_ARTIFACT_NAMES) | set(extra_keep) | registered_names
+    candidates: list[Path] = [
+        p
+        for p in ckpt_dir.glob("*.pt")
+        if p.name not in keep_names
+        and (
+            p.name.startswith("checkpoint_step_")
+            or p.name.startswith("phase4_ckpt_v")
+            or p.name.startswith("rl_ckpt_step_")
+        )
+    ]
+    # Newest first by mtime; keep the head, delete the tail.
+    candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+    for p in candidates[keep_last_n:]:
+        try:
+            stats["freed_bytes"] += p.stat().st_size
+        except OSError:
+            pass
+        try:
+            p.unlink(missing_ok=True)
+            stats["deleted"] += 1
+        except OSError:
+            pass
+        # stale .tmp siblings and lock sentinels of deleted checkpoints
+        try:
+            p.with_name(p.name + ".tmp").unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            from python.common.cleanup import sweep_stale_lock_files
+
+            sweep_stale_lock_files(p)
+        except Exception:
+            pass
+    stats["kept"] = (
+        len(candidates)
+        - stats["deleted"]
+        + sum(1 for p in ckpt_dir.glob("*.pt") if p.name in keep_names and p.is_file())
+    )
+    return stats
+
+
 # ── Cross-process locking ────────────────────────────────────────────────────
 
 
@@ -396,7 +473,8 @@ def _owner_path(lock_path: Path) -> Path:
 
 def describe_lock_owner(target: Union[str, Path]) -> str:
     """Best-effort description of the current lock holder (for diagnostics)."""
-    owner_file = _owner_path(Path(target).with_name(Path(target).name + ".lock"))
+    resolved = resolve_artifact_path(target)
+    owner_file = _owner_path(resolved.with_name(resolved.name + ".lock"))
     try:
         payload = json.loads(owner_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -425,7 +503,7 @@ def artifact_lock(
     configuration error that must be loud, not a wait. Longer timeouts suit
     append-style telemetry where brief contention is benign.
     """
-    resolved = Path(target)
+    resolved = resolve_artifact_path(target)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     lock_path = resolved.with_name(resolved.name + ".lock")
     owner_path = _owner_path(lock_path)

@@ -652,6 +652,12 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         default="models/connect4_model.pt",
         help="Output model path (default: models/connect4_model.pt)",
     )
+    c4_parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed for deterministic training (ZC-242).",
+    )
     c4_parser.set_defaults(func=run_train_connect4)
 
     # Dedicated 'supervised' subcommand
@@ -1247,8 +1253,8 @@ def run_supervised_training(args: argparse.Namespace) -> int:
         return 0
 
     except KeyboardInterrupt:
-        emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 0))
-        return 0
+        emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 130))
+        return 130
     except (RuntimeError, OSError, ValueError) as e:
         logger.debug("supervised training failed: %s", e)
         return _fail(
@@ -1317,14 +1323,15 @@ def run_train_connect4(args: argparse.Namespace) -> int:
             sims=sims,
             epochs=epochs,
             save_path=save_path,
+            seed=getattr(args, "seed", None),
         )
         records = [file_record(saved)]
         emit_report(artifacts_list(records))
         emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))
         return 0
     except KeyboardInterrupt:
-        emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 0))
-        return 0
+        emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 130))
+        return 130
     except Exception as e:
         logger.exception("Connect4 training failed: %s", e)
         emit_error(
@@ -1761,8 +1768,8 @@ def run_training(args: argparse.Namespace) -> int:
             code=2,
         )
     except KeyboardInterrupt:
-        emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 0))
-        return 0
+        emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 130))
+        return 130
     except (RuntimeError, OSError, ValueError) as e:
         logger.debug("training failed: %s", e)
         return _fail(

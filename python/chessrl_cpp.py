@@ -19,6 +19,7 @@ warnings.warn(
 try:
     import zeropawn_cpp as _impl
 except ImportError:
+    import importlib.machinery
     import importlib.util
     import sys
     from pathlib import Path
@@ -41,19 +42,14 @@ except ImportError:
         _repo / "python",
         _repo / "python" / "_native",
     ]
+    # Dynamically discover supported extension suffixes across platforms (ZC-172)
+    _suffixes = list(dict.fromkeys(list(importlib.machinery.EXTENSION_SUFFIXES) + [".so", ".pyd", ".dylib"]))
     _candidates = []
-    _patterns = [
-        "*zeropawn_cpp*.pyd",
-        "*zeropawn_cpp*.so",
-        "*zeropawn_cpp*.dylib",
-        "*chessrl_cpp*.pyd",
-        "*chessrl_cpp*.so",
-        "*chessrl_cpp*.dylib",
-    ]
     for _d in _search_dirs:
         if _d.is_dir():
-            for _pat in _patterns:
-                _candidates.extend(sorted(_d.glob(_pat)))
+            for _mod in ("zeropawn_cpp", "chessrl_cpp"):
+                for _suf in _suffixes:
+                    _candidates.extend(sorted(_d.glob(f"*{_mod}*{_suf}")))
     _impl = None
     for cand in _candidates:
         if cand.is_file():

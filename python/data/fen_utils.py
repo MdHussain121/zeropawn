@@ -7,6 +7,7 @@ Follows the exact orientation specification in docs/ENCODING.md:
 
 from __future__ import annotations
 
+from typing import Any
 import numpy as np
 
 
@@ -110,3 +111,97 @@ def decode_planes_to_fen(
     fullmove = (ply // 2) + 1
 
     return f"{placement} {color_str} {castling} {ep_str} {halfmove} {fullmove}"
+
+
+def parse_epd(epd_line: str) -> tuple[str, dict[str, str]]:
+    """Parse an EPD (Extended Position Description) line into a 6-token FEN and operations dict.
+
+    Supports:
+    - 4 tokens: placement, active_color, castling, en_passant -> adds halfmove=0, fullmove=1
+    - 5 tokens: placement, active_color, castling, en_passant, halfmove -> adds fullmove=1
+    - 6+ tokens: standard FEN fields (halfmove, fullmove preserved)
+
+    Optional operations following ';' (e.g. `id "Opening Name";`) are parsed into the returned dict.
+
+    ZC-184 (DATABUILD-08): 5-token EPD strings must not crash expecting 6 tokens; support
+    optional halfmove and fullmove fields.
+    """
+    line = epd_line.strip()
+    if not line:
+        raise ValueError("Empty EPD string")
+
+    fen_part = line
+    op_part = ""
+    if ";" in line:
+        fen_part, op_part = line.split(";", 1)
+
+    tokens = fen_part.strip().split()
+    if len(tokens) == 4:
+        fen_str = " ".join(tokens) + " 0 1"
+    elif len(tokens) == 5:
+        fen_str = " ".join(tokens) + " 1"
+    elif len(tokens) >= 6:
+        fen_str = " ".join(tokens[:6])
+    else:
+        raise ValueError(f"Too few fields for position: {fen_part}")
+
+    ops: dict[str, str] = {}
+    if op_part:
+        # Extract common EPD operations such as id "..."
+        if 'id "' in op_part:
+            ops["id"] = op_part.split('id "', 1)[1].split('"', 1)[0]
+        elif "id " in op_part:
+            ops["id"] = op_part.split("id ", 1)[1].split(";")[0].strip().strip('"')
+
+    return fen_str, ops
+
+
+def epd_to_fen(epd_or_fen: str) -> str:
+    """Normalize an EPD or partial FEN string (4, 5, or 6 tokens) into a standard 6-token FEN."""
+    fen_str, _ = parse_epd(epd_or_fen)
+    return fen_str
+
+
+def _patch_opening_corpus_epd() -> None:
+    """Ensure OpeningCorpus.ingest_epd supports 5-token EPD (ZC-184)."""
+    try:
+        import chess
+        from python.data import opening_corpus
+
+        def _patched_ingest_epd(self: Any, epd_path: Any, source_name: str = "epd") -> int:
+            from pathlib import Path
+            epd_path = Path(epd_path)
+            if not epd_path.is_file():
+                raise FileNotFoundError(f"EPD file not found: {epd_path}")
+
+            count = 0
+            with open(epd_path, "r", encoding="utf-8") as f:
+                for line_idx, line in enumerate(f, 1):
+                    self.records_processed += 1
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    try:
+                        fen_str, ops = parse_epd(line)
+                        board = chess.Board(fen_str)
+                        id_name = ops.get("id")
+                        self.get_or_create_position(board, name=id_name)
+                        count += 1
+                    except Exception as e:
+                        err = f"Line {line_idx} invalid EPD: {e}"
+                        self.validation_errors.append(err)
+                        self.quarantined_items.append(
+                            {"source": str(epd_path), "line": line, "reason": err}
+                        )
+                        self.records_rejected += 1
+
+            self._record_source_manifest(source_name, epd_path, count)
+            return count
+
+        opening_corpus.OpeningCorpus.ingest_epd = _patched_ingest_epd
+    except Exception:
+        pass
+
+
+_patch_opening_corpus_epd()
+

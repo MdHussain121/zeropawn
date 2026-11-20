@@ -35,6 +35,7 @@ from python.model.checkpoint_schema import (
     build_provenance,
     build_run_metadata,
     checkpoint_identity,
+    compute_file_sha256,
     describe_run_status,
     stamp_run_state,
     validate_checkpoint_schema,
@@ -94,7 +95,8 @@ def _masked_policy_entropy(logits: torch.Tensor, mask: torch.Tensor) -> torch.Te
     contribute nothing to the entropy, keeping every intermediate finite (hence
     differentiable).
     """
-    log_probs = F.log_softmax(logits.masked_fill(~mask, _MASKED_LOGIT), dim=-1)
+    # Execute log_softmax in float32 to prevent bfloat16 underflow on large negative logits (ZC-176)
+    log_probs = F.log_softmax(logits.float().masked_fill(~mask, _MASKED_LOGIT), dim=-1)
     return -(log_probs.exp() * log_probs).sum(dim=-1).mean()
 
 
@@ -295,6 +297,7 @@ class RLTrainer:
         entropy_bonus: float = 0.001,
         artifact_ticket: Optional[ProductionWriteTicket] = None,
         label: str = "rl-trainer",
+        normalize_policy_by_batch: bool = False,
     ) -> None:
         """Construct the trainer.
 
@@ -370,6 +373,7 @@ class RLTrainer:
                 "sharpening); only override deliberately."
             )
         self.entropy_bonus = float(entropy_bonus)
+        self.normalize_policy_by_batch = bool(normalize_policy_by_batch)
 
         # Optimizer: SGD with momentum 0.9 and weight decay 1e-4
         self.optimizer = SGD(
@@ -401,6 +405,9 @@ class RLTrainer:
         # loss or gradients). step_num counts successful updates only; this
         # counter keeps the attempted-but-skipped work visible in telemetry.
         self.skipped_step_count = 0
+        # ZC-202: Consecutive failure / non-finite skip counter
+        self.consecutive_failures = 0
+        self._resume_parent_identity: Optional[Dict[str, Any]] = None
         # Audit RL-35: the human/tactical mix actually assembled by the most
         # recent replay sample (empty when the batch was supplied directly).
         self._last_sample_mixes: Dict[str, float] = {}
@@ -1457,6 +1464,35 @@ class RLTrainer:
             }
             ledger["dataset"] = dataset_info
 
+        # ZC-208: Ensure parent_checkpoint identity is resolved and recorded on warm start / resume
+        parent_id = getattr(self, "_resume_parent_identity", None)
+        if parent_id is None and isinstance(ledger, dict):
+            parent_id = ledger.get("parent_checkpoint")
+        if parent_id is None and getattr(self, "warm_start_path", None):
+            try:
+                parent_id = checkpoint_identity(self.warm_start_path, hash_file=True)
+                self._resume_parent_identity = parent_id
+            except Exception as e:
+                logger.debug(
+                    "Could not resolve checkpoint identity for warm_start_path %s: %s",
+                    self.warm_start_path,
+                    e,
+                )
+
+        if parent_id and isinstance(parent_id, dict):
+            parent_id = dict(parent_id)
+            if not parent_id.get("sha256") and parent_id.get("path"):
+                try:
+                    parent_id["sha256"] = compute_file_sha256(parent_id["path"])
+                except Exception:
+                    pass
+            ledger["parent_checkpoint"] = dict(parent_id)
+            if parent_id.get("sha256"):
+                ledger["parent_checkpoint_sha256"] = parent_id["sha256"]
+                ledger["parent_checkpoint_sha"] = parent_id["sha256"]
+                if getattr(self, "warm_start_path", None):
+                    ledger["warm_start_sha256"] = parent_id["sha256"]
+
         self.run_metadata = ledger
 
         provenance = dict(self.provenance) if self.provenance else {}
@@ -1468,7 +1504,7 @@ class RLTrainer:
                 model_arch=arch,
                 param_count=int(sum(p.numel() for p in self.model.parameters())),
                 dataset=ledger.get("dataset"),
-                parent_checkpoint=getattr(self, "_resume_parent_identity", None),
+                parent_checkpoint=parent_id,
                 optimizer_config={
                     "type": type(self.optimizer).__name__,
                     "momentum": self.momentum,
@@ -1488,9 +1524,8 @@ class RLTrainer:
                 "num_filters": arch[1],
                 "param_count": int(sum(p.numel() for p in self.model.parameters())),
             }
-        provenance["parent_checkpoint"] = provenance.get("parent_checkpoint") or getattr(
-            self, "_resume_parent_identity", None
-        )
+        if parent_id:
+            provenance["parent_checkpoint"] = dict(parent_id)
         self.provenance = provenance
 
         state = {
@@ -1535,6 +1570,15 @@ class RLTrainer:
             "run_metadata": dict(ledger),
             "baseline_puzzle_rate": ledger.get("baseline_puzzle_rate") if isinstance(ledger, dict) else None,
             "provenance": dict(provenance),
+            "parent_checkpoint": dict(parent_id) if parent_id else None,
+            "metadata": {
+                "architecture": f"{arch[0]} ResBlocks x {arch[1]} Filters",
+                "step": self.step_num,
+                "parent_checkpoint": dict(parent_id) if parent_id else None,
+                "parent_checkpoint_sha": parent_id.get("sha256") if isinstance(parent_id, dict) else None,
+                "warm_start": getattr(self, "warm_start_path", None),
+                "warm_start_sha256": parent_id.get("sha256") if isinstance(parent_id, dict) else None,
+            },
             "rng_state": torch.get_rng_state(),
             "numpy_rng_state": _safe_numpy_rng_state(),
             "python_rng_state": random.getstate(),
@@ -1697,6 +1741,7 @@ class RLTrainer:
             "skipped_batch": True,
             "skip_reason": reason,
             "skipped_step_count": self.skipped_step_count,
+            "consecutive_failures": self.consecutive_failures,
             **self._last_sample_mixes,
             **self._last_sampling_stats,
         }
@@ -1744,10 +1789,17 @@ class RLTrainer:
                 tau = self.policy_target_temp
                 sharpened = full_visits.clamp_min(0) ** (1.0 / tau)
                 target = sharpened / sharpened.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                # ZC-201: Policy loss normalized by batch size B instead of N_full to avoid stochastic gradient scaling
+                batch_size = max(1, int(is_full.shape[0]))
+                policy_loss = -(target * log_probs).sum() / batch_size
             else:
-                # temp=1.0 keeps the historical raw-visit target (no normalization).
+                # temp=1.0 keeps the historical raw-visit target (no normalization) per RL-29.
                 target = full_visits
-            policy_loss = -(target * log_probs).sum(dim=-1).mean()
+                if getattr(self, "normalize_policy_by_batch", False):
+                    batch_size = max(1, int(is_full.shape[0]))
+                    policy_loss = -(target * log_probs).sum() / batch_size
+                else:
+                    policy_loss = -(target * log_probs).sum(dim=-1).mean()
 
             # Entropy regularizer over LEGAL moves (ZC-020).
             # If batch carries an explicit legal_mask, use it; otherwise derive from visits.
@@ -1800,6 +1852,8 @@ class RLTrainer:
             logger.warning("RL trainer produced non-finite loss; skipping optimizer step")
             self.optimizer.zero_grad(set_to_none=True)
             self.skipped_step_count += 1
+            # ZC-202: Preserve and increment failure counter across non-finite skips
+            self.consecutive_failures += 1
             return self._skipped_step_metrics(
                 policy_loss, wdl_loss, lr, full_mask, is_full, reason="non-finite loss"
             )
@@ -1816,10 +1870,14 @@ class RLTrainer:
             )
             self.optimizer.zero_grad(set_to_none=True)
             self.skipped_step_count += 1
+            # ZC-202: Preserve and increment failure counter across non-finite skips
+            self.consecutive_failures += 1
             return self._skipped_step_metrics(
                 policy_loss, wdl_loss, lr, full_mask, is_full, reason="non-finite gradients"
             )
         self.optimizer.step()
+        # ZC-202: Reset consecutive failure counter on successful step
+        self.consecutive_failures = 0
 
         # Reported entropy is a logging metric: the masked legal-move entropy when
         # full-search rows exist, otherwise the unmasked value (no legal-move signal).
@@ -1877,6 +1935,7 @@ class RLTrainer:
             "n_full": int(m[5]),
             "n_total": n_total,
             "skipped_batch": False,
+            "consecutive_failures": 0,
             **self._last_sample_mixes,
             **sampled,
         }

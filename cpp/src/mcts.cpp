@@ -613,11 +613,18 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
 
         int sims_done = 0;
         try {
+            auto last_abort_poll = std::chrono::steady_clock::now();
+            int batch_iter = 0;
             while (sims_done < num_simulations) {
-                // Abort polling once per batch (batched iteration granularity;
-                // the serial path polls every 32 simulations).
-                if (abort_fn && abort_fn()) {
-                    break;
+                // Abort polling with wall-clock check and iteration interval (ZC-226)
+                batch_iter++;
+                auto now_poll = std::chrono::steady_clock::now();
+                if (abort_fn && (((batch_iter % 10) == 0) ||
+                                 (now_poll - last_abort_poll) >= std::chrono::milliseconds(1))) {
+                    last_abort_poll = now_poll;
+                    if (abort_fn()) {
+                        break;
+                    }
                 }
                 int target_batch = std::min(config_.batch_size, num_simulations - sims_done);
                 std::vector<Candidate> candidates;
@@ -1005,10 +1012,18 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
     std::vector<float> flat;
     flat.reserve(static_cast<size_t>(B) * static_cast<size_t>(state_size));
 
+    auto last_abort_poll = std::chrono::steady_clock::now();
+    int batch_iter = 0;
     while (sims_done < num_simulations) {
-        // Abort polling once per batch iteration.
-        if (abort_fn && abort_fn()) {
-            break;
+        // Abort polling with wall-clock check and iteration interval (ZC-226)
+        batch_iter++;
+        auto now_poll = std::chrono::steady_clock::now();
+        if (abort_fn && (((batch_iter % 10) == 0) ||
+                         (now_poll - last_abort_poll) >= std::chrono::milliseconds(1))) {
+            last_abort_poll = now_poll;
+            if (abort_fn()) {
+                break;
+            }
         }
         std::vector<PendingLeaf> batch;
         batch.reserve(static_cast<size_t>(B));

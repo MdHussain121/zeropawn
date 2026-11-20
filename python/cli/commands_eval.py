@@ -65,7 +65,13 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
 
     # 4. Reliability
     p_rel = sub.add_parser("reliability", help="Evaluate value head calibration and reliability.")
-    p_rel.add_argument("--checkpoint", "-c", type=str, default=None, help="Model checkpoint path")
+    p_rel.add_argument(
+        "--checkpoint",
+        "-c",
+        type=str,
+        default=None,
+        help="Model checkpoint path (default: auto-detected)",
+    )
     p_rel.add_argument("--val-dir", type=str, default=None, help="Validation dataset directory")
     p_rel.add_argument(
         "--max-samples", type=int, default=None, help="Maximum validation samples to evaluate"
@@ -148,9 +154,12 @@ def run_heldout(args: argparse.Namespace) -> int:
 
 
 def run_reliability(args: argparse.Namespace) -> int:
-    cmd_args = []
-    if args.checkpoint:
-        cmd_args.extend(["--checkpoint", args.checkpoint])
+    try:
+        ckpt = args.checkpoint or str(get_default_model_path())
+    except DefaultCheckpointError as e:
+        print_error(str(e))
+        return 1
+    cmd_args = ["--checkpoint", ckpt]
     if getattr(args, "val_dir", None):
         cmd_args.extend(["--val-dir", args.val_dir])
     if getattr(args, "max_samples", None):
@@ -161,6 +170,7 @@ def run_reliability(args: argparse.Namespace) -> int:
         op_name="eval reliability",
         description="Value head calibration and reliability evaluation",
         parameters=vars(args),
+        model_path=ckpt,
     )
 
 

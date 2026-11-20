@@ -151,13 +151,18 @@ def _validate_meta(metadata: Dict[str, Any]) -> tuple[int, tuple[int, ...]]:
     return num_samples, planes_shape  # type: ignore[return-value]
 
 
-def _check_st_size(path: Path, expected_bytes: int) -> None:
+def _check_st_size(path: Path, expected_bytes: int, sample_stride: Optional[int] = None) -> None:
     try:
         actual = path.stat().st_size
     except OSError as e:
         raise ValueError(f"Cannot stat {path}: {e}") from e
     if actual < expected_bytes:
         raise ValueError(f"{path.name} truncated: {actual} < {expected_bytes} bytes")
+    if sample_stride is not None and sample_stride > 0:
+        if actual % sample_stride != 0:
+            raise ValueError(
+                f"{path.name} has trailing unaligned bytes: {actual} bytes is not a multiple of sample_stride {sample_stride}"
+            )
 
 
 def _outcome_to_value_target(outcomes: np.ndarray, is_syzygy: bool) -> np.ndarray:
@@ -232,13 +237,31 @@ class BinaryChessDataset(Dataset):
             self.is_syzygy = kind.startswith("endgame_syzygy") or kind.startswith("syzygy")
 
         self.num_samples, self.planes_shape = _validate_meta(self.metadata)
+        plane_bytes_per_sample = int(np.prod(self.planes_shape) * np.dtype(np.float32).itemsize)
         _check_st_size(
             self.data_dir / "planes.bin",
-            self.num_samples * 19 * 8 * 8 * np.dtype(np.float32).itemsize,
+            self.num_samples * plane_bytes_per_sample,
+            sample_stride=plane_bytes_per_sample,
         )
-        _check_st_size(self.data_dir / "moves.bin", self.num_samples * np.dtype(np.int16).itemsize)
         _check_st_size(
-            self.data_dir / "outcomes.bin", self.num_samples * np.dtype(np.uint8).itemsize
+            self.data_dir / "moves.bin",
+            self.num_samples * np.dtype(np.int16).itemsize,
+            sample_stride=np.dtype(np.int16).itemsize,
+        )
+        _check_st_size(
+            self.data_dir / "outcomes.bin",
+            self.num_samples * np.dtype(np.uint8).itemsize,
+            sample_stride=np.dtype(np.uint8).itemsize,
+        )
+        _check_st_size(
+            self.data_dir / "game_ids.bin",
+            self.num_samples * np.dtype(np.uint64).itemsize,
+            sample_stride=np.dtype(np.uint64).itemsize,
+        )
+        _check_st_size(
+            self.data_dir / "plies.bin",
+            self.num_samples * np.dtype(np.int16).itemsize,
+            sample_stride=np.dtype(np.int16).itemsize,
         )
 
         # Open memmap arrays in read-only mode
@@ -285,7 +308,7 @@ class BinaryChessDataset(Dataset):
         # Optional Stockfish blended value targets: (N, 3) float32
         val_targets_path = self.data_dir / "value_targets.bin"
         if val_targets_path.exists() and self.num_samples > 0:
-            _check_st_size(val_targets_path, self.num_samples * 3 * 4)
+            _check_st_size(val_targets_path, self.num_samples * 3 * 4, sample_stride=3 * 4)
             self.value_targets = np.memmap(
                 val_targets_path,
                 dtype=np.float32,
@@ -314,6 +337,9 @@ class BinaryChessDataset(Dataset):
         # Optional full policy probability targets: (N, 4672) float32
         policy_targets_path = self.data_dir / "policy_targets.bin"
         if policy_targets_path.exists() and self.num_samples > 0:
+            _check_st_size(
+                policy_targets_path, self.num_samples * NUM_ACTIONS * 4, sample_stride=NUM_ACTIONS * 4
+            )
             self.policy_targets = np.memmap(
                 policy_targets_path,
                 dtype=np.float32,
@@ -353,7 +379,7 @@ class BinaryChessDataset(Dataset):
         masks_path = self.data_dir / "masks.bin"
         packed_bytes = (NUM_ACTIONS + 7) // 8
         if masks_path.exists() and self.num_samples > 0:
-            _check_st_size(masks_path, self.num_samples * packed_bytes)
+            _check_st_size(masks_path, self.num_samples * packed_bytes, sample_stride=packed_bytes)
             self.masks = np.memmap(
                 masks_path,
                 dtype=np.uint8,
@@ -687,6 +713,16 @@ class GpuResidentDataLoader:
 
         self.num_samples, self.planes_shape = _validate_meta(metadata)
 
+        if self.num_samples > 0:
+            plane_stride = int(np.prod(self.planes_shape) * 4)
+            _check_st_size(
+                self.data_dir / "planes.bin",
+                self.num_samples * plane_stride,
+                sample_stride=plane_stride,
+            )
+            _check_st_size(self.data_dir / "moves.bin", self.num_samples * 2, sample_stride=2)
+            _check_st_size(self.data_dir / "plies.bin", self.num_samples * 2, sample_stride=2)
+
         # Open memmaps
         planes_m = np.memmap(
             self.data_dir / "planes.bin",
@@ -715,7 +751,9 @@ class GpuResidentDataLoader:
         masks_m: Optional[np.memmap] = None
         masks_path = self.data_dir / "masks.bin"
         if masks_path.exists():
-            _check_st_size(masks_path, self.num_samples * MASK_PACKED_BYTES)
+            _check_st_size(
+                masks_path, self.num_samples * MASK_PACKED_BYTES, sample_stride=MASK_PACKED_BYTES
+            )
             masks_m = np.memmap(
                 masks_path,
                 dtype=np.uint8,
@@ -868,7 +906,9 @@ class GpuResidentDataLoader:
 
                 t_masks_path = self.tactics_dir / "masks.bin"
                 if t_masks_path.exists():
-                    _check_st_size(t_masks_path, tactics_n * MASK_PACKED_BYTES)
+                    _check_st_size(
+                        t_masks_path, tactics_n * MASK_PACKED_BYTES, sample_stride=MASK_PACKED_BYTES
+                    )
                     t_masks_m = np.memmap(
                         t_masks_path,
                         dtype=np.uint8,
@@ -881,6 +921,11 @@ class GpuResidentDataLoader:
         self.sample_weights: Optional[torch.Tensor] = None
         # Build source-aware sampling weights if tactics_ratio is requested
         if tactics_ratio is not None:
+            if not self.shuffle:
+                raise ValueError(
+                    "Weighted sampling via tactics_ratio requires shuffle=True; "
+                    "cannot use weighted sampling on deterministic validation splits (shuffle=False)"
+                )
             if not (0.0 <= tactics_ratio <= 1.0):
                 raise ValueError(f"tactics_ratio must be between 0.0 and 1.0, got {tactics_ratio}")
             if tactics_n > 0:
@@ -1058,6 +1103,7 @@ class GpuResidentDataLoader:
                 (self.spillover_count, *self.planes_shape),
                 dtype=self.storage_dtype,
                 pin_memory=pin,
+                memory_format=torch.channels_last,
             )
             self.ram_moves = torch.empty((self.spillover_count,), dtype=torch.long, pin_memory=pin)
             self.ram_targets = torch.empty(
@@ -1217,10 +1263,20 @@ class GpuResidentDataLoader:
         self._epoch = int(epoch)
 
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
-        if self.sample_weights is not None:
+        current_epoch = self._epoch
+        # Advance internal counter so multi-epoch loops without explicit set_epoch do not repeat permutations
+        self._epoch += 1
+
+        if not self.shuffle:
+            if self.sample_weights is not None:
+                raise ValueError(
+                    "Weighted sampling requires shuffle=True; reject weighted sampling on deterministic validation splits"
+                )
+            perm = torch.arange(self.num_samples, device=self.device)
+        elif self.sample_weights is not None:
             if self.seed is not None:
                 gen = torch.Generator()
-                gen.manual_seed(int(self.seed) + int(self._epoch))
+                gen.manual_seed(int(self.seed) + int(current_epoch))
                 weights_cpu = self.sample_weights.detach().to("cpu")
                 perm = torch.multinomial(
                     weights_cpu, num_samples=self.num_samples, replacement=True, generator=gen
@@ -1229,7 +1285,7 @@ class GpuResidentDataLoader:
                 perm = torch.multinomial(
                     self.sample_weights, num_samples=self.num_samples, replacement=True
                 )
-        elif self.shuffle:
+        else:
             if self.seed is None:
                 perm = torch.randperm(self.num_samples, device=self.device)
             else:
@@ -1239,10 +1295,8 @@ class GpuResidentDataLoader:
                 # last. CPU-side generation then a device transfer keeps the
                 # order identical between CUDA and CPU runs of the same seed.
                 gen = torch.Generator()
-                gen.manual_seed(int(self.seed) + int(self._epoch))
+                gen.manual_seed(int(self.seed) + int(current_epoch))
                 perm = torch.randperm(self.num_samples, generator=gen).to(self.device)
-        else:
-            perm = torch.arange(self.num_samples, device=self.device)
 
         limit = (
             (self.num_samples // self.batch_size) * self.batch_size
@@ -1314,7 +1368,9 @@ class GpuResidentDataLoader:
                 # 100% Host RAM resident
                 idx_cpu = idx.cpu()
                 batch = {
-                    "planes": self.ram_planes[idx_cpu].to(self.device, non_blocking=True),
+                    "planes": self.ram_planes[idx_cpu].to(
+                        self.device, memory_format=torch.channels_last, non_blocking=True
+                    ),
                     "move": self.ram_moves[idx_cpu].to(self.device, non_blocking=True),
                     "value_target": self.ram_targets[idx_cpu].to(self.device, non_blocking=True),
                     "ply": self.ram_plies[idx_cpu].to(self.device, non_blocking=True),
@@ -1340,7 +1396,9 @@ class GpuResidentDataLoader:
                 elif (~mask_gpu).all():
                     idx_ram = (idx - self.gpu_capacity).cpu()
                     batch = {
-                        "planes": self.ram_planes[idx_ram].to(self.device, non_blocking=True),
+                        "planes": self.ram_planes[idx_ram].to(
+                            self.device, memory_format=torch.channels_last, non_blocking=True
+                        ),
                         "move": self.ram_moves[idx_ram].to(self.device, non_blocking=True),
                         "value_target": self.ram_targets[idx_ram].to(
                             self.device, non_blocking=True

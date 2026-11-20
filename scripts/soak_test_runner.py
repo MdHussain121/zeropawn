@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 import psutil
 import torch
 
@@ -70,6 +70,7 @@ class SoakTestOrchestrator:
         checkpoint_path: str = "models/checkpoints_scaled/best_model.pt",
         human_data_dir: str = "data/dataset_scaled/train",
         max_reuse_ratio: int = 8,
+        resume: Union[bool, str, Path, None] = None,
     ) -> None:
         self.max_hours = max_hours
         self.max_duration_sec = max_hours * 3600.0
@@ -86,6 +87,12 @@ class SoakTestOrchestrator:
 
         self.stop_event = threading.Event()
         self.start_time = time.time()
+
+        # Checkpoint selection / resume support (ZC-247)
+        self.resumed_checkpoint = self._discover_resume_checkpoint(resume, checkpoint_path)
+        effective_checkpoint_path = (
+            str(self.resumed_checkpoint) if self.resumed_checkpoint is not None else checkpoint_path
+        )
 
         # Initialize CSV
         self._init_csv()
@@ -115,7 +122,7 @@ class SoakTestOrchestrator:
 
         # 2. Initialize Inference Server & Client
         self.server = InferenceServer(
-            checkpoint_path=checkpoint_path,
+            checkpoint_path=effective_checkpoint_path,
             device=self.device,
             min_batch_size=48,
             max_batch_size=128,
@@ -124,10 +131,11 @@ class SoakTestOrchestrator:
         )
         self.client = DirectInferenceClient(self.server)
 
-        # 3. Initialize Metrics Tracker
+        # 3. Initialize Metrics Tracker (ZC-246: pass inference_server to track fill rate)
         self.metrics_tracker = MetricsTracker(
             log_dir=self.log_dir,
             csv_path=self.log_dir / "soak_telemetry.csv",
+            inference_server=self.server,
         )
 
         # 4. Initialize Self-Play Worker
@@ -172,6 +180,47 @@ class SoakTestOrchestrator:
             direct_server=self.server,
             use_bfloat16=True,
         )
+
+        if self.resumed_checkpoint is not None:
+            try:
+                self.trainer.load_checkpoint(
+                    self.resumed_checkpoint,
+                    allow_buffer_mismatch=True,
+                    allow_scheduler_geometry_mismatch=True,
+                )
+                logger.info(
+                    f"Loaded trainer state from {self.resumed_checkpoint} at step {self.trainer.step_num}"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Could not load full RLTrainer state from {self.resumed_checkpoint} (using weights only): {e}"
+                )
+
+    def _discover_resume_checkpoint(
+        self, resume: Union[bool, str, Path, None], default_checkpoint: str
+    ) -> Optional[Path]:
+        """Discover an existing checkpoint to resume from if requested or available (ZC-247)."""
+        if isinstance(resume, (str, Path)) and str(resume).strip():
+            candidate = Path(str(resume).strip())
+            if candidate.is_file():
+                logger.info(f"Resuming soak test from explicit checkpoint: {candidate}")
+                return candidate
+            else:
+                logger.warning(f"Requested resume checkpoint '{candidate}' not found.")
+                return None
+        elif resume is True:
+            candidates = list(self.checkpoint_dir.glob("*.pt"))
+            if candidates:
+                candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                selected = candidates[0]
+                logger.info(f"Auto-discovered latest soak checkpoint: {selected}")
+                return selected
+            else:
+                logger.warning(
+                    f"Resume requested but no .pt checkpoints found in {self.checkpoint_dir}"
+                )
+                return None
+        return None
 
     def _init_csv(self) -> None:
         if not self.csv_path.exists():
@@ -417,6 +466,16 @@ def main() -> None:
         action="store_true",
         help="Run a quick 30-second verification of the soak logging pipeline",
     )
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const=True,
+        default=None,
+        help=(
+            "Resume soak test from saved checkpoint (auto-discovers latest in "
+            "checkpoint_dir, or specify explicit checkpoint path)"
+        ),
+    )
     args = parser.parse_args()
 
     if args.test_verify:
@@ -427,6 +486,7 @@ def main() -> None:
             num_concurrent_games=8,
             buffer_capacity=10_000,
             max_reuse_ratio=args.max_reuse_ratio,
+            resume=args.resume,
         )
         orchestrator.run()
     else:
@@ -436,6 +496,7 @@ def main() -> None:
             num_concurrent_games=args.concurrent_games,
             buffer_capacity=args.buffer_capacity,
             max_reuse_ratio=args.max_reuse_ratio,
+            resume=args.resume,
         )
         orchestrator.run()
 

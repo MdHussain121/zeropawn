@@ -983,6 +983,41 @@ void test_zc052() {
     std::cout << "[PASS] test_zc052\n";
 }
 
+void test_wp_m01_cpp_rules() {
+    // ZC-165: Halfmove clock >= 256 plies does not overflow uint8 during move execution
+    zeropawn::ChessGame g("4k3/8/8/8/8/8/8/4K3 w - - 255 1");
+    TEST_CHECK(g.half_move_clock() == 255, "halfmove 255 loaded");
+    TEST_CHECK(g.make_move_uci("e1e2"), "make move e1e2");
+    TEST_CHECK(g.half_move_clock() == 256, "halfmove clock increments to 256 without uint8 overflow");
+    TEST_CHECK(g.is_50_move_rule(), "50-move rule true at 256 halfmoves");
+    TEST_CHECK(g.make_move_uci("e8e7"), "make move e8e7");
+    TEST_CHECK(g.half_move_clock() == 257, "halfmove clock increments to 257");
+    TEST_CHECK(g.is_50_move_rule(), "50-move rule true at 257 halfmoves");
+
+    // ZC-167: index_to_move validates friendly piece color on source square
+    zeropawn::ChessGame start;
+    // In startpos, e3 (index where from_sq is e3) is empty
+    int empty_from_action = (2 * 8 + 4) * 73 + 0; // e3 to e4 (dir_id 0, dist 1)
+    TEST_CHECK(zeropawn::index_to_move(start, empty_from_action) == "", "index_to_move on empty square must return empty");
+    // Enemy piece on source square: e7 has black pawn, white is to move
+    int black_from_action = (6 * 8 + 4) * 73 + 0; // e7 square from white perspective
+    TEST_CHECK(zeropawn::index_to_move(start, black_from_action) == "", "index_to_move on enemy piece must return empty");
+
+    // ZC-171: is_repetition(0) must return false on non-repeated states
+    zeropawn::ChessGame rep_game;
+    TEST_CHECK(!rep_game.is_repetition(0), "startpos is_repetition(0) is false");
+    rep_game.make_move_uci("e2e4");
+    rep_game.make_move_uci("e7e5");
+    rep_game.make_move_uci("g1f3");
+    TEST_CHECK(!rep_game.is_repetition(0), "g1f3 is_repetition(0) is false");
+
+    // ZC-173: legal_moves_uci is deterministically sorted
+    auto legal_uci = start.legal_moves_uci();
+    TEST_CHECK(std::is_sorted(legal_uci.begin(), legal_uci.end()), "legal_moves_uci must be sorted");
+
+    std::cout << "[PASS] test_wp_m01_cpp_rules\n";
+}
+
 int main() {
     test_stub();
     test_board_basics();
@@ -1003,6 +1038,7 @@ int main() {
     test_mcts_config_validation();
     test_chess_rules_remediation();
     test_zc052();
+    test_wp_m01_cpp_rules();
     std::cout << "\nAll C++ tests passed successfully.\n";
     return 0;
 }

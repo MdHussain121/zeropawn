@@ -1,5 +1,6 @@
 #include "zeropawn/encoder.hpp"
 #include <algorithm>
+#include <cassert>
 #include <cstring>
 #include <utility>
 
@@ -209,6 +210,13 @@ std::string index_to_move(const ChessGame& game, int index) {
     int orig_from_file = from_c;
     int orig_to_rank = white_to_move ? to_r : (7 - to_r);
     int orig_to_file = to_c;
+
+    // Friendly piece color validation on source square (ZC-167)
+    chess::Square from_sq(orig_from_rank * 8 + orig_from_file);
+    auto piece = game.raw_board().at(from_sq);
+    chess::Color stm = white_to_move ? chess::Color::WHITE : chess::Color::BLACK;
+    assert(piece != chess::Piece::NONE && piece.color() == stm);
+    if (piece == chess::Piece::NONE || piece.color() != stm) return "";
 
     std::string uci = "";
     uci += static_cast<char>('a' + orig_from_file);

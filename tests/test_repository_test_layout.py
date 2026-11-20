@@ -37,16 +37,18 @@ def test_every_test_file_lives_under_tests():
 
 
 def test_the_known_root_tests_are_still_documented():
-    """Every entry of KNOWN_ROOT_TESTS must correspond to reality.
+    """Every entry of KNOWN_ROOT_TESTS must correspond to reality (ZC-251).
 
-    A documented name must either exist at the root or be listed here; since
-    the tuple is empty (S6-12), this passes unless a future editor documents
-    a file that neither exists nor is listed.
+    The set of root-level tests must strictly match KNOWN_ROOT_TESTS,
+    and every entry in KNOWN_ROOT_TESTS must actually exist at repository root.
     """
     stray = _root_level_tests()
+    assert stray == list(KNOWN_ROOT_TESTS), (
+        f"Mismatch between actual root tests {stray} and KNOWN_ROOT_TESTS {list(KNOWN_ROOT_TESTS)}"
+    )
 
     for name in KNOWN_ROOT_TESTS:
-        assert name in stray or not (REPO_ROOT / name).exists(), (
-            f"{name} is documented as a root level test file but it is neither "
-            "there nor listed in KNOWN_ROOT_TESTS"
+        assert (REPO_ROOT / name).is_file(), (
+            f"{name} is documented as a root level test file in KNOWN_ROOT_TESTS "
+            "but does not exist at repo root."
         )

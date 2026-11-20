@@ -51,3 +51,76 @@ def test_connect4_mcts_tactical():
     mcts = zeropawn_cpp.MCTS()
     res = mcts.search(c4, 50, eval_fn)
     assert res.best_action == 0
+
+
+def test_connect4_bare_filename_save_path(tmp_path, monkeypatch):
+    """ZC-211: train_connect4 must not crash on bare filename save_path."""
+    from python.train.train_connect4 import train_connect4
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    bare_filename = "connect4_bare_model.pt"
+    saved = train_connect4(num_games=1, sims=2, batch_size=2, save_path=bare_filename, seed=42)
+    assert os.path.isfile(saved)
+    assert os.path.exists(bare_filename)
+
+
+def test_connect4_seed_reproducibility():
+    """ZC-242: Seed parameter must ensure reproducible selfplay and training trajectories."""
+    from python.train.train_connect4 import play_selfplay_game
+    from python.model.connect4_net import Connect4Net
+    import torch
+
+    model = Connect4Net()
+    model.eval()
+
+    samples1, winner1 = play_selfplay_game(model, mcts_sims=5, temp=1.0, seed=12345)
+    samples2, winner2 = play_selfplay_game(model, mcts_sims=5, temp=1.0, seed=12345)
+
+    assert winner1 == winner2
+    assert len(samples1) == len(samples2)
+    for s1, s2 in zip(samples1, samples2):
+        np.testing.assert_array_equal(s1[0], s2[0])
+        np.testing.assert_allclose(s1[1], s2[1], atol=1e-5)
+        assert s1[2] == s2[2]
+
+
+def test_connect4_opening_book_lookup_guarded():
+    """ZC-169: Opening book lookup must not crash on Connect4 state."""
+    from python.data.opening_book import OpeningBook
+
+    c4 = zeropawn_cpp.Connect4()
+    book = OpeningBook(enabled=True)
+
+    # Looking up or checking book membership on Connect4 must safely return None / False
+    assert book.is_in_book(c4) is False
+    assert book.lookup(c4) is None
+    assert book.get_move(c4) is None
+
+
+def test_connect4_dynamic_sample_bytes_and_replay_buffer(tmp_path):
+    """ZC-170: Buffer RAM calculation must compute sample bytes dynamically from game shape."""
+    from python.train.train_connect4 import estimate_connect4_sample_bytes
+    from python.selfplay.replay_buffer import ReplayBuffer
+
+    c4_sample_bytes = estimate_connect4_sample_bytes()
+    # Connect4: (3 * 6 * 7 * 4) + (7 * 4) + 8 + 1 + 4 + 8 = 553 bytes
+    assert c4_sample_bytes == 553
+    # Compare with hardcoded chess byte count of 23,573 bytes
+    chess_bytes = (19 * 8 * 8 * 4) + (4672 * 4) + 8 + 1 + 4 + 8
+    assert chess_bytes == 23573
+    assert c4_sample_bytes < chess_bytes / 40
+
+    # Test ReplayBuffer with Connect4 shape
+    buf = ReplayBuffer(
+        buffer_dir=tmp_path / "c4_buf",
+        capacity=100,
+        in_memory=True,
+        in_channels=3,
+        height=6,
+        width=7,
+        num_actions=7,
+    )
+    assert buf.in_memory is True
+    assert buf.planes.shape == (100, 3, 6, 7)
+    assert buf.visits.shape == (100, 7)

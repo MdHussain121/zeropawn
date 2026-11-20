@@ -233,3 +233,85 @@ def test_forward_fp16_policy_mask_no_nan():
     assert torch.allclose(
         probs.sum(dim=-1), torch.ones(batch_size, dtype=torch.float16), atol=1e-3
     ), "Probabilities must sum to 1"
+
+
+def test_wdl_logits_to_value_bfloat16_precision():
+    """ZC-174: wdl_logits_to_value upcasts to float32, preventing bfloat16 quantization jitter."""
+    # Subtle logits where bfloat16 rounding error causes jitter
+    logits_f32 = torch.tensor([[1.2345, -0.4567, 0.7891]], dtype=torch.float32)
+    logits_bf16 = logits_f32.to(dtype=torch.bfloat16)
+
+    # Calling ChessNet.wdl_logits_to_value
+    val = ChessNet.wdl_logits_to_value(logits_bf16)
+    assert val.dtype == torch.float32, "wdl_logits_to_value should return float32"
+
+    # Compare with pure float32 expected value
+    expected_probs = torch.softmax(logits_f32, dim=-1)
+    expected_val = expected_probs[..., 0] - expected_probs[..., 2]
+
+    # Without upcast, bfloat16 softmax and subtraction introduces +- 0.02 error.
+    # With upcast, the expected error is < 0.005 (only initial representation error)
+    diff = (val - expected_val).abs().item()
+    assert diff < 0.005, f"Value error {diff} exceeds threshold"
+
+
+def test_validate_arch_in_channels():
+    """ZC-175: _validate_arch and load_state_dict_weights validate in_channels."""
+    from python.model.chess_net import _validate_arch, load_state_dict_weights
+    from python.train.train_supervised import _validate_arch as _validate_arch_sl
+
+    model = ChessNet(in_channels=19, num_blocks=4, num_filters=64)
+    assert hasattr(model, "in_channels"), "ChessNet must expose in_channels attribute"
+    assert model.in_channels == 19
+
+    sd = model.state_dict()
+
+    # 1. Metadata in_channels mismatch
+    ckpt_mismatch = {
+        "model": sd,
+        "num_blocks": 4,
+        "num_filters": 64,
+        "in_channels": 3,
+    }
+    with pytest.raises(ValueError, match="Architecture mismatch.*in_channels=3.*19"):
+        load_state_dict_weights(model, ckpt_mismatch)
+
+    with pytest.raises(ValueError, match="in_channels"):
+        _validate_arch(ckpt_mismatch, model, 4, 64)
+
+    with pytest.raises(RuntimeError, match="in_channels"):
+        _validate_arch_sl(ckpt_mismatch, model, 4, 64, "dummy_path")
+
+    # 2. Weights stem_conv.weight in_channels mismatch (e.g. 3 channels instead of 19)
+    sd_wrong_stem = {k: v.clone() for k, v in sd.items()}
+    sd_wrong_stem["stem_conv.weight"] = torch.randn(64, 3, 3, 3)
+
+    with pytest.raises(ValueError, match="Architecture mismatch.*3 input channels.*19"):
+        load_state_dict_weights(model, sd_wrong_stem)
+
+    with pytest.raises(ValueError, match="input channels"):
+        _validate_arch({"model": sd_wrong_stem}, model, 4, 64)
+
+    with pytest.raises(RuntimeError, match="input channels"):
+        _validate_arch_sl({"model": sd_wrong_stem}, model, 4, 64, "dummy_path")
+
+
+def test_log_softmax_fp32_underflow():
+    """ZC-176: log_softmax executed in float32 avoids gradient underflow on large negative logits."""
+    from python.model.chess_net import log_softmax_fp32
+    from python.train.train_rl import _masked_policy_entropy
+
+    # Create bfloat16 logits with large negative masked value (-1e9)
+    logits_bf16 = torch.randn(2, 64, dtype=torch.bfloat16)
+    mask = torch.ones(2, 64, dtype=torch.bool)
+    mask[:, 32:] = False  # Mask half of the actions
+
+    entropy = _masked_policy_entropy(logits_bf16, mask)
+    assert torch.isfinite(entropy), "Masked policy entropy must be finite"
+    assert entropy.item() > 0.0, "Entropy must be positive"
+
+    # Direct log_softmax_fp32 check
+    logits_with_mask = logits_bf16.float().masked_fill(~mask, -1e9)
+    log_probs = log_softmax_fp32(logits_with_mask)
+    assert log_probs.dtype == torch.float32
+    assert torch.isfinite(log_probs[:, :32]).all(), "Unmasked log probabilities must be finite"

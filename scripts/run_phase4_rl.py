@@ -121,16 +121,7 @@ class SafetyTriggerException(Exception):
     pass
 
 
-def pacing_target_step(total_added: int, batch_size: int, max_reuse_ratio: int) -> int:
-    """Maximum RL training steps the buffer's production supports (pacing gate).
-
-    Each full-search position may be reused at most ``max_reuse_ratio`` times,
-    giving ``total_added * max_reuse_ratio / batch_size`` supported steps, with
-    a floor of 500 so a fresh run can take its first steps before much data
-    exists. Compared against run-local RL steps only (never an inherited
-    supervised counter).
-    """
-    return max(500, int((total_added * max_reuse_ratio) / batch_size))
+from python.selfplay.pacing_regulator import PacingRegulator, pacing_target_step
 
 
 def puzzle_decline_trips(history: list[float], band: float = 0.015) -> bool:
@@ -2293,9 +2284,9 @@ class Phase4Orchestrator:
                     f"fell >35% below 50-step baseline ({baseline_entropy:.3f})."
                 )
 
-        # Check 4: Sustained low GPU utilization (< 60%)
+        # Check 4: Sustained low GPU utilization (< 60%) (ZC-205: stall increases on zero GPU activity)
         gpu_util = telemetry.get("gpu_utilization", 0.0)
-        if gpu_util > 0.0 and gpu_util < 60.0:
+        if gpu_util is not None and 0.0 <= float(gpu_util) < 60.0:
             self.low_gpu_util_counter += 1
             if self.low_gpu_util_counter >= 120:  # sustained over 120 checks (~10 minutes)
                 self._note_trigger(
@@ -2720,7 +2711,32 @@ class Phase4Orchestrator:
             # Check if baseline evaluation (Cycle 0) was already recorded in eval_history.csv
             has_baseline_eval = False
             latest_solve_rate = None
-            target_games = 2 if self.is_verify_mode else 100
+            # ZC-204: Dynamically parse expected game count from match summary JSON or configuration
+            target_games = None
+            match_summary_files = [
+                self.log_dir / "matches" / "match_summary.json",
+                self.log_dir / "matches" / "eval_step0_summary.json",
+                self.log_dir / "match_summary.json",
+            ]
+            for ms_file in match_summary_files:
+                if ms_file.exists():
+                    try:
+                        with open(ms_file, "r", encoding="utf-8") as f:
+                            ms_data = json.load(f)
+                            if isinstance(ms_data, dict):
+                                parsed_g = (
+                                    ms_data.get("total_games")
+                                    or ms_data.get("games")
+                                    or ms_data.get("num_games")
+                                )
+                                if parsed_g is not None:
+                                    target_games = int(parsed_g)
+                                    break
+                    except Exception as e:
+                        logger.debug("Failed to read match summary %s: %s", ms_file, e)
+            if target_games is None:
+                configured_openings = 1 if self.is_verify_mode else int(getattr(self, "eval_openings", 50))
+                target_games = configured_openings * 2
             if self.eval_csv_path.exists():
                 with open(self.eval_csv_path, "r", encoding="utf-8") as f:
                     reader = csv.reader(f)
@@ -2865,7 +2881,24 @@ class Phase4Orchestrator:
                 busy_t0 = time.perf_counter()
                 try:
                     train_metrics = self.trainer.train_step()
-                    self._consecutive_train_failures = 0
+                    if train_metrics.get("skipped_batch"):
+                        # ZC-202: Preserve and increment failure counter across non-finite skips
+                        self._consecutive_train_failures += 1
+                        logger.warning(
+                            f"[TRAIN SKIP] non-finite loss/grad skipped ({self._consecutive_train_failures}/{self._max_consecutive_train_failures}): {train_metrics.get('skip_reason')}"
+                        )
+                        self._event(
+                            "TRAIN_STEP_SKIPPED",
+                            f"reason={train_metrics.get('skip_reason')} consecutive={self._consecutive_train_failures}",
+                        )
+                        if self._consecutive_train_failures >= self._max_consecutive_train_failures:
+                            raise RuntimeError(
+                                f"Phase 4 trainer encountered {self._consecutive_train_failures} consecutive train_step failures (non-finite skips); stopping"
+                            )
+                        time.sleep(0.5)
+                        continue
+                    else:
+                        self._consecutive_train_failures = 0
                 except Exception as exc:
                     self._consecutive_train_failures += 1
                     logger.error(

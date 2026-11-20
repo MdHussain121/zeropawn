@@ -53,6 +53,7 @@ def main() -> int:
     registry = json.loads(reg_path.read_text(encoding="utf-8"))
     failures = []
     missing = []
+    unvalidated = []
     verified = 0
     for rec in registry.get("checkpoints", []):
         f = artifact_root / rec["file"]
@@ -62,14 +63,20 @@ def main() -> int:
                 failures.append(f"{rec['id']}: registered 'verified' but file is GONE")
             continue
         sha = compute_sha256(f)
-        if rec.get("status") != "missing" and sha != rec.get("sha256"):
+        reg_sha = rec.get("sha256")
+        if reg_sha is None:
+            # Treat null sha256 as unvalidated rather than raising TypeError (ZC-209)
+            unvalidated.append(rec["id"])
+            print(f"[UNVALIDATED] {rec['id']}: sha256 is null on disk={sha[:16]}...")
+            continue
+        if rec.get("status") != "missing" and sha != reg_sha:
             failures.append(
-                f"{rec['id']}: hash mismatch registry={rec.get('sha256')[:16]}... disk={sha[:16]}..."
+                f"{rec['id']}: hash mismatch registry={reg_sha[:16]}... disk={sha[:16]}..."
             )
             continue
         if rec.get("status") == "missing":
             # A 'missing' record whose file reappeared with the same hash gets promoted.
-            if sha == rec.get("sha256") and len(rec.get("sha256", "")) == 64:
+            if sha == reg_sha and len(reg_sha) == 64:
                 rec["status"] = "verified"
                 rec["recovery_status"] = "RECOVERED and re-verified on disk."
                 verified += 1
@@ -85,7 +92,7 @@ def main() -> int:
         print(f"[OK] {rec['id']}: sha256={sha[:16]}... step={info.step}")
 
     print(
-        f"\nRegistry: {verified} verified on disk, {len(missing)} missing, {len(failures)} failures"
+        f"\nRegistry: {verified} verified on disk, {len(unvalidated)} unvalidated, {len(missing)} missing, {len(failures)} failures"
     )
     for f_ in failures:
         print(f"FAIL: {f_}", file=sys.stderr)

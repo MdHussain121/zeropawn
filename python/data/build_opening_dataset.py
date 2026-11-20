@@ -24,6 +24,7 @@ import numpy as np
 import python  # noqa: F401  (ensures zeropawn_cpp + DLL paths)
 import zeropawn_cpp
 from python.data.opening_corpus import OpeningCorpus
+import python.data.fen_utils  # noqa: F401
 from python.data.build_dataset import OUTCOME_UNAVAILABLE
 from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
 
@@ -172,6 +173,50 @@ def build_opening_dataset(
     _write_dataset_split(train_dir, train_samples, "train")
     _write_dataset_split(val_dir, val_samples, "val")
 
+    # ZC-183: Opening dataset builder emits BuildRecord provenance
+    from python.data.dataset_contract import BuildRecord, detect_git_commit, sha256_file
+
+    outputs: Dict[str, Dict[str, str]] = {}
+    for s_name, s_dir in [("train", train_dir), ("val", val_dir)]:
+        outputs[s_name] = {}
+        for f_name in (
+            "planes.bin",
+            "moves.bin",
+            "outcomes.bin",
+            "game_ids.bin",
+            "plies.bin",
+            "value_targets.bin",
+            "policy_targets.bin",
+            "stm.bin",
+        ):
+            p = s_dir / f_name
+            if p.is_file():
+                outputs[s_name][f_name] = sha256_file(p)
+
+    summary = {
+        "output_dir": str(output_dir),
+        "total_samples": len(train_samples) + len(val_samples),
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+    }
+
+    BuildRecord(
+        builder="python.data.build_opening_dataset.build_opening_dataset",
+        source={"type": "OpeningCorpus", "num_positions": len(corpus.positions)},
+        config={
+            "val_ratio": val_ratio,
+            "include_all_qualified": include_all_qualified,
+            "seed": seed,
+        },
+        label_semantics={
+            "role": "unified",
+            "description": "Supervised opening positions with policy targets and masked deep values",
+        },
+        counts={k: v for k, v in summary.items() if k != "output_dir"},
+        outputs=outputs,
+        git_commit=detect_git_commit(),
+    ).write(output_dir)
+
     # Final explicit validation of splits
     from python.data.dataset_validation import validate_split, write_receipt
     for d, s in [(train_dir, "train"), (val_dir, "val")]:
@@ -184,12 +229,6 @@ def build_opening_dataset(
         
         write_receipt(d, {s: rep}, overall=rep.overall)
 
-    summary = {
-        "output_dir": str(output_dir),
-        "total_samples": len(train_samples) + len(val_samples),
-        "train_samples": len(train_samples),
-        "val_samples": len(val_samples),
-    }
     logger.info("Built opening supervised dataset: %s", summary)
     return summary
 
@@ -223,11 +262,13 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
             with open(p, 'wb') as f:
                 pass
         
+        from python.data.dataset_contract import CURRENT_SCHEMA_VERSION
         metadata = {
             "num_samples": 0,
             "planes_shape": [19, 8, 8],
             "split": split_name,
             "kind": "openings",
+            "schema_version": CURRENT_SCHEMA_VERSION,
         }
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2)
@@ -238,43 +279,85 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
         write_receipt(split_dir, {split_name: rep}, overall="pass")
         return
 
+    # ZC-185: Write to .part files and explicitly close memmaps before atomic rename
+    planes_path_part = split_dir / "planes.bin.part"
+    moves_path_part = split_dir / "moves.bin.part"
+    outcomes_path_part = split_dir / "outcomes.bin.part"
+    game_ids_path_part = split_dir / "game_ids.bin.part"
+    plies_path_part = split_dir / "plies.bin.part"
+    stm_path_part = split_dir / "stm.bin.part"
+    val_targets_path_part = split_dir / "value_targets.bin.part"
+    policy_targets_path_part = split_dir / "policy_targets.bin.part"
+
     planes_mm = np.memmap(
-        planes_path, dtype=np.float32, mode="w+", shape=(num, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
+        planes_path_part, dtype=np.float32, mode="w+", shape=(num, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
     )
-    moves_mm = np.memmap(moves_path, dtype=np.int16, mode="w+", shape=(num,))
-    outcomes_mm = np.memmap(outcomes_path, dtype=np.uint8, mode="w+", shape=(num,))
-    game_ids_mm = np.memmap(game_ids_path, dtype=np.uint64, mode="w+", shape=(num,))
-    plies_mm = np.memmap(plies_path, dtype=np.int16, mode="w+", shape=(num,))
-    stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="w+", shape=(num,))
-    val_targets_mm = np.memmap(val_targets_path, dtype=np.float32, mode="w+", shape=(num, 3))
+    moves_mm = np.memmap(moves_path_part, dtype=np.int16, mode="w+", shape=(num,))
+    outcomes_mm = np.memmap(outcomes_path_part, dtype=np.uint8, mode="w+", shape=(num,))
+    game_ids_mm = np.memmap(game_ids_path_part, dtype=np.uint64, mode="w+", shape=(num,))
+    plies_mm = np.memmap(plies_path_part, dtype=np.int16, mode="w+", shape=(num,))
+    stm_mm = np.memmap(stm_path_part, dtype=np.uint8, mode="w+", shape=(num,))
+    val_targets_mm = np.memmap(val_targets_path_part, dtype=np.float32, mode="w+", shape=(num, 3))
     policy_targets_mm = np.memmap(
-        policy_targets_path, dtype=np.float32, mode="w+", shape=(num, NUM_ACTIONS)
+        policy_targets_path_part, dtype=np.float32, mode="w+", shape=(num, NUM_ACTIONS)
     )
 
-    for i, s in enumerate(samples):
-        planes_mm[i] = s["planes"]
-        moves_mm[i] = np.int16(s["move_idx"])
-        outcomes_mm[i] = np.uint8(s["outcome"])
-        game_ids_mm[i] = np.uint64(i + 1)
-        plies_mm[i] = np.int16(s["ply"])
-        stm_mm[i] = np.uint8(1 if s["side_to_move"] else 0)
-        val_targets_mm[i] = s["value_target"]
-        policy_targets_mm[i] = s["policy_dist"]
+    try:
+        for i, s in enumerate(samples):
+            planes_mm[i] = s["planes"]
+            moves_mm[i] = np.int16(s["move_idx"])
+            outcomes_mm[i] = np.uint8(s["outcome"])
+            game_ids_mm[i] = np.uint64(i + 1)
+            plies_mm[i] = np.int16(s["ply"])
+            stm_mm[i] = np.uint8(1 if s["side_to_move"] else 0)
+            val_targets_mm[i] = s["value_target"]
+            policy_targets_mm[i] = s["policy_dist"]
 
-    planes_mm.flush()
-    moves_mm.flush()
-    outcomes_mm.flush()
-    game_ids_mm.flush()
-    plies_mm.flush()
-    stm_mm.flush()
-    val_targets_mm.flush()
-    policy_targets_mm.flush()
+        planes_mm.flush()
+        moves_mm.flush()
+        outcomes_mm.flush()
+        game_ids_mm.flush()
+        plies_mm.flush()
+        stm_mm.flush()
+        val_targets_mm.flush()
+        policy_targets_mm.flush()
+    finally:
+        for mm in (
+            planes_mm,
+            moves_mm,
+            outcomes_mm,
+            game_ids_mm,
+            plies_mm,
+            stm_mm,
+            val_targets_mm,
+            policy_targets_mm,
+        ):
+            try:
+                mm._mmap.close()
+            except (AttributeError, ValueError, OSError):
+                pass
+        del planes_mm, moves_mm, outcomes_mm, game_ids_mm, plies_mm, stm_mm, val_targets_mm, policy_targets_mm
 
+    # Atomically rename .part files to final .bin files now that memmaps are closed
+    for p_part, p_final in (
+        (planes_path_part, planes_path),
+        (moves_path_part, moves_path),
+        (outcomes_path_part, outcomes_path),
+        (game_ids_path_part, game_ids_path),
+        (plies_path_part, plies_path),
+        (stm_path_part, stm_path),
+        (val_targets_path_part, val_targets_path),
+        (policy_targets_path_part, policy_targets_path),
+    ):
+        p_part.replace(p_final)
+
+    from python.data.dataset_contract import CURRENT_SCHEMA_VERSION
     metadata = {
         "num_samples": num,
         "planes_shape": [19, 8, 8],
         "split": split_name,
         "kind": "openings",
+        "schema_version": CURRENT_SCHEMA_VERSION,
     }
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)

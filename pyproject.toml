@@ -49,10 +49,22 @@ dev = [
 [project.scripts]
 zeropawn = "python.cli.main:main"
 
+# ZC-258: Include compatibility shim in wheel so legacy imports continue to function.
+[tool.setuptools]
+py-modules = ["chessrl_cpp"]
+
 # The wheel is a functional distribution: it ships the python/ library, the
 # zeropawn/ shim (so `python -m zeropawn` works installed), the checkpoint
 # registry + presets as package data, and the staged native extension
 # (python/_native, copied from build/cpp/ by scripts/build_wheel.py).
+#
+# ZC-260 (Namespace Isolation Analysis & Contract):
+# The codebase internally uses ~1,200 absolute imports rooted at `python.*`.
+# Re-mapping `python/` to `zeropawn` via `package-dir` causes all internal
+# imports to fail unless the entire codebase (100+ files) is rewritten, which
+# violates the strict rule against sweeping refactors and scope creep.
+# Therefore, `pyproject.toml` packages both `python*` (internal engine implementation)
+# and `zeropawn*` (canonical distribution shim and entrypoint namespace).
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["python*", "zeropawn*"]

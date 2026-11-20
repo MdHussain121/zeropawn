@@ -36,12 +36,13 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import psutil
 import torch
@@ -51,9 +52,11 @@ sys.path.insert(0, str(ROOT))
 
 import python  # noqa: F401
 import zeropawn_cpp
-from python.cli.common import get_default_checkpoint_path
+from python.cli.common import REPO_ROOT, get_default_checkpoint_path
 from python.eval.sprt import compute_sprt_llr
 from python.model.chess_net import ChessNet
+
+DEFAULT_OPENINGS_PATH = (REPO_ROOT / "data" / "openings" / "eval_openings_50.epd").resolve()
 
 # Shared F-01/S5-05 classification contract: ONE implementation of the
 # capped-game (cap != draw) semantics for MatchRunner and this SPRT harness.
@@ -232,8 +235,21 @@ def check_ram_watchdog(max_sys_percent: float = 90.0, max_proc_mb: float = 4096.
 
 def _load_model(path: str, device: str) -> torch.nn.Module:
     ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
-    model = ChessNet(num_blocks=12, num_filters=128).to(device)
+    num_blocks = ckpt.get("num_blocks") or ckpt.get("arch_blocks") if isinstance(ckpt, dict) else None
+    num_filters = ckpt.get("num_filters") or ckpt.get("arch_filters") if isinstance(ckpt, dict) else None
+    sd = ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
+    if isinstance(sd, dict):
+        if num_filters is None:
+            stem = sd.get("stem_conv.weight")
+            if stem is not None and hasattr(stem, "shape") and len(stem.shape) > 0:
+                num_filters = int(stem.shape[0])
+        if num_blocks is None:
+            b_ids = {int(k.split(".")[1]) for k in sd if k.startswith("blocks.") and k.split(".")[1].isdigit()}
+            if b_ids:
+                num_blocks = len(b_ids)
+    num_blocks = int(num_blocks or 12)
+    num_filters = int(num_filters or 128)
+    model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).to(device)
     model.load_state_dict(sd)
     model.eval()
     return model
@@ -251,6 +267,7 @@ class SprtMatchRunner:
         workers: int = 8,
         cap_policy: str = "exclude",
         sprt_variance: str = "empirical",
+        openings_path: Optional[Union[str, Path]] = None,
     ):
         if cap_policy not in VALID_CAP_POLICIES:
             raise ValueError(
@@ -272,7 +289,12 @@ class SprtMatchRunner:
             else _load_model(base_checkpoint, device)
         )
 
-        self.openings = self._load_openings(Path("data/openings/eval_openings_50.epd"))
+        if openings_path is None:
+            self.openings_path = DEFAULT_OPENINGS_PATH
+        else:
+            p = Path(openings_path)
+            self.openings_path = p.resolve() if p.is_absolute() else (REPO_ROOT / p).resolve()
+        self.openings = self._load_openings(self.openings_path)
 
     @staticmethod
     def _load_openings(path: Path) -> list[str]:
@@ -487,7 +509,32 @@ class SprtMatchRunner:
                     games_played = saved.get("games", [])
                     print(f"Resuming {name}: loaded {len(games_played)} existing games")
             except Exception as e:
-                print(f"Warning: could not load state file {state_file}: {e}")
+                # Do NOT silently reset match on corrupt state; try temporary files or preserve state (ZC-219)
+                tmp_candidates = sorted(state_file.parent.glob(f"{state_file.name}.tmp*"))
+                recovered = False
+                for tc in tmp_candidates:
+                    try:
+                        with open(tc, "r", encoding="utf-8") as tf:
+                            saved = json.load(tf)
+                            games_played = saved.get("games", [])
+                            print(f"Recovered {len(games_played)} games from temporary state {tc}")
+                            recovered = True
+                            break
+                    except Exception:
+                        continue
+                if not recovered:
+                    backup = state_file.with_name(f"{state_file.name}.corrupt.{int(time.time())}")
+                    print(f"ERROR: could not load state file {state_file}: {e}")
+                    print(f"Preserving damaged state to {backup} to prevent loss")
+                    try:
+                        import shutil
+
+                        shutil.copy2(state_file, backup)
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"Corrupted SPRT state file at {state_file}: {e}. Preserved as {backup}."
+                    ) from e
 
         def _tally() -> dict[str, Any]:
             # Audit S5-05: reclassify EVERY record through the shared F-01
@@ -629,35 +676,36 @@ class SprtMatchRunner:
                 flush=True,
             )
 
-            with open(state_file, "w", encoding="utf-8") as sf:
-                json.dump(
-                    {
-                        "name": name,
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "git_commit": _git_commit(),
-                        "cand_cfg": cand_cfg,
-                        "base_cfg": base_cfg,
-                        "cap_policy": cap_policy,
-                        "candidate_checkpoint": self.candidate_checkpoint,
-                        "candidate_checkpoint_sha256": _file_sha256(self.candidate_checkpoint),
-                        "base_checkpoint": self.base_checkpoint,
-                        "base_checkpoint_sha256": _file_sha256(self.base_checkpoint),
-                        "device": str(self.device),
-                        "sims": self.sims,
-                        "openings_file": "data/openings/eval_openings_50.epd",
-                        "openings_sha256": _file_sha256("data/openings/eval_openings_50.epd"),
-                        "sprt": sprt,
-                        # Audit S5-05: explicit cap accounting so the
-                        # capped-excluded share of the sample is visible.
-                        "capped_games": counts["capped_games"],
-                        "capped_candidate_white": counts["capped_candidate_white"],
-                        "capped_candidate_black": counts["capped_candidate_black"],
-                        "uncounted_games": counts["uncounted_games"],
-                        "games": games_played,
-                    },
-                    sf,
-                    indent=2,
-                )
+            state_data = {
+                "name": name,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "git_commit": _git_commit(),
+                "cand_cfg": cand_cfg,
+                "base_cfg": base_cfg,
+                "cap_policy": cap_policy,
+                "candidate_checkpoint": self.candidate_checkpoint,
+                "candidate_checkpoint_sha256": _file_sha256(self.candidate_checkpoint),
+                "base_checkpoint": self.base_checkpoint,
+                "base_checkpoint_sha256": _file_sha256(self.base_checkpoint),
+                "device": str(self.device),
+                "sims": self.sims,
+                "openings_file": str(self.openings_path),
+                "openings_sha256": _file_sha256(self.openings_path),
+                "sprt": sprt,
+                # Audit S5-05: explicit cap accounting so the
+                # capped-excluded share of the sample is visible.
+                "capped_games": counts["capped_games"],
+                "capped_candidate_white": counts["capped_candidate_white"],
+                "capped_candidate_black": counts["capped_candidate_black"],
+                "uncounted_games": counts["uncounted_games"],
+                "games": games_played,
+            }
+            tmp_state_file = state_file.with_name(f"{state_file.name}.tmp.{os.getpid()}")
+            with open(tmp_state_file, "w", encoding="utf-8") as sf:
+                json.dump(state_data, sf, indent=2)
+                sf.flush()
+                os.fsync(sf.fileno())
+            os.replace(tmp_state_file, state_file)
 
             if sprt["decision"] != "CONTINUE":
                 lb_str = (
@@ -686,8 +734,8 @@ class SprtMatchRunner:
             "cap_policy": cap_policy,
             "device": str(self.device),
             "sims": self.sims,
-            "openings_file": "data/openings/eval_openings_50.epd",
-            "openings_sha256": _file_sha256("data/openings/eval_openings_50.epd"),
+            "openings_file": str(self.openings_path),
+            "openings_sha256": _file_sha256(self.openings_path),
             "sprt": sprt,
             "final_status": final_status,
             "games_count": len(games_played),

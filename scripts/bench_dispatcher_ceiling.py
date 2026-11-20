@@ -106,7 +106,9 @@ def run_burst_trial(
     emit_report(
         event_line("TRIAL", f"burst K={burst_k} threads={num_games} duration={duration_sec:.0f}s")
     )
-    device = torch.device(device_str if torch.cuda.is_available() else "cpu")
+    use_cuda = device_str.lower() in ("cuda", "gpu") and torch.cuda.is_available()
+    device = torch.device("cuda" if use_cuda else "cpu")
+    device_type = device.type
     ckpt_path = REPO_ROOT / "models/checkpoints_scaled/best_model.pt"
 
     server = InferenceServer(
@@ -176,6 +178,7 @@ def run_burst_trial(
     res = {
         "burst_k": burst_k,
         "num_games": num_games,
+        "device": device_type,
         "duration_sec": round(elapsed, 2),
         "total_requests": total_reqs,
         "throughput_reqs_per_sec": round(reqs_per_sec, 1),
@@ -185,17 +188,23 @@ def run_burst_trial(
         "p90_latency_ms": round(p90, 2),
         "p95_latency_ms": round(p95, 2),
         "p99_latency_ms": round(p99, 2),
-        "gpu_inference_latency_ms": round(avg_inference_latency_ms, 2),
+        "inference_latency_ms": round(avg_inference_latency_ms, 2),
+        f"{device_type}_inference_latency_ms": round(avg_inference_latency_ms, 2),
         "estimated_unbox_wait_ms": round(est_unbox_ms, 2),
         "timeout_flushes": aggregator.flush_timeout_count,
         "capacity_flushes": aggregator.flush_capacity_count,
     }
+    if device_type == "cuda":
+        res["gpu_inference_latency_ms"] = round(avg_inference_latency_ms, 2)
+
+    dev_name = "GPU" if device_type == "cuda" else "CPU"
     logger.info(
-        "K=%d | Req/s: %.1f | Avg Batch: %.2f | p95 Latency: %.2f ms | GPU Latency: %.2f ms | Unbox/Wait: %.2f ms",
+        "K=%d | Req/s: %.1f | Avg Batch: %.2f | p95 Latency: %.2f ms | %s Latency: %.2f ms | Unbox/Wait: %.2f ms",
         burst_k,
         reqs_per_sec,
         avg_batch_size,
         p95,
+        dev_name,
         avg_inference_latency_ms,
         est_unbox_ms,
     )
@@ -216,11 +225,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--duration", type=float, default=20.0, help="Duration per K burst trial")
     parser.add_argument("--games", type=int, default=24, help="Number of stub game threads")
+    parser.add_argument("--device", type=str, default="cuda", help="Target device (cuda or cpu)")
     args = parser.parse_args()
 
     results = []
     for k in [1, 2, 4, 8]:
-        r = run_burst_trial(burst_k=k, num_games=args.games, duration_sec=args.duration)
+        r = run_burst_trial(burst_k=k, num_games=args.games, duration_sec=args.duration, device_str=args.device)
         results.append(r)
 
     out_file = REPO_ROOT / "docs/perf/dispatcher_ceiling_results.json"

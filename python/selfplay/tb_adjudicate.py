@@ -23,7 +23,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 import chess
 import chess.syzygy
@@ -37,14 +37,21 @@ class TablebaseAdjudicator:
     _instance: Optional["TablebaseAdjudicator"] = None
     _init_lock: threading.Lock = threading.Lock()
 
-    def __init__(self, tablebase_path: Optional[str] = None, max_pieces: int = 5) -> None:
-        if tablebase_path:
-            p = Path(tablebase_path)
-            if not p.is_absolute() and not p.is_dir():
-                candidate = Path(__file__).resolve().parent.parent.parent / p
-                if candidate.is_dir():
-                    tablebase_path = str(candidate)
-        self.tablebase_path = tablebase_path
+    @staticmethod
+    def _resolve_tablebase_path(tablebase_path: Optional[Union[str, Path]]) -> Optional[str]:
+        """Resolve tablebase path to a canonical absolute string using Path.resolve() (ZC-189, TB-03)."""
+        if not tablebase_path:
+            return None
+        p = Path(tablebase_path)
+        if not p.is_absolute() and not p.is_dir():
+            candidate = Path(__file__).resolve().parent.parent.parent / p
+            if candidate.is_dir():
+                return str(candidate.resolve())
+        return str(p.resolve())
+
+    def __init__(self, tablebase_path: Optional[Union[str, Path]] = None, max_pieces: int = 5) -> None:
+        resolved_path = self._resolve_tablebase_path(tablebase_path)
+        self.tablebase_path = resolved_path
         self.max_pieces = max_pieces
         self.tablebase: Optional[chess.syzygy.Tablebase] = None
         self._probe_lock: threading.Lock = threading.Lock()
@@ -70,14 +77,14 @@ class TablebaseAdjudicator:
         self.total_probe_time_sec: float = 0.0
         self.total_lock_wait_sec: float = 0.0
 
-        if tablebase_path and os.path.isdir(tablebase_path):
+        if self.tablebase_path and os.path.isdir(self.tablebase_path):
             try:
-                self.tablebase = chess.syzygy.open_tablebase(tablebase_path)
+                self.tablebase = chess.syzygy.open_tablebase(self.tablebase_path)
                 logger.info(
-                    "Loaded Syzygy tablebases from %s (max_pieces=%d)", tablebase_path, max_pieces
+                    "Loaded Syzygy tablebases from %s (max_pieces=%d)", self.tablebase_path, max_pieces
                 )
             except Exception as e:
-                logger.error("Failed to open tablebase at %s: %s", tablebase_path, e)
+                logger.error("Failed to open tablebase at %s: %s", self.tablebase_path, e)
                 self.tablebase = None
 
     def close(self) -> None:
@@ -113,18 +120,19 @@ class TablebaseAdjudicator:
     @classmethod
     def get_instance(
         cls,
-        tablebase_path: Optional[str] = None,
+        tablebase_path: Optional[Union[str, Path]] = None,
         max_pieces: int = 5,
     ) -> "TablebaseAdjudicator":
         """Get or initialize process-wide singleton."""
+        resolved_path = cls._resolve_tablebase_path(tablebase_path)
         with cls._init_lock:
             if cls._instance is None:
-                cls._instance = cls(tablebase_path=tablebase_path, max_pieces=max_pieces)
-            elif tablebase_path is not None and cls._instance.tablebase_path != tablebase_path:
+                cls._instance = cls(tablebase_path=resolved_path, max_pieces=max_pieces)
+            elif resolved_path is not None and cls._instance.tablebase_path != resolved_path:
                 # Update tablebase path if changed: safely close old handles to prevent leaks (SY-05)
                 if cls._instance is not None:
                     cls._instance.close()
-                cls._instance = cls(tablebase_path=tablebase_path, max_pieces=max_pieces)
+                cls._instance = cls(tablebase_path=resolved_path, max_pieces=max_pieces)
             return cls._instance
 
     @classmethod

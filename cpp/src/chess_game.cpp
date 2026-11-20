@@ -126,7 +126,7 @@ std::string validate_fen_structure(std::string_view fen) {
     }
 
     // Counters (fields 5/6): digits only, within the ranges representable by
-    // the vendored storage (halfmove clock uint8, ply counter uint16). A
+    // the vendored storage (halfmove clock uint16, ply counter uint16). A
     // negative or overflowing value would wrap silently and corrupt
     // draw-state behavior.
     const auto valid_counter = [](std::string_view field, long long min_value,
@@ -250,6 +250,8 @@ std::vector<std::string> ChessGame::legal_moves_uci() const {
     for (const auto& m : moves) {
         result.push_back(chess::uci::moveToUci(m));
     }
+    // Deterministic ordering for legal moves before assigning action indices (ZC-173)
+    std::sort(result.begin(), result.end());
     return result;
 }
 
@@ -354,6 +356,7 @@ bool ChessGame::is_stalemate() const {
 }
 
 bool ChessGame::is_repetition(int count) const {
+    if (count <= 0) return false;
     return board_.isRepetition(count);
 }
 
