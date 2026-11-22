@@ -29,6 +29,7 @@ import python  # noqa: F401  (ensures zeropawn_cpp + DLL paths)
 import zeropawn_cpp
 
 from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
+from python.data.dataset_contract import SCHEMA_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -330,7 +331,7 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
         "planes_shape": [19, 8, 8],
         "split": split_name,
         "kind": "tactics_puzzles",
-        "schema_version": "1.1",
+        "schema_version": SCHEMA_VERSION,
         "role": "policy_tactics",
         "label_semantics": {
             "role": "policy_tactics",

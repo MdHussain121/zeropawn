@@ -68,9 +68,15 @@ Before submitting changes, run both the C++ and Python test suites:
 
 ### Running C++ Tests
 ```bash
-ctest --test-dir build/cmake --output-on-failure
-# Or directly run the binary:
-./build/cmake/cpp/zeropawn_tests
+# Using the ZeroPawn CLI:
+python cli.py build test
+
+# Or via ctest:
+ctest --test-dir build_zeropawn --output-on-failure
+
+# Or directly executing the test binary:
+./build_zeropawn/cpp/zeropawn_tests.exe  # On Windows
+./build_zeropawn/cpp/zeropawn_tests      # On Linux/macOS
 ```
 
 ### Running Python Tests

@@ -61,6 +61,7 @@ def agresti_caffo_elo_ci(
     draws: int,
     losses: int,
     confidence: float = 0.95,
+    z: Optional[float] = None,
 ) -> tuple[Optional[float], Optional[float]]:
     """Agresti-Caffo add-2 confidence interval on the logit scale, mapped to Elo.
 
@@ -73,19 +74,20 @@ def agresti_caffo_elo_ci(
     - Finite and centered for shutouts (all-wins or all-losses).
     - Eliminates artificial finite bounds created by arbitrary score-space clamping (F-03).
     - Conservative coverage near boundaries while agreeing with Wald for large, balanced samples.
+    - ZC-288: Supports explicit z parameter; uses z directly in CI calculation when provided.
     """
     n = wins + draws + losses
     if n <= 0:
         return (None, None)
-    z = z_for_confidence(confidence)
+    z_val = float(z) if z is not None else z_for_confidence(confidence)
     score = (wins + 0.5 * draws) / n
     k = score * n
     p_c = (k + 2.0) / (n + 4.0)
     denom = 1.0 / (p_c * (1.0 - p_c))
     se_logit = math.sqrt(denom / (n + 4.0))
     logit = math.log(p_c / (1.0 - p_c))
-    lo_p = 1.0 / (1.0 + math.exp(-(logit - z * se_logit)))
-    hi_p = 1.0 / (1.0 + math.exp(-(logit + z * se_logit)))
+    lo_p = 1.0 / (1.0 + math.exp(-(logit - z_val * se_logit)))
+    hi_p = 1.0 / (1.0 + math.exp(-(logit + z_val * se_logit)))
     return (score_to_elo(lo_p), score_to_elo(hi_p))
 
 
@@ -94,6 +96,7 @@ def delta_method_elo_ci(
     draws: int,
     losses: int,
     confidence: float = 0.95,
+    z: Optional[float] = None,
 ) -> tuple[Optional[float], Optional[float]]:
     """Wald delta-method interval directly on the Elo scale with trinomial variance (ZC-217).
 
@@ -102,6 +105,7 @@ def delta_method_elo_ci(
       var(s) = (w + 0.25 * d - s^2) / n
     SE_elo = (400 / (ln(10) * s * (1 - s))) * sqrt(max(0, var(s)))
     Returns (None, None) for score <= 0 or >= 1 (unbounded).
+    ZC-288: Supports explicit z parameter; uses z directly in CI calculation when provided.
     """
     n = wins + draws + losses
     if n <= 0:
@@ -109,7 +113,7 @@ def delta_method_elo_ci(
     s = (wins + 0.5 * draws) / n
     if s <= 0.0 or s >= 1.0:
         return (None, None)
-    z = z_for_confidence(confidence)
+    z_val = float(z) if z is not None else z_for_confidence(confidence)
     elo = score_to_elo(s)
     if elo is None:
         return (None, None)
@@ -121,7 +125,7 @@ def delta_method_elo_ci(
     se_s = math.sqrt(max(0.0, var_s))
     deriv = 400.0 / (math.log(10.0) * s * (1.0 - s))
     se_elo = deriv * se_s
-    return (elo - z * se_elo, elo + z * se_elo)
+    return (elo - z_val * se_elo, elo + z_val * se_elo)
 
 
 def elo_confidence_interval(
@@ -130,6 +134,7 @@ def elo_confidence_interval(
     losses: int,
     confidence: float = 0.95,
     method: str = "agresti_caffo",
+    z: Optional[float] = None,
 ) -> dict[str, Any]:
     """Authoritative Elo confidence interval calculation for evaluation reporting.
 
@@ -157,9 +162,9 @@ def elo_confidence_interval(
     is_shutout = score <= 0.0 or score >= 1.0
 
     if method == "agresti_caffo":
-        lo, hi = agresti_caffo_elo_ci(wins, draws, losses, confidence=confidence)
+        lo, hi = agresti_caffo_elo_ci(wins, draws, losses, confidence=confidence, z=z)
     elif method == "delta_method":
-        lo, hi = delta_method_elo_ci(wins, draws, losses, confidence=confidence)
+        lo, hi = delta_method_elo_ci(wins, draws, losses, confidence=confidence, z=z)
     else:
         raise ValueError(f"Unknown confidence interval method: {method}")
 
@@ -173,6 +178,26 @@ def elo_confidence_interval(
         "method": method,
         "is_shutout": is_shutout,
     }
+
+
+def elo_ci(
+    wins: int,
+    draws: int,
+    losses: int,
+    z: float = 1.959963984540054,
+    confidence: Optional[float] = None,
+) -> tuple[Optional[float], Optional[float]]:
+    """Agresti-Caffo Elo confidence interval for a W/D/L tally (ZC-288).
+
+    Accepts an explicit `z` parameter (confidence z-score) and uses it directly
+    in the CI calculation rather than hardcoding 1.96. If `confidence` is explicitly
+    provided and `z` is left at default, uses `z_for_confidence(confidence)`.
+    """
+    if confidence is not None and math.isclose(z, 1.959963984540054, rel_tol=1e-5):
+        z_val = z_for_confidence(confidence)
+    else:
+        z_val = float(z)
+    return agresti_caffo_elo_ci(wins, draws, losses, z=z_val)
 
 
 def paired_score_and_ci(

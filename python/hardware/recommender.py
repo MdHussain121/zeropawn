@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from python.hardware.calibration import CalibrationReport
 from python.hardware.detector import HardwareInfo
+from python.hardware.profile import resolve_batch_size
+
+__all__ = ["RecommendedConfig", "recommend_configuration", "resolve_batch_size"]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass
@@ -194,11 +200,21 @@ def recommend_configuration(
         rationale["inference_max_wait_ms"] = (
             "Full arrival-window aggregation (averaging 15-17 items/batch)"
         )
+        logger.info(
+            "Selected CUDA inference batch size %d: %s",
+            batch_size,
+            rationale["inference_max_batch_size"],
+        )
     else:
         batch_size = 16
         max_wait_ms = 5.0
         rationale["inference_max_batch_size"] = "CPU inference batch bounded for low latency"
         rationale["inference_max_wait_ms"] = "Slightly longer window for CPU batch formation"
+        logger.info(
+            "Selected CPU inference batch size %d: %s",
+            batch_size,
+            rationale["inference_max_batch_size"],
+        )
 
     # 4. Memory Watchdog Ceilings
     # Respect 16 GB system RAM:

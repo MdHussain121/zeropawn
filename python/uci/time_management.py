@@ -138,6 +138,15 @@ class SearchTimeManager:
         self._ewma: dict[ThroughputKey, float] = {}
         self._samples: dict[ThroughputKey, int] = {}
 
+    def reset_throughput(self) -> None:
+        """Clear all EWMA throughput observations and sample counts (ZC-290)."""
+        self._ewma.clear()
+        self._samples.clear()
+
+    def reset(self) -> None:
+        """Alias for reset_throughput (ZC-290)."""
+        self.reset_throughput()
+
     def record(
         self,
         key: ThroughputKey,

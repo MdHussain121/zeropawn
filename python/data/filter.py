@@ -120,12 +120,23 @@ def is_rated(headers: dict[str, str]) -> bool:
 
 
 def is_rating_above_threshold(headers: dict[str, str], threshold: int = 2200) -> bool:
-    """Check if both players are rated >= threshold."""
+    """Check if both players are rated >= threshold.
+
+    Strictly handles unrated games: if either rating is missing, empty, '?',
+    or <= 0, the game is rejected to prevent novice/unrated games from
+    entering the master corpus (ZC-273).
+    """
     try:
-        w_elo = int(headers.get("WhiteElo", "0"))
-        b_elo = int(headers.get("BlackElo", "0"))
+        w_raw = headers.get("WhiteElo", "").strip()
+        b_raw = headers.get("BlackElo", "").strip()
+        if not w_raw or not b_raw or w_raw == "?" or b_raw == "?":
+            return False
+        w_elo = int(w_raw)
+        b_elo = int(b_raw)
+        if w_elo <= 0 or b_elo <= 0:
+            return False
         return w_elo >= threshold and b_elo >= threshold
-    except ValueError:
+    except (ValueError, TypeError):
         return False
 
 
@@ -300,7 +311,10 @@ class _ClosingTextIOWrapper(io.TextIOWrapper):
 
 
 def open_input_stream(input_path_or_url: str) -> TextIO:
-    """Open a stream from URL, .pgn.zst file, or standard .pgn file."""
+    """Open a stream from URL, .pgn.zst file, or standard .pgn file.
+
+    Uses encoding='utf-8-sig' to automatically strip UTF-8 BOM headers (ZC-274).
+    """
     if input_path_or_url.startswith("http://") or input_path_or_url.startswith("https://"):
         req = urllib.request.Request(input_path_or_url, headers={"User-Agent": "ZeroPawn/1.0"})
         resp = urllib.request.urlopen(req, timeout=60.0)
@@ -308,9 +322,9 @@ def open_input_stream(input_path_or_url: str) -> TextIO:
             dctx = zstd.ZstdDecompressor()
             stream_reader = dctx.stream_reader(resp)
             return _ClosingTextIOWrapper(
-                stream_reader, underlying_file=resp, encoding="utf-8", errors="replace"
+                stream_reader, underlying_file=resp, encoding="utf-8-sig", errors="replace"
             )
-        return _ClosingTextIOWrapper(resp, underlying_file=resp, encoding="utf-8", errors="replace")
+        return _ClosingTextIOWrapper(resp, underlying_file=resp, encoding="utf-8-sig", errors="replace")
 
     path = Path(input_path_or_url)
     if not path.exists():
@@ -321,7 +335,7 @@ def open_input_stream(input_path_or_url: str) -> TextIO:
         dctx = zstd.ZstdDecompressor()
         stream_reader = dctx.stream_reader(f)
         return _ClosingTextIOWrapper(
-            stream_reader, underlying_file=f, encoding="utf-8", errors="replace"
+            stream_reader, underlying_file=f, encoding="utf-8-sig", errors="replace"
         )
 
     if path.suffix == ".zip":
@@ -330,9 +344,9 @@ def open_input_stream(input_path_or_url: str) -> TextIO:
         if not pgn_names:
             raise ValueError(f"No .pgn file found inside zip archive: {path}")
         f = zf.open(pgn_names[0], "r")
-        return _ClosingTextIOWrapper(f, underlying_file=zf, encoding="utf-8", errors="replace")
+        return _ClosingTextIOWrapper(f, underlying_file=zf, encoding="utf-8-sig", errors="replace")
 
-    return open(path, "r", encoding="utf-8", errors="replace")
+    return open(path, "r", encoding="utf-8-sig", errors="replace")
 
 
 def run_filter(

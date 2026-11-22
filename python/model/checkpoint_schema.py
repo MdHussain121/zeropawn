@@ -84,6 +84,7 @@ REQUIRED_FIELDS: Dict[str, tuple[str, ...]] = {
         "num_blocks",
         "num_filters",
         "run_metadata",
+        "provenance",
     ),
 }
 
@@ -321,6 +322,20 @@ class RunStateError(RuntimeError):
     """Raised for an invalid run-state transition or an unreadable ledger."""
 
 
+def git_commit(short: bool = True) -> Optional[str]:
+    """Best-effort current commit of the repository this code lives in."""
+    try:
+        from python.data.dataset_contract import detect_git_commit
+
+        commit = detect_git_commit()
+        if not commit:
+            return None
+        return commit[:12] if short else commit
+    except Exception:  # pragma: no cover - defensive: provenance must never block a save
+        logger.debug("git commit detection failed", exc_info=True)
+        return None
+
+
 def new_run_id(prefix: str = "run", *, at: Optional[float] = None) -> str:
     """Deterministic-shape run id: ``<prefix>-<UTC stamp>-<pid>``."""
     import uuid
@@ -351,6 +366,7 @@ def build_run_metadata(
     family.
     """
     now = float(created_at if created_at is not None else time.time())
+    resolved_commit = git_commit if git_commit is not None else globals()["git_commit"]()
     ledger: Dict[str, Any] = {
         "run_metadata_version": RUN_METADATA_VERSION,
         "run_id": run_id or new_run_id(run_type),
@@ -363,7 +379,7 @@ def build_run_metadata(
         "failure_reason": None,
         "step": 0,
         "epoch": None,
-        "git_commit": git_commit,
+        "git_commit": resolved_commit,
         "seed": seed,
         "config": dict(config) if config else {},
         "dataset": dict(dataset) if dataset else {},
@@ -516,24 +532,11 @@ def is_completed_checkpoint(ckpt: Mapping[str, Any]) -> Optional[bool]:
 # ── Provenance ───────────────────────────────────────────────────────────────
 
 
-def git_commit(short: bool = True) -> Optional[str]:
-    """Best-effort current commit of the repository this code lives in."""
-    try:
-        from python.data.dataset_contract import detect_git_commit
-
-        commit = detect_git_commit()
-        if not commit:
-            return None
-        return commit[:12] if short else commit
-    except Exception:  # pragma: no cover - defensive: provenance must never block a save
-        logger.debug("git commit detection failed", exc_info=True)
-        return None
-
-
 def build_provenance(
     *,
     run_id: Optional[str],
     run_type: str,
+    seed: Optional[int] = None,
     config: Optional[Mapping[str, Any]] = None,
     model_arch: Optional[tuple[int, int]] = None,
     param_count: Optional[int] = None,
@@ -544,6 +547,7 @@ def build_provenance(
     extra: Optional[Mapping[str, Any]] = None,
     created_at: Optional[float] = None,
     commit: Optional[str] = None,
+    git_commit: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Immutable identity of the producing run, embedded in the artifact.
 
@@ -553,12 +557,14 @@ def build_provenance(
     and by :func:`python.common.artifacts.atomic_write_text` callers that emit
     sidecars.
     """
+    resolved_commit = commit if commit is not None else (git_commit if git_commit is not None else globals()["git_commit"]())
     provenance: Dict[str, Any] = {
         "provenance_version": 1,
         "run_id": run_id,
         "run_type": str(run_type),
+        "seed": seed,
         "created_at": float(created_at if created_at is not None else time.time()),
-        "git_commit": commit if commit is not None else git_commit(),
+        "git_commit": resolved_commit,
         "model": {
             "num_blocks": int(model_arch[0]) if model_arch else None,
             "num_filters": int(model_arch[1]) if model_arch else None,

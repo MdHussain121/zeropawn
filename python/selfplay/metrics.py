@@ -296,11 +296,18 @@ class MetricsTracker:
     def record_game(self, summary: GameSummary) -> None:
         """Record completed game summary.
 
-        An aborted game (shutdown mid-game; audit SR-01) has no result and is
-        never counted as a played or drawn game — it increments the dedicated
-        aborted counter and returns.
+        An aborted game (shutdown mid-game; audit SR-01) or invalid game has no
+        result and is never counted as a played or drawn game — it increments
+        the dedicated aborted/invalid counter and returns.
         """
         with self._lock:
+            if (
+                getattr(summary, "invalid", False)
+                or getattr(summary, "is_invalid", False)
+                or getattr(summary, "termination_reason", "") == "invalid"
+            ):
+                self.total_invalid_games += 1
+                return
             if (
                 getattr(summary, "aborted", False)
                 or getattr(summary, "termination_reason", "") == "aborted"
@@ -324,6 +331,68 @@ class MetricsTracker:
             self.recent_game_plies.append(summary.length_plies)
             self.recent_simulations.append(summary.total_simulations)
             self.latest_model_version = max(self.latest_model_version, summary.model_version)
+
+    def record_invalid_game(
+        self,
+        reason: Optional[Union[str, GameSummary]] = None,
+        count: int = 1,
+    ) -> None:
+        """Record invalid or corrupted game(s).
+
+        Increments the dedicated invalid games counter and logs the event
+        to telemetry / TensorBoard.
+        """
+        if isinstance(reason, GameSummary):
+            summary = reason
+            reason_str = getattr(summary, "termination_reason", "invalid")
+        else:
+            reason_str = reason
+
+        with self._lock:
+            self.total_invalid_games += count
+            if self.writer is not None:
+                try:
+                    self.writer.add_scalar(
+                        "selfplay/games_invalid", self.total_invalid_games, self.total_games
+                    )
+                except Exception:
+                    pass
+            if reason_str:
+                logger.warning(
+                    "Recorded %d invalid game(s): %s (total invalid: %d)",
+                    count,
+                    reason_str,
+                    self.total_invalid_games,
+                )
+
+    def record_aborted_game(
+        self,
+        reason: Optional[Union[str, GameSummary]] = None,
+        count: int = 1,
+    ) -> None:
+        """Record aborted game(s) during worker shutdown or cancellation."""
+        if isinstance(reason, GameSummary):
+            summary = reason
+            reason_str = getattr(summary, "termination_reason", "aborted")
+        else:
+            reason_str = reason
+
+        with self._lock:
+            self.total_aborted_games += count
+            if self.writer is not None:
+                try:
+                    self.writer.add_scalar(
+                        "selfplay/games_aborted", self.total_aborted_games, self.total_games
+                    )
+                except Exception:
+                    pass
+            if reason_str:
+                logger.info(
+                    "Recorded %d aborted game(s): %s (total aborted: %d)",
+                    count,
+                    reason_str,
+                    self.total_aborted_games,
+                )
 
     def record_batch_inference(self, batch_size: int, max_batch_size: int) -> None:
         """Record inference batch fill rate."""
@@ -486,6 +555,10 @@ class MetricsTracker:
         # Write to TensorBoard
         for name, value in metrics.items():
             self.writer.add_scalar(f"selfplay/{name}", value, global_step=step)
+        effective_invalid = games_invalid if games_invalid is not None else self.total_invalid_games
+        effective_aborted = games_aborted if games_aborted is not None else self.total_aborted_games
+        self.writer.add_scalar("selfplay/games_invalid", float(effective_invalid), global_step=step)
+        self.writer.add_scalar("selfplay/games_aborted", float(effective_aborted), global_step=step)
 
         # Write to CSV
         if self.csv_path is not None:

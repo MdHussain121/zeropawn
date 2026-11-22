@@ -483,19 +483,34 @@ class Phase4Orchestrator:
         # best_eval.pt just because in-memory state was lost.
         self._best_eval_state_path = self.checkpoint_dir / "best_eval.json"
         self._best_eval_comp_score: Optional[float] = None
-        # Only trust the persisted score when the checkpoint it describes still exists.
+        self._best_eval_sha256: Optional[str] = None
+        # Only trust the persisted score when the checkpoint it describes still exists and matches sha256 (ZC-283).
         if (
             self._best_eval_state_path.is_file()
             and (self.checkpoint_dir / "best_eval.pt").is_file()
         ):
             try:
+                from python.model.checkpoint_registry import compute_sha256
+
                 previous = json.loads(self._best_eval_state_path.read_text(encoding="utf-8"))
-                self._best_eval_comp_score = float(previous["comp_score"])
-                logger.info(
-                    "[PROMOTION] Loaded previous best_eval composite score %.4f (step %s)",
-                    self._best_eval_comp_score,
-                    previous.get("step"),
-                )
+                saved_sha = previous.get("checkpoint_sha256")
+                actual_sha = compute_sha256(self.checkpoint_dir / "best_eval.pt")
+                if saved_sha and saved_sha != actual_sha:
+                    logger.warning(
+                        "[PROMOTION] Hash mismatch for best_eval.pt (expected %s, got %s); "
+                        "discarding unverified best_eval score (ZC-283)",
+                        saved_sha,
+                        actual_sha,
+                    )
+                else:
+                    self._best_eval_comp_score = float(previous["comp_score"])
+                    self._best_eval_sha256 = actual_sha
+                    logger.info(
+                        "[PROMOTION] Loaded previous best_eval composite score %.4f (step %s, sha256=%s)",
+                        self._best_eval_comp_score,
+                        previous.get("step"),
+                        actual_sha[:16],
+                    )
             except Exception as exc:
                 logger.warning(
                     "[PROMOTION] Could not read %s (%s); starting promotion tracking fresh",
@@ -947,6 +962,7 @@ class Phase4Orchestrator:
             policy_target_temp=self.policy_target_temp,
             entropy_bonus=self.entropy_bonus,
             artifact_ticket=self.artifact_ticket,
+            seed=self.seed,
         )
 
         # Audit RL-03: record the recovery decision durably in the run ledger
@@ -1025,27 +1041,32 @@ class Phase4Orchestrator:
         self.puzzles = load_puzzles(self.puzzle_csv_path)
         logger.info(f"Loaded {len(self.puzzles)} fixed Lichess puzzles for 6-hour evaluation.")
 
-        # Bootstrap best_eval.pt for fresh / warm runs under SPRT (ZC-089)
+        # Bootstrap best_eval.pt for fresh / warm runs under SPRT (ZC-089, ZC-283)
         best_eval_path = self.checkpoint_dir / "best_eval.pt"
         if not best_eval_path.is_file():
             if active_checkpoint and Path(active_checkpoint).is_file():
                 try:
                     import shutil
+                    from python.model.checkpoint_registry import compute_sha256
 
                     shutil.copyfile(active_checkpoint, best_eval_path)
-                    logger.info("[BOOTSTRAP] Copied warm-start baseline to %s", best_eval_path)
+                    self._best_eval_sha256 = compute_sha256(best_eval_path)
+                    logger.info("[BOOTSTRAP] Copied warm-start baseline to %s (sha256=%s)", best_eval_path, self._best_eval_sha256[:16])
                 except Exception as exc:
                     logger.warning("[BOOTSTRAP] Failed to copy warm-start baseline: %s", exc)
             elif not is_resuming:
                 try:
                     import shutil
+                    from python.model.checkpoint_registry import compute_sha256
 
                     step0_ckpt = self.checkpoint_dir / "phase4_ckpt_v0_step0.pt"
                     self.trainer.save_checkpoint(step0_ckpt)
                     shutil.copyfile(step0_ckpt, best_eval_path)
+                    self._best_eval_sha256 = compute_sha256(best_eval_path)
                     logger.info(
-                        "[BOOTSTRAP] Saved step 0 checkpoint and initialized baseline at %s",
+                        "[BOOTSTRAP] Saved step 0 checkpoint and initialized baseline at %s (sha256=%s)",
                         best_eval_path,
+                        self._best_eval_sha256[:16],
                     )
                 except Exception as exc:
                     logger.warning("[BOOTSTRAP] Failed to bootstrap initial step 0 baseline: %s", exc)
@@ -2056,6 +2077,27 @@ class Phase4Orchestrator:
                     if adjudicated
                     else "",
                 )
+        # ZC-283: Verify sha256 hash of best_eval.pt on disk before using previous_best
+        best_eval_file = self.checkpoint_dir / "best_eval.pt"
+        if self._best_eval_comp_score is not None:
+            if not best_eval_file.is_file():
+                logger.warning("[PROMOTION] best_eval.pt missing on disk; resetting previous best score")
+                self._best_eval_comp_score = None
+                self._best_eval_sha256 = None
+            elif self._best_eval_sha256 is not None:
+                from python.model.checkpoint_registry import compute_sha256
+
+                current_disk_sha = compute_sha256(best_eval_file)
+                if current_disk_sha != self._best_eval_sha256:
+                    logger.warning(
+                        "[PROMOTION] best_eval.pt on-disk sha256 (%s) does not match recorded sha256 (%s); "
+                        "invalidating best_eval score (ZC-283)",
+                        current_disk_sha[:16],
+                        self._best_eval_sha256[:16],
+                    )
+                    self._best_eval_comp_score = None
+                    self._best_eval_sha256 = None
+
         previous_best = self._best_eval_comp_score
         promotion_decision = "skipped"
         promotion_generation = ""
@@ -2198,6 +2240,7 @@ class Phase4Orchestrator:
                 # Metadata is written only after the artifact is safely in place,
                 # and carries the same generation id + hash.
                 self._best_eval_comp_score = comp_score
+                self._best_eval_sha256 = candidate_sha
                 self._save_best_eval_state(
                     comp_score=comp_score,
                     match_score=float(match_res["engine_score"]),

@@ -215,13 +215,32 @@ class TestMeasurementInfrastructureRemediation:
 class TestReplayAndTrainerRemediation:
     """Verifies fixes for single-position replay buffer fsync (F-17) and trainer imports."""
 
-    def test_replay_buffer_add_position_force_false(self):
-        """F-17: add_position passes force=False to _save_meta to eliminate per-position fsync."""
-        import inspect
+    def test_replay_buffer_add_position_force_false(self, tmp_path):
+        """F-17 / ZC-300: add_position behaviorally invokes _save_meta with force=False."""
+        buf = ReplayBuffer(buffer_dir=tmp_path / "buf", capacity=50, create_new=True)
+        try:
+            with patch.object(buf, "_save_meta", wraps=buf._save_meta) as mock_save:
+                import numpy as np
+                from python.selfplay.worker import SavedPosition
 
-        src = inspect.getsource(ReplayBuffer.add_position)
-        assert "self._save_meta(force=False)" in src
-        assert "self._save_meta(force=True)" not in src
+                planes = np.zeros((19, 8, 8), dtype=np.float32)
+                visits = np.zeros(4672, dtype=np.float32)
+                visits[0] = 1.0
+                pos = SavedPosition(
+                    planes=planes,
+                    visits=visits,
+                    outcome=1,
+                    is_full_search=True,
+                    model_version=1,
+                    game_id=1,
+                )
+                buf.add_position(pos)
+                assert mock_save.called, "add_position must call _save_meta"
+                for call in mock_save.call_args_list:
+                    force_val = call.kwargs.get("force", call.args[0] if call.args else False)
+                    assert force_val is False, f"Expected force=False, got {force_val}"
+        finally:
+            buf.close()
 
     def test_train_rl_module_has_hashlib_and_json(self):
         """Verifies train_rl has hashlib and json imported for dataset provenance hashing."""

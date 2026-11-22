@@ -17,11 +17,45 @@ from __future__ import annotations
 import atexit
 import logging
 from multiprocessing import shared_memory
+import threading
+import weakref
 import numpy as np
 
 from python.constants import NUM_ACTIONS, NUM_PLANES
 
 logger = logging.getLogger(__name__)
+
+# Registry of active SharedMemoryPool instances via weak references (ZC-280)
+# to avoid memory leaks caused by atexit holding strong references to bound methods.
+_ACTIVE_POOLS: weakref.WeakSet[SharedMemoryPool] = weakref.WeakSet()
+_POOL_LOCK = threading.Lock()
+_ATEXIT_REGISTERED: bool = False
+
+
+def _atexit_cleanup() -> None:
+    """Atexit handler that closes and unlinks all surviving active pools."""
+    with _POOL_LOCK:
+        surviving = list(_ACTIVE_POOLS)
+        _ACTIVE_POOLS.clear()
+    for pool in surviving:
+        try:
+            if getattr(pool, "is_creator", False):
+                pool.cleanup()
+            else:
+                pool.close()
+        except Exception as e:
+            logger.debug(
+                "atexit cleanup failed for pool %s: %s",
+                getattr(pool, "name_prefix", "unknown"),
+                e,
+            )
+
+
+def _ensure_atexit_registered() -> None:
+    global _ATEXIT_REGISTERED
+    if not _ATEXIT_REGISTERED:
+        atexit.register(_atexit_cleanup)
+        _ATEXIT_REGISTERED = True
 
 
 class SharedMemoryPool:
@@ -110,7 +144,9 @@ class SharedMemoryPool:
                     self.arrays[key].fill(0)
 
             if create:
-                atexit.register(self.cleanup)
+                with _POOL_LOCK:
+                    _ACTIVE_POOLS.add(self)
+                    _ensure_atexit_registered()
 
         except (OSError, ValueError, TypeError) as e:
             logger.error("Failed to initialize shared memory pool: %s", e)
@@ -139,6 +175,8 @@ class SharedMemoryPool:
 
     def close(self) -> None:
         """Close shared memory handles."""
+        with _POOL_LOCK:
+            _ACTIVE_POOLS.discard(self)
         for shm in self.shm_blocks.values():
             try:
                 shm.close()
@@ -149,6 +187,8 @@ class SharedMemoryPool:
 
     def cleanup(self) -> None:
         """Close and unlink shared memory blocks if creator."""
+        with _POOL_LOCK:
+            _ACTIVE_POOLS.discard(self)
         for shm in list(self.shm_blocks.values()):
             try:
                 shm.close()

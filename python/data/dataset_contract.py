@@ -257,6 +257,7 @@ def bytes_per_sample() -> int:
         + 1  # uint8 outcome
         + 8  # uint64 game id
         + 2  # int16 ply
+        + STM_BYTES_PER_SAMPLE  # uint8 side to move (ZC-268)
     )
 
 

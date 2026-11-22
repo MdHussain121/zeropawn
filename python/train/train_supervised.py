@@ -126,8 +126,9 @@ def _validate_arch(
     num_filters: int,
     path: str | Path,
     in_channels: Optional[int] = None,
+    relaxed: bool = False,
 ) -> None:
-    """Friendly arch check: ckpt header vs expected args and state_dict (ZC-175)."""
+    """Friendly arch check: ckpt header vs expected args and state_dict (ZC-175, ZC-284)."""
     expected_in_channels = (
         in_channels if in_channels is not None else getattr(model, "in_channels", None)
     )
@@ -137,22 +138,34 @@ def _validate_arch(
         and expected_in_channels is not None
         and int(ckpt_in_channels) != int(expected_in_channels)
     ):
-        raise RuntimeError(
+        msg = (
             f"Architecture mismatch loading '{path}': checkpoint in_channels={ckpt_in_channels} "
-            f"!= requested in_channels={expected_in_channels}. Resume with a matching model."
+            f"!= requested in_channels={expected_in_channels}."
         )
+        if relaxed:
+            logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled for weights-only resume (ZC-284).", msg)
+        else:
+            raise RuntimeError(f"{msg} Resume with a matching model.")
     ckpt_blocks = checkpoint.get("num_blocks", None)
     ckpt_filters = checkpoint.get("num_filters", None)
     if ckpt_blocks is not None and int(ckpt_blocks) != int(num_blocks):
-        raise RuntimeError(
+        msg = (
             f"Architecture mismatch loading '{path}': checkpoint num_blocks={ckpt_blocks} "
-            f"!= requested num_blocks={num_blocks}. Resume with a matching --num-blocks."
+            f"!= requested num_blocks={num_blocks}."
         )
+        if relaxed:
+            logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled for weights-only resume (ZC-284).", msg)
+        else:
+            raise RuntimeError(f"{msg} Resume with a matching --num-blocks.")
     if ckpt_filters is not None and int(ckpt_filters) != int(num_filters):
-        raise RuntimeError(
+        msg = (
             f"Architecture mismatch loading '{path}': checkpoint num_filters={ckpt_filters} "
-            f"!= requested num_filters={num_filters}. Resume with a matching --num-filters."
+            f"!= requested num_filters={num_filters}."
         )
+        if relaxed:
+            logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled for weights-only resume (ZC-284).", msg)
+        else:
+            raise RuntimeError(f"{msg} Resume with a matching --num-filters.")
     state = checkpoint.get("model")
     if isinstance(state, dict):
         stem_w = state.get("stem_conv.weight")
@@ -163,10 +176,14 @@ def _validate_arch(
             and expected_in_channels is not None
         ):
             if int(stem_w.shape[1]) != int(expected_in_channels):
-                raise RuntimeError(
+                msg = (
                     f"Checkpoint '{path}' is inconsistent: expected {expected_in_channels} input "
                     f"channels but state_dict stem_conv has {stem_w.shape[1]}."
                 )
+                if relaxed:
+                    logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled (ZC-284).", msg)
+                else:
+                    raise RuntimeError(msg)
         block_ids = set()
         for k in state.keys():
             if k.startswith("blocks."):
@@ -175,10 +192,14 @@ def _validate_arch(
                 except (ValueError, IndexError):
                     continue
         if block_ids and len(block_ids) != int(num_blocks):
-            raise RuntimeError(
+            msg = (
                 f"Checkpoint '{path}' is inconsistent: expected {num_blocks} residual "
                 f"blocks but state_dict contains {len(block_ids)}."
             )
+            if relaxed:
+                logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled (ZC-284).", msg)
+            else:
+                raise RuntimeError(msg)
 
 
 class WarmupCosineScheduler:
@@ -621,6 +642,8 @@ def save_checkpoint(
         else build_provenance(
             run_id=ledger.get("run_id"),
             run_type=ledger.get("run_type", "supervised"),
+            seed=ledger.get("seed"),
+            git_commit=ledger.get("git_commit"),
             config=ledger.get("config"),
             model_arch=(int(num_blocks), int(num_filters)),
             param_count=int(sum(p.numel() for p in model.parameters())),
@@ -630,6 +653,11 @@ def save_checkpoint(
             scheduler_config=scheduler.state_dict() if hasattr(scheduler, "state_dict") else {},
         )
     )
+    if isinstance(provenance_payload, dict):
+        if "seed" not in provenance_payload or provenance_payload["seed"] is None:
+            provenance_payload["seed"] = ledger.get("seed")
+        if "git_commit" not in provenance_payload or not provenance_payload["git_commit"]:
+            provenance_payload["git_commit"] = ledger.get("git_commit")
     cuda_rng: Optional[list] = None
     if torch.cuda.is_available():
         try:
@@ -1137,7 +1165,12 @@ def train_supervised(
     #         model = torch.compile(model, mode="reduce-overhead", fullgraph=False)
     #     except Exception:
     #         pass
-    torch.backends.cudnn.benchmark = True if device.type == "cuda" else False
+    # ZC-296: When seed is provided, set deterministic mode and disable cuDNN benchmark
+    if seed is not None:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    else:
+        torch.backends.cudnn.benchmark = True if device.type == "cuda" else False
     if device.type == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
         torch.set_float32_matmul_precision("high")
 
@@ -1229,7 +1262,14 @@ def train_supervised(
             raise RuntimeError(f"Failed to load supervised checkpoint '{resume_path}': {e}") from e
         if not isinstance(checkpoint, dict) or "model" not in checkpoint:
             raise RuntimeError(f"Checkpoint '{resume_path}' is invalid: missing 'model' weights.")
-        _validate_arch(checkpoint, model, num_blocks, num_filters, resume_path)
+        _validate_arch(
+            checkpoint,
+            model,
+            num_blocks,
+            num_filters,
+            resume_path,
+            relaxed=resume_weights_only,
+        )
 
         # Identity (phase J) and schema (phase I) gates before any state is
         # adopted. "auto" verifies registered artifacts and rejects hash drift,
@@ -1326,7 +1366,33 @@ def train_supervised(
                     curr_receipt_id,
                 )
 
-        model.load_state_dict(checkpoint.get("model"))
+        if resume_weights_only:
+            # ZC-284: Allow relaxed or partial weight loading for transfer learning and fine-tuning
+            ckpt_state = checkpoint.get("model", {})
+            model_state = model.state_dict()
+            compatible_state = {}
+            filtered_keys = []
+            shape_mismatches = []
+            for k, v in ckpt_state.items():
+                if k in model_state:
+                    if hasattr(v, "shape") and hasattr(model_state[k], "shape") and v.shape == model_state[k].shape:
+                        compatible_state[k] = v
+                    else:
+                        shape_mismatches.append(k)
+                else:
+                    filtered_keys.append(k)
+            missing_keys = [k for k in model_state.keys() if k not in compatible_state]
+            model.load_state_dict(compatible_state, strict=False)
+            logger.info(
+                "[TRANSFER-LEARNING] Loaded %d compatible weight tensors from '%s' (missing: %d, mismatched shape: %d, ignored extra: %d)",
+                len(compatible_state),
+                resume_path,
+                len(missing_keys),
+                len(shape_mismatches),
+                len(filtered_keys),
+            )
+        else:
+            model.load_state_dict(checkpoint.get("model"))
         if not resume_weights_only:
             if checkpoint.get("optimizer") is not None:
                 try:
@@ -1485,6 +1551,8 @@ def train_supervised(
     provenance = build_provenance(
         run_id=run_metadata.get("run_id"),
         run_type=str(run_metadata.get("run_type", "supervised")),
+        seed=seed,
+        git_commit=run_metadata.get("git_commit"),
         config=run_metadata.get("config"),
         model_arch=(int(num_blocks), int(num_filters)),
         param_count=run_metadata.get("model", {}).get("param_count"),

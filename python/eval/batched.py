@@ -23,10 +23,14 @@ from typing import Tuple
 import numpy as np
 import torch
 
-NUM_PLANES = 19
-BOARD_HW = 8
-STATE_SIZE = NUM_PLANES * BOARD_HW * BOARD_HW  # 1216
-NUM_ACTIONS = 4672
+from python.constants import (
+    BOARD_SIZE,
+    NUM_ACTIONS,
+    NUM_PLANES,
+    STATE_SIZE,
+)
+
+BOARD_HW = BOARD_SIZE
 
 
 def batched_enabled() -> bool:

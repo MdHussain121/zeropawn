@@ -259,7 +259,7 @@ zeropawn interactive --builder "match live"
 ## 💻 Hardware Requirements & Safety Envelope
 
 - **Inference, Puzzles & Unit Tests:** Any modern 64-bit multi-core CPU, 4 GB RAM. (GPU not required).
-- **Full Self-Play RL & Supervised Training:** NVIDIA GPU with $\ge 6$ GB VRAM (tested on NVIDIA GeForce RTX 4060 Laptop GPU, 8 GB VRAM, CUDA 12.6, PyTorch 2.13).
+- **Full Self-Play RL & Supervised Training:** NVIDIA GPU with $\ge 6$ GB VRAM (tested on NVIDIA GeForce RTX 4060 Laptop GPU, 8 GB VRAM, CUDA 12.6, PyTorch 2.1+).
 - **Memory Safety Guardrails:** ZeroPawn incorporates an active daemon watchdog monitoring host RAM:
   - Process RSS ceiling: `< 7.5 GB`
   - System free RAM floor: `> 2.0 GB`

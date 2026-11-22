@@ -14,6 +14,7 @@ import argparse
 import csv
 import logging
 import os
+import shutil
 import signal
 import sys
 import threading
@@ -421,12 +422,28 @@ class SoakTestOrchestrator:
         # Final memory log
         self.log_memory(step=self.trainer.step_num)
         self.metrics_tracker.close()
+        # Explicitly close buffer memory-mapped files (ZC-299)
+        if hasattr(self, "buffer") and self.buffer is not None:
+            try:
+                self.buffer.close()
+                logger.info("Replay buffer memory-mapped files closed successfully.")
+            except Exception as e:
+                logger.warning(f"Error closing replay buffer: {e}")
         logger.info(f"Soak test completed cleanly. Final checkpoint saved to {final_ckpt}")
         emit_report(
             event_line(
                 "CHECKPOINT", f"saved {final_ckpt} sha={short_hash(str(final_ckpt))} (final)"
             )
         )
+
+    def teardown(self, cleanup_buffer_dir: bool = False) -> None:
+        """Teardown orchestrator resources, ensuring buffer files are closed before directory removal (ZC-299)."""
+        self.stop()
+        if cleanup_buffer_dir:
+            buf_dir = self.log_dir / "buffer"
+            if buf_dir.exists():
+                shutil.rmtree(buf_dir, ignore_errors=True)
+                logger.info("Cleaned up soak test replay buffer directory.")
 
 
 def main() -> None:

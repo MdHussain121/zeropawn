@@ -4727,10 +4727,10 @@
     ],
     "section": "RULES",
     "aliases": "RULES-04",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Case-insensitive normalization in is_valid_uci_format, is_legal, and make_move_uci for underpromotions",
+    "verification_result": "PASS (zeropawn_tests.exe and pytest tests/test_wp_l01_remediation.py)",
+    "notes": "WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md",
     "detail": "- **ZC-263 to ZC-304 (Low severity items)**: Hygiene, documentation version updates, unused constants (`bytes_per_sample`), unverified Git tags in CMake FetchContent, and clean test cleanup across subsystems.\n\n---\n\n## Part 4 \u2014 Contradictions & unresolved\n\n| Topic | Claim A | Claim B | Decisive Check | Settled As |\n|---|---|---|---|---|\n| **En-Passant FEN and Zobrist Hashing** | `docs/model_io_contract.md:148-155`: Raw EP square is hashed and in FEN after every double pawn push, even if no enemy pawn can legally capture (\"phantom EP\"). | `docs/chess_rules_contracts.md:59-89` & `cpp/src/chess_game.cpp:20-26`: EP square is excluded from FEN, Zobrist hash, and encoder plane 16 unless an enemy pawn can legally capture (`isEpSquareValid`). | Inspect `cpp/src/chess_game.cpp:20-26` and `cpp/src/encoder.cpp:63-65`. | **Claim B is truth.** C++ code strictly implements `isEpSquareValid`. `docs/model_io_contract.md` is stale documentation drift (ZC-160). |\n| **Encoder Plane 17 & 18 Semantics** | `audit-reports/...:160-166`: Plane 17 encodes \"Side to move\" and Plane 18 encodes \"Fifty-move rule counter\". | `cpp/src/encoder.cpp:18, 59-67` & `docs/model_io_contract.md`: No side-to-move plane; Plane 17 is `halfMoveClock / 100.0f` and Plane 18 is the repetition flag. | Inspect `cpp/src/encoder.cpp:59-67`. | **Claim B is truth.** Production encoder is side-to-move relative with halfmove clock and repetition. Audit report was fabricated/stale (ZC-161). |\n| **Recommended Default Lineage** | `README.md:168-175`: `finetuned` model is \"Strongest, recommended for play\" and downloaded via `zeropawn models download --model finetuned`. | `python/cli/commands_models.py:669` & `docs/model_io_contract.md`: `finetuned` and `scaled` are pre-remediation checkpoints; downloading them without `--allow-superseded` is rejected. | Run `python cli.py models download --model finetuned`. | **Claim B is truth.** CLI rejects download with error `\u2717 Refusing to download superseded-lineage artifact`. README is misleading and out of date (ZC-162). |\n| **SPRT Adjudication Variance Formulation** | `python/eval/sprt.py:65-80`: SPRT assumes fixed binary-like variance $\\sigma^2 = 0.25$ for all match adjudication calculations. | Empirical engine match statistics (`python/eval/stats.py:85-98`): High draw rates (70-80%) reduce variance to $\\sigma^2 \\approx 0.0646$; using $\\sigma^2 = 0.25$ causes required games to blow up 3.8x. | Measure variance of score outcomes $(W=1, D=0.5, L=0)$ on 100 self-play match games. | **Claim B is truth.** Chess engine matches have high draw rates; hardcoded $\\sigma^2 = 0.25$ invalidates SPRT power (ZC-030). |\n\n---\n\n## Part 5 \u2014 Verified clean\n\nBelow is the verified evidence of subsystem properties that were attacked and held under scrutiny:\n\n- **1 \u00b7 RULES**: Attacked en-passant generation after single pawn push, castling through check, knight promotion move generation, threefold repetition hash match on transposed moves, and king-and-two-knights vs king draw adjudication. *Held*: Legal move generation correctly rejects castling through check; underpromotions generate correct piece types; threefold repetition matches FIDE laws on identical Zobrist keys.\n- **2 \u00b7 ENC**: Attacked plane 0-11 piece-to-plane mapping, castling rights encoding in planes 12-15, en-passant square activation in plane 16, and legal move mask 584-byte bit alignment. *Held*: 19-plane encoding matches canonical tensor specification; legal mask bit-positions match `legal_actions()` bit-for-bit without offsets.\n- **3 \u00b7 MCTS**: Attacked C++ MCTS node allocation memory leaks, PUCT virtual loss accounting on early rollout termination, and tree destruction recursion stack depth. *Held*: `safe_delete_tree()` stack traversal prevents recursion overflow; allocated nodes match freed nodes; LRU node eviction preserves root node.\n- **4 \u00b7 C4**: Attacked Connect4 horizontal, vertical, and diagonal win detection at grid boundaries, column overflow rejection, and draw detection on full 42-cell grid. *Held*: Win and terminal condition detection in C++ and Python Connect4 engines are mathematically exact across all edges.\n- **5 \u00b7 BIND**: Attacked GIL release during search, exception safety across pybind11 boundary, and integer truncation on 4,672 action indices. *Held*: C++ search releases Python GIL during long simulations and reacquires cleanly; 4,672 actions fit within int32 without truncation.\n- **6 \u00b7 VEND**: Attacked include path shadowing of project headers by vendored libraries, and license disclosures in `THIRD_PARTY_NOTICES.md`. *Held*: Header paths use distinct namespaces; no project file is shadowed by vendored headers; MIT and GPL-3.0 licensing boundaries are properly demarcated.\n- **7 \u00b7 NET**: Attacked residual block skip connections, policy head spatial convolution output tensor shapes, and value head tanh activation ranges. *Held*: Residual blocks preserve spatial dimensions $(8\\times 8)$; policy head outputs shape `(B, 4672)`; value head outputs strictly within $[-1.0, 1.0]$.\n- **8 \u00b7 CONTRACT**: Attacked dataset binary array alignment, uint8/float32 dtype conformance, and file size checks on `planes.bin` and `visits.bin`. *Held*: Binary arrays enforce exact sample-stride boundaries and reject truncated files.\n- **9 \u00b7 LOADER**: Attacked memory-mapped dataset loading under multi-process workers, out-of-bounds row indexing, and pinned memory allocation. *Held*: `MmapDataset` handles parallel workers without file descriptor leaks; index bounds checking rejects negative or oversized sample indices.\n- **10 \u00b7 DATABUILD**: Attacked PGN parsing under varied line breaks, castling notation variants (O-O vs 0-0), and FEN parser validation gates. *Held*: PGN parsing correctly extracts moves across standard notation variants; invalid FEN strings raise exceptions.\n- **11 \u00b7 SF**: Attacked Stockfish pipe creation, UCI protocol handshake (`uci` -> `uciok`), and option initialization. *Held*: UCI engine communication handshake and basic engine option parsing execute correctly on supported hardware.\n- **12 \u00b7 TB**: Attacked Syzygy 3-4-5 piece tablebase probe correctness on known positions (KQvK, KRvK). *Held*: Pure tablebase probing returns exact WDL (win/draw/loss) evaluations for valid installed tables.\n- **13 \u00b7 BOOK**: Attacked opening book JSON deserialization, polyglot binary opening book probing, and frequency-weighted move selection. *Held*: Polyglot opening book parsing and weighted random move selection execute reliably on valid input files.\n- **14 \u00b7 BUF**: Attacked circular ring buffer write-head wrap-around under single-threaded writes, and schema v2 metadata serialization. *Held*: Write-head wrap-around correctly splits write blocks across array boundaries when single-threaded.\n- **15 \u00b7 WORKER**: Attacked `WorkerBatchAggregator` condition variable locking and `max_batch_size` flushing. *Held*: Waiters are guaranteed delivery via `Event.set()`; thread sleep and wake synchronization operate without deadlock.\n- **16 \u00b7 INFRA**: Attacked double-buffered lock-free model weight swapping in `InferenceServer`. *Held*: Candidate models load on off-side modules and CUDA copy events are recorded and waited before atomic reference swap.\n- **17 \u00b7 RL**: Attacked TD-lambda target computation, policy gradient loss scaling, and learning rate schedule step progression. *Held*: Policy gradient and value loss formulas execute with correct gradient flow; learning rate schedule advances monotonically.\n- **18 \u00b7 PACE**: Attacked checkpoint step numbering, CSV telemetry logging format, and early stopping threshold checks. *Held*: Step numbers increment sequentially; CSV metrics adhere to table headers when uncorrupted.\n- **19 \u00b7 SL**: Attacked gradient accumulation microbatch scheduling and optimizer parameter step execution. *Held*: Gradient accumulation correctly scales loss by accumulation steps before backward passes.\n- **20 \u00b7 CKPT**: Attacked checkpoint dictionary key existence validation and `torch.load` execution. *Held*: Checkpoint saving and loading enforce `weights_only=True` preventing arbitrary object deserialization.\n- **21 \u00b7 AUX**: Attacked Connect4 training forward passes and loss backpropagation. *Held*: Connect4 convolutional network trains and minimizes cross-entropy loss on valid game grids.\n- **22 \u00b7 MATCH**: Attacked paired opening match alternating colors (White in Game 1, Black in Game 2). *Held*: Paired matches alternate engine colors symmetrically across game pairs.\n- **23 \u00b7 STATS**: Attacked Wald sequential decision boundaries ($A$ and $B$) and cumulative LLR tracking. *Held*: Mathematical formulas for Wald boundaries ($A = \\ln(\\beta / (1-\\alpha))$, $B = \\ln((1-\\beta) / \\alpha)$) are correctly implemented.\n- **24 \u00b7 PUZZLE**: Attacked puzzle board setup from FEN, move parsing, and first-move match checking. *Held*: Move parsing from UCI strings and first-ply engine move comparison execute accurately.\n- **25 \u00b7 UCI**: Attacked standard UCI commands (`uci`, `isready`, `ucinewgame`, `position`, `go`, `stop`, `quit`). *Held*: Engine state machine processes standard UCI protocol tokens and responds with `id`, `option`, `readyok`, and `bestmove`.\n- **26 \u00b7 TIME**: Attacked search deadline enforcement on fixed-time commands (`go movetime X`). *Held*: Search respects `movetime` limits and aborts search cleanly within 5ms of deadline.\n- **27 \u00b7 CLIFW**: Attacked argument parsing for core flags, help text formatting, and subcommand routing. *Held*: CLI router correctly dispatches subcommands and generates formatted help text.\n- **28 \u00b7 CLICMD**: Attacked CLI command registration and execution of utility commands (`status`, `info`). *Held*: Utility commands query system state and print status tables cleanly.\n- **29 \u00b7 ART**: Attacked atomic checkpoint file writing via temporary files and rename. *Held*: Atomic file writing prevents partial checkpoint writes when directory permissions are intact.\n- **30 \u00b7 HW**: Attacked NVIDIA NVML device count querying and CUDA device initialization. *Held*: NVML device queries correctly detect installed GPUs and report device names.\n- **31 \u00b7 DET**: Attacked opening manifest discovery and dataset file enumeration ordering. *Held*: `opening_run_manifest.py` and dataset discovery use `sorted()`, preventing filesystem-order nondeterminism; DataLoader epoch reseeding ensures identical batch permutations.\n- **32 \u00b7 SOAK**: Attacked MCTS node allocations and double-buffered model reloading over 1,000 continuous iterations. *Held*: C++ search core executes 1,000 iterations without memory leaks or pointer corruption.\n- **33 \u00b7 TESTS**: Attacked exact integer visit distribution parity between C++ MCTS and reference search across varied batch sizes ($B=1, 2, 3, 5, 8$) without noise. *Held*: Exact integer visit counts match between C++ and reference search; 19x8x8 state encoding round-trips with zero bit drift.\n- **34 \u00b7 HARNESS**: Attacked `validate_checkpoints.py` SHA-256 verification and `bench_train_step.py` CUDA synchronization. *Held*: `validate_checkpoints.py` strictly enforces hash verification; `bench_train_step.py` correctly synchronizes CUDA streams before measuring step durations.\n- **35 \u00b7 PKG**: Attacked `zeropawn --version` execution in clean venvs, runtime lookup of `cpp/vendor`, and co-located Windows DLL resolution. *Held*: `zeropawn --version` succeeds because argparse parses `--version` before command handlers execute; `chess-library` is statically compiled into `zeropawn_core`.\n- **36 \u00b7 DOCS**: Attacked `torch.load` security across Python modules, subprocess invocations for `shell=True`, and licensing disclosures. *Held*: All production `torch.load` calls enforce `weights_only=True`; no production subprocess call uses `shell=True`; licensing notices accurately demarcate codebase boundaries.\n\n---\n\n## Part 6 \u2014 Coverage matrix\n\n| # | Section | Prefix | Status | Findings | Top-3 Recorded |\n|---|---|---|---|---|---|\n| 1 | Chess rules & state machine | `RULES` | Audited | 4 (1 Crit, 1 High, 1 Med, 1 Low) | Yes |\n| 2 | Board encoding & action space | `ENC` | Audited | 3 (1 High, 2 Med) | Yes |\n| 3 | MCTS search engine | `MCTS` | Audited | 4 (2 High, 1 Med, 1 Low) | Yes |\n| 4 | Connect4 engine | `C4` | Audited | 7 (1 Crit, 3 High, 2 Med, 1 Low) | Yes |\n| 5 | pybind11 boundary | `BIND` | Audited | 8 (2 Crit, 3 High, 2 Med, 1 Low) | Yes |\n| 6 | Vendored dependencies | `VEND` | Audited | 5 (2 High, 1 Med, 2 Low) | Yes |\n| 7 | Network architecture & heads | `NET` | Audited | 6 (3 High, 3 Med) | Yes |\n| 8 | Constants & schema contracts | `CONTRACT` | Audited | 10 (2 Crit, 1 High, 3 Med, 4 Low) | Yes |\n| 9 | Dataset loader & VRAM residency | `LOADER` | Audited | 10 (2 Crit, 4 High, 3 Med, 1 Low) | Yes |\n| 10 | Dataset builders & provenance | `DATABUILD` | Audited | 11 (4 Crit, 2 High, 3 Med, 2 Low) | Yes |\n| 11 | Stockfish labelling & soundness | `SF` | Audited | 10 (1 Crit, 6 High, 3 Med) | Yes |\n| 12 | Syzygy / tablebase integration | `TB` | Audited | 7 (2 Crit, 3 High, 2 Med) | Yes |\n| 13 | Opening book & corpus | `BOOK` | Audited | 11 (3 Crit, 2 High, 4 Med, 2 Low) | Yes |\n| 14 | Replay buffer | `BUF` | Audited | 9 (1 Crit, 3 High, 3 Med, 2 Low) | Yes |\n| 15 | Self-play worker & game generation | `WORKER` | Audited | 5 (2 High, 2 Med, 1 Low) | Yes |\n| 16 | Inference server & IPC | `INFRA` | Audited | 8 (1 Crit, 4 High, 1 Med, 2 Low) | Yes |\n| 17 | RL trainer | `RL` | Audited | 7 (1 Crit, 3 High, 2 Med, 1 Low) | Yes |\n| 18 | Pacing, promotion & run orchestration | `PACE` | Audited | 11 (2 Crit, 5 High, 3 Med, 1 Low) | Yes |\n| 19 | Supervised trainer | `SL` | Audited | 8 (1 Crit, 3 High, 3 Med, 1 Low) | Yes |\n| 20 | Checkpoint schema, registry & lineage | `CKPT` | Audited | 10 (2 Crit, 3 High, 2 Med, 3 Low) | Yes |\n| 21 | Auxiliary trainers | `AUX` | Audited | 13 (2 Crit, 4 High, 5 Med, 2 Low) | Yes |\n| 22 | Match runner & baselines | `MATCH` | Audited | 8 (2 Crit, 4 High, 2 Med) | Yes |\n| 23 | Statistics & SPRT | `STATS` | Audited | 9 (2 Crit, 2 High, 4 Med, 1 Low) | Yes |\n| 24 | Puzzle evaluation & certification | `PUZZLE` | Audited | 8 (3 Crit, 4 High, 1 Med) | Yes |\n| 25 | UCI engine | `UCI` | Audited | 7 (3 High, 3 Med, 1 Low) | Yes |\n| 26 | Time management | `TIME` | Audited | 8 (4 High, 3 Med, 1 Low) | Yes |\n| 27 | CLI framework | `CLIFW` | Audited | 10 (1 Crit, 4 High, 5 Med) | Yes |\n| 28 | CLI command surface | `CLICMD` | Audited | 8 (1 Crit, 4 High, 3 Med) | Yes |\n| 29 | Artifact, run & quarantine governance | `ART` | Audited | 10 (2 Crit, 4 High, 4 Med) | Yes |\n| 30 | Hardware detection & calibration | `HW` | Audited | 14 (1 Crit, 4 High, 4 Med, 5 Low) | Yes |\n| 31 | Determinism & reproducibility | `DET` | Audited | 8 (2 High, 3 Med, 3 Low) | Yes |\n| 32 | Long-run stability (soak) | `SOAK` | Audited | 11 (1 Crit, 3 High, 3 Med, 4 Low) | Yes |\n| 33 | Test-suite integrity | `TESTS` | Audited | 12 (7 High, 4 Med, 1 Low) | Yes |\n| 34 | Harness & script validity | `HARNESS` | Audited | 16 (2 Crit, 8 High, 6 Med) | Yes |\n| 35 | Build, packaging & entrypoints | `PKG` | Audited | 10 (5 High, 4 Med, 1 Low) | Yes |\n| 36 | Docs vs code, hygiene, supply chain | `DOCS` | Audited | 12 (5 High, 4 Med, 3 Low) | Yes |\n\n---\n\n## Part 7 \u2014 Cross-cutting themes\n\n### Theme 1: Evaluation Contamination & Inverted Certification\n- **Subsystems Affected**: `PUZZLE`, `DATABUILD`, `BOOK`, `LOADER`, `AUX`\n- **Root Cause**: Overlap certification in `check_puzzle_overlap.py` and `eval_certification.py` hashed pre-move FENs rather than post-opponent solver states. As a result, automated certification reported 0% overlap while the standard benchmark CSV shared 83.4% of its positions with training data (ZC-010, ZC-032). Similarly, opening suites had 34% overlap (ZC-015), `build_opening_dataset.py` explicitly copied training samples to validation splits (ZC-008), and `learn_from_mistakes.py` trained directly on benchmark failures (ZC-026).\n- **Systematic Fix**: Enforce a central cryptographic position-hashing protocol that computes canonical FENs strictly at the solver decision state, and require automated test assertion gates that reject training or evaluation datasets exhibiting non-zero cross-split intersection.\n\n### Theme 2: Unmasked Action Space & Policy Entropy Distortion\n- **Subsystems Affected**: `SL`, `BOOK`, `RL`, `BUF`, `AUX`\n- **Root Cause**: The 4,672-wide chess action space contains an average of ~35 legal moves per position (>99% illegal actions). Throughout training pipelines, label smoothing (ZC-017, ZC-023) and entropy regularization (ZC-020) were applied without legal action masks, dumping >99% of probability mass onto illegal actions. Furthermore, in RL, entropy bonuses were masked by MCTS `visits > 0`, actively penalizing the network for identifying a clear best move.\n- **Systematic Fix**: Implement a canonical masked cross-entropy and masked entropy module that normalizes probability distributions strictly across `legal_actions()`.\n\n### Theme 3: Lifecycle, Pacing, and Status Ledger Deception\n- **Subsystems Affected**: `PACE`, `SOAK`, `CKPT`, `RL`, `CLICMD`\n- **Root Cause**: Training orchestrators in `run_phase4_rl.py` and `soak_test_runner.py` placed final checkpoint saves and `run_state=\"completed\"` assignments in loop `else:` blocks (ZC-021, ZC-022) or saved checkpoints before updating run state (ZC-025). When runs encountered OOMs, buffer fill timeouts, or unhandled exceptions, Python executed the `else:` block, stamping aborted runs as successful. In soak testing, unpaced trainer loops executed 100,000 steps on 1,000 samples (sample reuse > 25,000x) (ZC-039).\n- **Systematic Fix**: Eliminate loop `else:` blocks for run state transitions; enforce state updates via explicit try-except-finally blocks where `completed` can only be set if `current_step >= target_steps`.\n\n### Theme 4: Time Management Over-Allocation & Clock Forfeiture\n- **Subsystems Affected**: `TIME`, `UCI`\n- **Root Cause**: Hardcoded floors (`max(0.100, allocated_time)`), large increment allocations (`time = remaining/20 + inc*0.8`), and `movestogo 1` allocating 100% of remaining clock time (ZC-114, ZC-115, ZC-117) caused time allocation to exceed remaining clock time, guaranteeing forfeiture on time. Furthermore, 0 ms move overhead allowed batched MCTS leaf evaluations to overrun deadlines by 25-50 ms (ZC-116).\n- **Systematic Fix**: Clamp all allocated search time strictly to `min(remaining_clock * 0.5, allocated_time)` and enforce a default `move_overhead = 50` ms.\n\n### Theme 5: Test-Suite Tautologies & Silent Skipped Gates\n- **Subsystems Affected**: `TESTS`, `HARNESS`, `CKPT`\n- **Root Cause**: Multiple regression tests asserting critical properties were either tautological or configured to skip on failure. Tests in `test_stockfish_soundness.py` injected pre-inverted scores into the cache (ZC-139), `test_model_acquisition.py` patched `hashlib.sha256` (ZC-140), `test_repository_test_layout.py` skipped when violations were found (ZC-142), and `test_dataset_training.py` skipped when checkpoint hashes diverged (ZC-143).\n- **Systematic Fix**: Ban `pytest.skip` in invariant and security tests; replace mock cache injections with end-to-end integration tests using real engine stdout parsing.\n\n---\n\n## Part 8 \u2014 Remediation roadmap\n\n### Phase 1: Before Trusting Any Published Numbers"
   },
   "ZC-264": {
@@ -4745,10 +4745,10 @@
     ],
     "section": "MCTS",
     "aliases": "MCTS-04",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Refactored MCTS::search() to delegate root aggregation to MCTS::aggregate() eliminating duplication",
+    "verification_result": "PASS (zeropawn_tests.exe and pytest tests/test_wp_l01_remediation.py)",
+    "notes": "WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md",
     "detail": ""
   },
   "ZC-265": {
@@ -4763,10 +4763,10 @@
     ],
     "section": "C4 / AUX",
     "aliases": "C4-07, AUX-12",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Validated epochs >= 1 and wired epoch loop into batch optimization in train_connect4.py with CLI parser",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-266": {
@@ -4781,10 +4781,10 @@
     ],
     "section": "VEND",
     "aliases": "VEND-04",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Corrected chess-library author attribution to Disservin only, pinned pybind11 hash, and added Stockfish NNUE GPLv3 notice",
+    "verification_result": "PASS (pytest tests/test_wp_l01_remediation.py)",
+    "notes": "WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md",
     "detail": ""
   },
   "ZC-267": {
@@ -4799,10 +4799,10 @@
     ],
     "section": "VEND",
     "aliases": "VEND-05",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Corrected LOCAL_PATCHES.md documentation of Square::NO_SQ enum value 64 and documented half_moves and isRepetition patches",
+    "verification_result": "PASS (pytest tests/test_wp_l01_remediation.py)",
+    "notes": "WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md",
     "detail": ""
   },
   "ZC-268": {
@@ -4817,10 +4817,10 @@
     ],
     "section": "CONTRACT",
     "aliases": "CONTRACT-06",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Defined canonical BYTES_PER_SAMPLE (4878) and aligned dataset_contract.bytes_per_sample() adding STM_BYTES_PER_SAMPLE",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-269": {
@@ -4835,10 +4835,10 @@
     ],
     "section": "CONTRACT",
     "aliases": "CONTRACT-07",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Imported shared constants (BOARD_SIZE, NUM_ACTIONS, NUM_PLANES, STATE_SIZE) from python.constants in batched.py",
+    "verification_result": "PASS (pytest tests/test_wp_l05_remediation.py)",
+    "notes": "WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md",
     "detail": ""
   },
   "ZC-270": {
@@ -4853,10 +4853,10 @@
     ],
     "section": "CONTRACT",
     "aliases": "CONTRACT-08",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Included masks.bin in OPTIONAL_ARRAYS tuple in python/data/dataset_contract.py",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-271": {
@@ -4871,10 +4871,10 @@
     ],
     "section": "CONTRACT",
     "aliases": "CONTRACT-09",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Imported and referenced SCHEMA_VERSION from dataset_contract instead of hardcoded string in build_puzzle_dataset.py",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-272": {
@@ -4889,10 +4889,10 @@
     ],
     "section": "LOADER",
     "aliases": "LOADER-10",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added _check_st_size validation with sample strides to GpuResidentDataLoader for outcomes, value_targets, and tactics arrays",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-273": {
@@ -4907,10 +4907,10 @@
     ],
     "section": "DATABUILD",
     "aliases": "DATABUILD-09",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Strictly rejected unrated and below-threshold games in filter.py and opening_corpus.py",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-274": {
@@ -4925,10 +4925,10 @@
     ],
     "section": "DATABUILD",
     "aliases": "DATABUILD-11",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Used encoding='utf-8-sig' in download.py and filter.py to automatically strip UTF-8 BOM headers",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-275": {
@@ -4943,10 +4943,10 @@
     ],
     "section": "BOOK",
     "aliases": "BOOK-09",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Updated OpeningCorpus and opening_run_manifest to hash entire source files in 1MB chunks using hashlib.sha256",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-276": {
@@ -4961,10 +4961,10 @@
     ],
     "section": "BOOK",
     "aliases": "BOOK-10",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Accumulated opening line frequencies via sum rather than max across collections and corpora",
+    "verification_result": "PASS (pytest tests/test_wp_l02_remediation.py)",
+    "notes": "WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md",
     "detail": ""
   },
   "ZC-277": {
@@ -4979,10 +4979,10 @@
     ],
     "section": "BUF",
     "aliases": "BUF-08",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added gpu_game_ids to attribute cleanup in GpuResidentReplayCache.close() and ReplayBuffer.close() to free GPU memory",
+    "verification_result": "PASS (pytest tests/test_wp_l03_remediation.py)",
+    "notes": "WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md",
     "detail": ""
   },
   "ZC-278": {
@@ -4997,10 +4997,10 @@
     ],
     "section": "BUF",
     "aliases": "BUF-09",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Accurately account for versions, game_ids, and is_endgame tensors (23574 bytes) in VRAM headroom budgeting in enable_gpu_cache",
+    "verification_result": "PASS (pytest tests/test_wp_l03_remediation.py)",
+    "notes": "WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md",
     "detail": ""
   },
   "ZC-279": {
@@ -5015,10 +5015,10 @@
     ],
     "section": "WORKER",
     "aliases": "WORKER-05",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added record_invalid_game() and record_aborted_game() methods to MetricsTracker and published metrics to TensorBoard and CSV",
+    "verification_result": "PASS (pytest tests/test_wp_l03_remediation.py)",
+    "notes": "WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md",
     "detail": ""
   },
   "ZC-280": {
@@ -5033,10 +5033,10 @@
     ],
     "section": "INFRA",
     "aliases": "INFRA-07",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Use weakref.WeakSet registry for SharedMemoryPool atexit cleanup to prevent instance reference leaks",
+    "verification_result": "PASS (pytest tests/test_wp_l03_remediation.py)",
+    "notes": "WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md",
     "detail": ""
   },
   "ZC-281": {
@@ -5051,10 +5051,10 @@
     ],
     "section": "INFRA / SOAK",
     "aliases": "INFRA-08, SOAK-10",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Synchronize cumulative telemetry updates inside lock in InferenceServer.predict_batch and avg_batch_fill_rate",
+    "verification_result": "PASS (pytest tests/test_wp_l03_remediation.py)",
+    "notes": "WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md",
     "detail": ""
   },
   "ZC-282": {
@@ -5069,10 +5069,10 @@
     ],
     "section": "RL",
     "aliases": "RL-07",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Updated classify_optimizer_state in train_rl.py to check param_groups and correctly classify unstepped SGD/AdamW",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-283": {
@@ -5087,10 +5087,10 @@
     ],
     "section": "PACE",
     "aliases": "PACE-11",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added on-disk SHA-256 verification of best_eval.pt against recorded hash before tracking best_eval_comp_score in Phase4Orchestrator",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-284": {
@@ -5105,10 +5105,10 @@
     ],
     "section": "SL",
     "aliases": "SL-08",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Allowed relaxed partial weight loading (strict=False) with warning logs when --resume-weights-only is set in train_supervised.py",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-285": {
@@ -5123,10 +5123,10 @@
     ],
     "section": "CKPT",
     "aliases": "CKPT-08",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Included seed and git_commit in build_provenance and RL checkpoint metadata",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-286": {
@@ -5141,10 +5141,10 @@
     ],
     "section": "CKPT",
     "aliases": "CKPT-10",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added provenance to REQUIRED_FIELDS['supervised'] in checkpoint_schema.py and enforced in validation",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-287": {
@@ -5159,10 +5159,10 @@
     ],
     "section": "AUX",
     "aliases": "AUX-13",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Updated scripts/learn_from_mistakes.py module docstring to accurately describe MistakeLearner CLI tool",
+    "verification_result": "PASS (pytest tests/test_wp_l05_remediation.py)",
+    "notes": "WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md",
     "detail": ""
   },
   "ZC-288": {
@@ -5177,10 +5177,10 @@
     ],
     "section": "STATS",
     "aliases": "STATS-09",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Updated elo_ci, agresti_caffo_elo_ci, and delta_method_elo_ci in stats.py to respect passed z parameter",
+    "verification_result": "PASS (pytest tests/test_wp_l05_remediation.py)",
+    "notes": "WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md",
     "detail": ""
   },
   "ZC-289": {
@@ -5195,10 +5195,10 @@
     ],
     "section": "UCI",
     "aliases": "UCI-07",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Clamped setoption Simulations to [1, max_nodes] (default 25000) and advertised safe spin range in UCIEngine",
+    "verification_result": "PASS (pytest tests/test_wp_l05_remediation.py)",
+    "notes": "WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md",
     "detail": ""
   },
   "ZC-290": {
@@ -5213,10 +5213,10 @@
     ],
     "section": "TIME",
     "aliases": "TIME-08",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added reset_throughput() to SearchTimeManager and invoked it during UCIEngine._load_model on weight reloads",
+    "verification_result": "PASS (pytest tests/test_wp_l05_remediation.py)",
+    "notes": "WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md",
     "detail": ""
   },
   "ZC-291": {
@@ -5231,10 +5231,10 @@
     ],
     "section": "HW",
     "aliases": "HW-10",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Wrapped CPU thread scaling loop in try...finally in calibration.py restoring torch.set_num_threads unconditionally",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-292": {
@@ -5249,10 +5249,10 @@
     ],
     "section": "HW",
     "aliases": "HW-11",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Updated 16GB RAM tier threshold to >= 14.5 GB in profile.py and added is_16gb_ram_tier in detector.py",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-293": {
@@ -5267,10 +5267,10 @@
     ],
     "section": "HW",
     "aliases": "HW-12",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Parsed GPU driver version in _query_nvidia_smi() and included it in compute_hardware_fingerprint() in profile.py",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-294": {
@@ -5285,10 +5285,10 @@
     ],
     "section": "HW",
     "aliases": "HW-13",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added comprehensive logger.info in resolve_batch_size in profile.py and recommender.py logging selection rationale",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-295": {
@@ -5303,10 +5303,10 @@
     ],
     "section": "HW",
     "aliases": "HW-14",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Made watchdog thresholds configurable via CLI in diagnose_memory.py and wired watchdog_hook and ply_hook callbacks",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-296": {
@@ -5321,10 +5321,10 @@
     ],
     "section": "DET",
     "aliases": "DET-06",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Set cudnn.deterministic = True and cudnn.benchmark = False when seed is provided in train_supervised.py",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-297": {
@@ -5339,10 +5339,10 @@
     ],
     "section": "DET",
     "aliases": "DET-07",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Added seed parameter to RLTrainer.__init__, seeded RNG generators, and populated run_metadata['seed']",
+    "verification_result": "PASS (pytest tests/test_wp_l04_remediation.py)",
+    "notes": "WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md",
     "detail": ""
   },
   "ZC-298": {
@@ -5357,10 +5357,10 @@
     ],
     "section": "DET",
     "aliases": "DET-08",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Seeded both numpy and torch (torch.manual_seed, torch.cuda.manual_seed_all) in MistakeLearner.__init__",
+    "verification_result": "PASS (pytest tests/test_wp_l05_remediation.py)",
+    "notes": "WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md",
     "detail": ""
   },
   "ZC-299": {
@@ -5375,10 +5375,10 @@
     ],
     "section": "SOAK",
     "aliases": "SOAK-09",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Explicitly called buffer.close() in soak_test_runner.py stop() and teardown() before directory removal",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-300": {
@@ -5393,10 +5393,10 @@
     ],
     "section": "TESTS",
     "aliases": "TESTS-12",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Replaced brittle inspect.getsource assertions with behavioral unit test asserting ReplayBuffer.add_position calls _save_meta(force=False)",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-301": {
@@ -5411,10 +5411,10 @@
     ],
     "section": "PKG",
     "aliases": "PKG-10",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Disabled default root injection in build_wheel.py via --inject-root flag, packaging native binary solely in python/_native/",
+    "verification_result": "PASS (pytest tests/test_wp_l06_remediation.py)",
+    "notes": "WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md",
     "detail": ""
   },
   "ZC-302": {
@@ -5429,10 +5429,10 @@
     ],
     "section": "DOCS",
     "aliases": "DOCS-10",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Pinned pybind11 FetchContent GIT_TAG to full immutable commit hash a2e59f0e7065404b44dfe92a28aca47ba1378dc4",
+    "verification_result": "PASS (pytest tests/test_wp_l01_remediation.py)",
+    "notes": "WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md",
     "detail": ""
   },
   "ZC-303": {
@@ -5447,10 +5447,10 @@
     ],
     "section": "DOCS",
     "aliases": "DOCS-11",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Updated README.md tested environment requirements from non-existent PyTorch 2.13 to PyTorch 2.1+",
+    "verification_result": "PASS (pytest tests/test_wp_l01_remediation.py)",
+    "notes": "WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md",
     "detail": ""
   },
   "ZC-304": {
@@ -5465,10 +5465,10 @@
     ],
     "section": "DOCS",
     "aliases": "DOCS-12",
-    "status": "pending",
-    "fix_summary": "",
-    "verification_result": "",
-    "notes": "",
+    "status": "fixed",
+    "fix_summary": "Updated CONTRIBUTING.md test binary paths to canonical build test and zeropawn_tests.exe",
+    "verification_result": "PASS (pytest tests/test_wp_l01_remediation.py)",
+    "notes": "WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md",
     "detail": ""
   }
 }

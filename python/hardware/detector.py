@@ -57,6 +57,11 @@ class HardwareInfo:
             self.gpu_compute_capability[0] == 5 and self.gpu_compute_capability[1] >= 3
         )
 
+    @property
+    def is_16gb_ram_tier(self) -> bool:
+        """Check if system total RAM qualifies for the 16GB RAM tier (>= 14.5 GB accounting for BIOS reservation, ZC-292)."""
+        return self.system_total_ram_gb >= 14.5
+
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
         d["bf16_supported"] = self.bf16_supported
@@ -316,16 +321,17 @@ def _detect_cpu_topology() -> Tuple[int, int, bool, Optional[int], Optional[int]
 
 
 def _query_nvidia_smi() -> Dict[str, Any]:
-    """Query nvidia-smi for power, temperature, clocks, and throttle flags."""
+    """Query nvidia-smi for power, temperature, clocks, throttle flags, and driver version (ZC-293)."""
     res = {
         "power_w": None,
         "temp_c": None,
         "throttle": "None",
+        "driver_version": None,
     }
     try:
         cmd = [
             "nvidia-smi",
-            "--query-gpu=power.draw,temperature.gpu",
+            "--query-gpu=power.draw,temperature.gpu,driver_version",
             "--format=csv,noheader,nounits",
         ]
         out = subprocess.check_output(
@@ -345,6 +351,8 @@ def _query_nvidia_smi() -> Dict[str, Any]:
                     res["temp_c"] = float(parts[1])
                 except ValueError:
                     pass
+            if len(parts) >= 3:
+                res["driver_version"] = parts[2].strip()
     except Exception:
         pass
 
@@ -434,6 +442,7 @@ def detect_hardware() -> HardwareInfo:
         pytorch_version=pytorch_ver,
         cuda_available=cuda_avail,
         cuda_runtime_version=cuda_runtime,
+        cuda_driver_version=smi_info.get("driver_version") if cuda_avail else None,
         gpu_count=gpu_count,
         gpu_name=gpu_name,
         gpu_compute_capability=gpu_capability,

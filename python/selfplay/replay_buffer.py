@@ -598,11 +598,42 @@ class GpuResidentReplayCache:
                 "game_ids": self.gpu_game_ids[indices_t].clone(),
             }
 
+    @classmethod
+    def estimate_sample_bytes(
+        cls,
+        in_channels: int = NUM_PLANES,
+        height: int = 8,
+        width: int = 8,
+        num_actions: int = NUM_ACTIONS,
+    ) -> int:
+        """Estimate per-sample VRAM footprint for GPU-resident cache tensors.
+
+        Includes planes (float32), visits (float32), outcomes (int64),
+        full_search (bool), versions (int32), game_ids (int64), and is_endgame (bool).
+        """
+        return (
+            (in_channels * height * width * 4)
+            + (num_actions * 4)
+            + 8  # outcomes (int64)
+            + 1  # full_search (bool)
+            + 4  # versions (int32)
+            + 8  # game_ids (int64)
+            + 1  # is_endgame (bool)
+        )
+
     def __len__(self) -> int:
         return self.size
 
     def close(self) -> None:
-        for attr in ("gpu_planes", "gpu_visits", "gpu_outcomes", "gpu_full_search", "gpu_versions", "gpu_is_endgame"):
+        for attr in (
+            "gpu_planes",
+            "gpu_visits",
+            "gpu_outcomes",
+            "gpu_full_search",
+            "gpu_versions",
+            "gpu_game_ids",
+            "gpu_is_endgame",
+        ):
             t = getattr(self, attr, None)
             if isinstance(t, torch.Tensor):
                 setattr(self, attr, None)
@@ -1822,8 +1853,12 @@ class ReplayBuffer:
             try:
                 free_vram, total_vram = torch.cuda.mem_get_info(dev)
                 safe_budget = max(0, free_vram - int(2.0 * 1024**3))
-                # Bytes per position: 4864 + 18688 + 8 + 1 = 23,561 bytes
-                max_safe_cap = int(safe_budget // 23561)
+                # ZC-278: Per-sample byte size includes planes (4864) + visits (18688) +
+                # outcomes (8) + full_search (1) + versions (4) + game_ids (8) + is_endgame (1) = 23,574 bytes
+                sample_bytes = GpuResidentReplayCache.estimate_sample_bytes(
+                    self.in_channels, self.height, self.width, self.num_actions
+                )
+                max_safe_cap = int(safe_budget // sample_bytes)
                 if capacity > max_safe_cap:
                     clamped = max(1000, max_safe_cap)
                     logger.warning(
@@ -3224,6 +3259,8 @@ class ReplayBuffer:
             self._tactical_cache_size = 0
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+        if hasattr(self, "gpu_game_ids"):
+            self.gpu_game_ids = None
 
     def __del__(self) -> None:
         try:

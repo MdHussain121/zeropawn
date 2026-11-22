@@ -99,6 +99,11 @@ class PositionRecord:
 class OpeningCorpus:
     """Curated corpus of opening positions, candidate moves, and evidence."""
 
+    @staticmethod
+    def canonical_key(board: chess.Board) -> str:
+        """Compute canonical key for board state."""
+        return canonical_position_key(board)
+
     def __init__(
         self, min_game_frequency: int = 5, sf_soundness_threshold_cp: float = -30.0
     ) -> None:
@@ -148,6 +153,7 @@ class OpeningCorpus:
         ply: int = 0,
         eco: Optional[str] = None,
         name: Optional[str] = None,
+        count: int = 1,
     ) -> bool:
         """Add a legal move observation to the canonical corpus."""
         if move not in board.legal_moves:
@@ -169,7 +175,7 @@ class OpeningCorpus:
             pos.moves[uci] = MoveEvidence(uci=uci, san=san)
 
         ev = pos.moves[uci]
-        ev.frequency += 1
+        ev.frequency += max(1, count)  # Accumulate frequency by sum (ZC-276)
         ev.sources.add(source)
         if game_id:
             ev.distinct_game_ids.add(game_id)
@@ -260,8 +266,11 @@ class OpeningCorpus:
                     move = chess.Move.from_uci(uci_str)
                     if move in board.legal_moves:
                         # Feed synthetic game occurrences if reported
-                        for rep in range(min(reported_count, 10)):
-                            gid = f"catalog_{idx}_{rep}" if reported_count > 1 else f"catalog_{idx}"
+                        reps = max(1, reported_count)
+                        num_chunks = min(reps, 10)
+                        for rep in range(num_chunks):
+                            gid = f"catalog_{idx}_{rep}" if reps > 1 else f"catalog_{idx}"
+                            chunk_count = (reps // num_chunks) + (1 if rep < (reps % num_chunks) else 0)
                             self.add_position_move(
                                 board=board,
                                 move=move,
@@ -270,6 +279,7 @@ class OpeningCorpus:
                                 ply=ply,
                                 eco=eco,
                                 name=name,
+                                count=chunk_count,
                             )
                         board.push(move)
                     else:
@@ -321,15 +331,19 @@ class OpeningCorpus:
                 if game is None:
                     break
 
-                # Filter by rating if required
+                # Filter by rating if required (ZC-273)
                 if min_elo is not None:
                     try:
-                        w_elo = int(game.headers.get("WhiteElo", "0"))
-                        b_elo = int(game.headers.get("BlackElo", "0"))
-                        if max(w_elo, b_elo) < min_elo and min(w_elo, b_elo) < (min_elo - 100):
+                        w_raw = game.headers.get("WhiteElo", "").strip()
+                        b_raw = game.headers.get("BlackElo", "").strip()
+                        if not w_raw or not b_raw or w_raw == "?" or b_raw == "?":
                             continue
-                    except ValueError:
-                        pass
+                        w_elo = int(w_raw)
+                        b_elo = int(b_raw)
+                        if w_elo < min_elo or b_elo < min_elo or w_elo <= 0 or b_elo <= 0:
+                            continue
+                    except (ValueError, TypeError):
+                        continue
 
                 game_id = game.headers.get("Site", "")
                 if not game_id or not game_id.startswith("http"):
@@ -368,9 +382,13 @@ class OpeningCorpus:
         return games_ingested
 
     def _record_source_manifest(self, source_name: str, file_path: Path, count: int) -> None:
-        """Update manifest metadata for an imported source."""
+        """Update manifest metadata for an imported source by hashing the entire file in chunks (ZC-275)."""
         try:
-            h = hashlib.sha256(file_path.read_bytes()[:1_000_000]).hexdigest()
+            hasher = hashlib.sha256()
+            with open(file_path, "rb") as f:
+                while chunk := f.read(1024 * 1024):
+                    hasher.update(chunk)
+            h = hasher.hexdigest()
             size = file_path.stat().st_size
         except Exception:
             h = "unknown"
@@ -380,8 +398,37 @@ class OpeningCorpus:
             "path": str(file_path),
             "size_bytes": size,
             "sha256_prefix": h[:16],
+            "sha256": h,
             "records_imported": count,
         }
+
+    def merge_corpus(self, other: OpeningCorpus) -> None:
+        """Merge another opening corpus, accumulating line frequencies by sum (ZC-276)."""
+        for key, other_pos in other.positions.items():
+            if key not in self.positions:
+                self.positions[key] = PositionRecord(
+                    canonical_key=other_pos.canonical_key,
+                    fen=other_pos.fen,
+                    side_to_move=other_pos.side_to_move,
+                    ply=other_pos.ply,
+                    eco=other_pos.eco,
+                    opening_name=other_pos.opening_name,
+                )
+            pos = self.positions[key]
+            for uci, other_ev in other_pos.moves.items():
+                if uci not in pos.moves:
+                    pos.moves[uci] = MoveEvidence(uci=uci, san=other_ev.san)
+                ev = pos.moves[uci]
+                ev.frequency += other_ev.frequency  # Sum, not max (ZC-276)
+                ev.sources.update(other_ev.sources)
+                ev.distinct_game_ids.update(other_ev.distinct_game_ids)
+                if other_ev.stockfish_evaluated and not ev.stockfish_evaluated:
+                    ev.stockfish_evaluated = True
+                    ev.stockfish_cp = other_ev.stockfish_cp
+                    ev.stockfish_mate = other_ev.stockfish_mate
+                    ev.stockfish_depth = other_ev.stockfish_depth
+                    ev.stockfish_sound = other_ev.stockfish_sound
+
 
     def update_qualification_status(self) -> Dict[str, int]:
         """Apply the union qualification rule:

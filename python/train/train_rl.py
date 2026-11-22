@@ -122,23 +122,39 @@ def classify_optimizer_state(ckpt: Dict[str, Any]) -> str:
     (optimizer present but no per-parameter state yet — always safe), or
     ``"unknown"``. ``None``/absent optimizer state is ``"empty"``.
 
-    Audit RL-09: the per-parameter contents decide whenever they identify a
-    family. A ``_optimizer_type`` stamp is honored only when it agrees with
-    (or carries more information than) the contents — a stamped file whose
-    per-parameter state is Adam-family classifies as ``"AdamW"`` no matter
-    what the stamp claims, so a forged or stale stamp can no longer smuggle
-    foreign optimizer state through resume selection. A stamp is still
-    authoritative when the state carries no per-parameter entries (a
-    first-save RL checkpoint legitimately has none yet).
+    Audit RL-09 / ZC-282: the per-parameter contents decide whenever they identify a
+    family. When per-parameter state is absent (unstepped optimizer), param_groups
+    hyperparameters are inspected to distinguish unstepped SGD / AdamW from truly empty state.
+    A ``_optimizer_type`` stamp is honored only when it agrees with (or carries more
+    information than) the contents.
     """
     opt_state = ckpt.get("optimizer")
     if opt_state is None:
         return "empty"
     stamped = ckpt.get("_optimizer_type")
     state = opt_state.get("state") if isinstance(opt_state, dict) else None
+    param_groups = opt_state.get("param_groups") if isinstance(opt_state, dict) else None
+
+    # Inspect param_groups for optimizer family clues (ZC-282: unstepped SGD detection)
+    pg_class: Optional[str] = None
+    if isinstance(param_groups, list) and param_groups:
+        for pg in param_groups:
+            if not isinstance(pg, dict):
+                continue
+            pg_keys = set(pg.keys())
+            if pg_keys & {"betas", "eps", "amsgrad"}:
+                pg_class = "AdamW"
+                break
+            if pg_keys & {"dampening", "nesterov"} or ("momentum" in pg_keys and "betas" not in pg_keys):
+                pg_class = "SGD"
+                break
+
     if not isinstance(state, dict) or not state:
-        # No per-parameter state to contradict the stamp: declared identity wins.
-        return stamped if isinstance(stamped, str) and stamped else "empty"
+        # No per-parameter state: declared identity wins if present; otherwise fallback to param_groups classification
+        if isinstance(stamped, str) and stamped:
+            return stamped
+        return pg_class if pg_class is not None else "empty"
+
     content_class: Optional[str] = None
     saw_any_keys = False
     for per_param in state.values():
@@ -152,7 +168,12 @@ def classify_optimizer_state(ckpt: Dict[str, Any]) -> str:
             content_class = "SGD"
         saw_any_keys = saw_any_keys or bool(keys)
     if content_class is None:
-        content_class = "unknown" if saw_any_keys else "empty"
+        if saw_any_keys:
+            content_class = "unknown"
+        elif pg_class is not None:
+            content_class = pg_class
+        else:
+            content_class = "empty"
     if (
         isinstance(stamped, str)
         and stamped
@@ -298,6 +319,7 @@ class RLTrainer:
         artifact_ticket: Optional[ProductionWriteTicket] = None,
         label: str = "rl-trainer",
         normalize_policy_by_batch: bool = False,
+        seed: Optional[int] = None,
     ) -> None:
         """Construct the trainer.
 
@@ -417,6 +439,15 @@ class RLTrainer:
         self.inherited_step_num = 0
         self.warm_start_path: Optional[str] = None
         self.warm_start_step: Optional[int] = None
+        # ZC-297: Explicit seed parameter and generator seeding
+        self.seed: Optional[int] = int(seed) if seed is not None else None
+        if self.seed is not None:
+            random.seed(self.seed)
+            np.random.seed(self.seed)
+            torch.manual_seed(self.seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(self.seed)
+
         # Run provenance written into every checkpoint and by the orchestrator
         # (run_id, warm-start record, run_status, termination time, ...).
         self.run_metadata: Dict[str, Any] = {}
@@ -436,7 +467,7 @@ class RLTrainer:
         self.run_metadata: Dict[str, Any] = build_run_metadata(
             run_id=f"rl-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}",
             run_type="rl",
-            seed=None,
+            seed=self.seed,
             config={
                 "base_lr": float(base_lr),
                 "min_lr": float(min_lr),
@@ -782,7 +813,7 @@ class RLTrainer:
             buffer_resume_decision = self.run_metadata.get("buffer_resume_decision")
             self.run_metadata = build_run_metadata(
                 run_type="rl-resume" if not reset_step else "rl-warm-start",
-                seed=self.run_metadata.get("seed"),
+                seed=self.seed if self.seed is not None else self.run_metadata.get("seed"),
                 config=self.run_metadata.get("config"),
                 parent_checkpoint=self._resume_parent_identity,
                 extra=({"predecessor_run": predecessor_ledger} if predecessor_ledger else {}),
@@ -1500,6 +1531,8 @@ class RLTrainer:
             provenance = build_provenance(
                 run_id=ledger.get("run_id"),
                 run_type=ledger.get("run_type", "rl"),
+                seed=self.seed if self.seed is not None else ledger.get("seed"),
+                git_commit=ledger.get("git_commit"),
                 config=ledger.get("config"),
                 model_arch=arch,
                 param_count=int(sum(p.numel() for p in self.model.parameters())),
@@ -1519,6 +1552,10 @@ class RLTrainer:
             )
         else:
             provenance = dict(provenance)
+            if "seed" not in provenance or provenance["seed"] is None:
+                provenance["seed"] = self.seed if self.seed is not None else ledger.get("seed")
+            if "git_commit" not in provenance or not provenance["git_commit"]:
+                provenance["git_commit"] = ledger.get("git_commit")
             provenance["model"] = {
                 "num_blocks": arch[0],
                 "num_filters": arch[1],

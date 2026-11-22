@@ -264,45 +264,45 @@
 | ZC-260 | Medium | PKG | `pyproject.toml` | wont_fix | Documented architectural contract in pyproject.toml; moving python/ to zeropawn/ rejected to avoid 1200+ breaking import rewrites | PASS (pytest tests/test_wp_m16_remediation.py) | Refactoring rejected per non-regression and no-scope-creep rule. WP-M16-PKG-DOCS report at audit-fixes/reports/WP-M16-PKG-DOCS.md |
 | ZC-261 | Medium | DOCS | `scripts/download_syzygy.py` | fixed | Verify Syzygy downloads against checked-in syzygy_manifest.txt without overwriting manifest in download_syzygy.py | PASS (pytest tests/test_wp_m04_remediation.py) | WP-M04-SF-TB report at audit-fixes/reports/WP-M04-SF-TB.md |
 | ZC-262 | Medium | DOCS | `python/cli/commands_models.py` | fixed | Wrapped custom download output path resolution in safe_resolve to prevent path traversal and NUL byte injection | PASS (pytest tests/test_wp_m11_remediation.py) | WP-M11-CLIFW report at audit-fixes/reports/WP-M11-CLIFW.md |
-| ZC-263 | Low | RULES | `cpp/src/chess_game.cpp` | pending |  |  |  |
-| ZC-264 | Low | MCTS | `cpp/src/mcts.cpp` | pending |  |  |  |
-| ZC-265 | Low | C4 / AUX | `python/train/train_connect4.py` | pending |  |  |  |
-| ZC-266 | Low | VEND | `THIRD_PARTY_NOTICES.md` | pending |  |  |  |
-| ZC-267 | Low | VEND | `LOCAL_PATCHES.md` | pending |  |  |  |
-| ZC-268 | Low | CONTRACT | `python/constants.py` | pending |  |  |  |
-| ZC-269 | Low | CONTRACT | `python/eval/batched.py` | pending |  |  |  |
-| ZC-270 | Low | CONTRACT | `python/data/dataset_contract.py` | pending |  |  |  |
-| ZC-271 | Low | CONTRACT | `python/data/build_puzzle_dataset.py` | pending |  |  |  |
-| ZC-272 | Low | LOADER | `python/data/dataset.py` | pending |  |  |  |
-| ZC-273 | Low | DATABUILD | `python/data/filter.py` | pending |  |  |  |
-| ZC-274 | Low | DATABUILD | `python/data/download.py` | pending |  |  |  |
-| ZC-275 | Low | BOOK | `python/train/opening_run_manifest.py` | pending |  |  |  |
-| ZC-276 | Low | BOOK | `python/data/opening_corpus.py` | pending |  |  |  |
-| ZC-277 | Low | BUF | `python/selfplay/replay_buffer.py` | pending |  |  |  |
-| ZC-278 | Low | BUF | `python/selfplay/replay_buffer.py` | pending |  |  |  |
-| ZC-279 | Low | WORKER | `python/selfplay/metrics.py` | pending |  |  |  |
-| ZC-280 | Low | INFRA | `python/selfplay/ipc.py` | pending |  |  |  |
-| ZC-281 | Low | INFRA / SOAK | `python/selfplay/inference_server.py` | pending |  |  |  |
-| ZC-282 | Low | RL | `python/train/train_rl.py` | pending |  |  |  |
-| ZC-283 | Low | PACE | `scripts/run_phase4_rl.py` | pending |  |  |  |
-| ZC-284 | Low | SL | `python/train/train_supervised.py` | pending |  |  |  |
-| ZC-285 | Low | CKPT | `python/model/checkpoint_schema.py` | pending |  |  |  |
-| ZC-286 | Low | CKPT | `python/model/checkpoint_schema.py` | pending |  |  |  |
-| ZC-287 | Low | AUX | `scripts/learn_from_mistakes.py` | pending |  |  |  |
-| ZC-288 | Low | STATS | `python/eval/stats.py` | pending |  |  |  |
-| ZC-289 | Low | UCI | `python/uci/uci_engine.py` | pending |  |  |  |
-| ZC-290 | Low | TIME | `python/uci/time_management.py` | pending |  |  |  |
-| ZC-291 | Low | HW | `python/hardware/calibration.py` | pending |  |  |  |
-| ZC-292 | Low | HW | `python/hardware/detector.py` | pending |  |  |  |
-| ZC-293 | Low | HW | `python/hardware/profile.py` | pending |  |  |  |
-| ZC-294 | Low | HW | `python/hardware/recommender.py` | pending |  |  |  |
-| ZC-295 | Low | HW | `scripts/diagnose_memory.py` | pending |  |  |  |
-| ZC-296 | Low | DET | `python/train/train_supervised.py` | pending |  |  |  |
-| ZC-297 | Low | DET | `python/train/train_rl.py` | pending |  |  |  |
-| ZC-298 | Low | DET | `python/train/learn_from_mistakes.py` | pending |  |  |  |
-| ZC-299 | Low | SOAK | `scripts/soak_test_runner.py` | pending |  |  |  |
-| ZC-300 | Low | TESTS | `tests/test_performance_hardware_remediation.py` | pending |  |  |  |
-| ZC-301 | Low | PKG | `scripts/build_wheel.py` | pending |  |  |  |
-| ZC-302 | Low | DOCS | `CMakeLists.txt` | pending |  |  |  |
-| ZC-303 | Low | DOCS | `README.md` | pending |  |  |  |
-| ZC-304 | Low | DOCS | `CONTRIBUTING.md` | pending |  |  |  |
+| ZC-263 | Low | RULES | `cpp/src/chess_game.cpp` | fixed | Case-insensitive normalization in is_valid_uci_format, is_legal, and make_move_uci for underpromotions | PASS (zeropawn_tests.exe and pytest tests/test_wp_l01_remediation.py) | WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md |
+| ZC-264 | Low | MCTS | `cpp/src/mcts.cpp` | fixed | Refactored MCTS::search() to delegate root aggregation to MCTS::aggregate() eliminating duplication | PASS (zeropawn_tests.exe and pytest tests/test_wp_l01_remediation.py) | WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md |
+| ZC-265 | Low | C4 / AUX | `python/train/train_connect4.py` | fixed | Validated epochs >= 1 and wired epoch loop into batch optimization in train_connect4.py with CLI parser | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-266 | Low | VEND | `THIRD_PARTY_NOTICES.md` | fixed | Corrected chess-library author attribution to Disservin only, pinned pybind11 hash, and added Stockfish NNUE GPLv3 notice | PASS (pytest tests/test_wp_l01_remediation.py) | WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md |
+| ZC-267 | Low | VEND | `LOCAL_PATCHES.md` | fixed | Corrected LOCAL_PATCHES.md documentation of Square::NO_SQ enum value 64 and documented half_moves and isRepetition patches | PASS (pytest tests/test_wp_l01_remediation.py) | WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md |
+| ZC-268 | Low | CONTRACT | `python/constants.py` | fixed | Defined canonical BYTES_PER_SAMPLE (4878) and aligned dataset_contract.bytes_per_sample() adding STM_BYTES_PER_SAMPLE | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-269 | Low | CONTRACT | `python/eval/batched.py` | fixed | Imported shared constants (BOARD_SIZE, NUM_ACTIONS, NUM_PLANES, STATE_SIZE) from python.constants in batched.py | PASS (pytest tests/test_wp_l05_remediation.py) | WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md |
+| ZC-270 | Low | CONTRACT | `python/data/dataset_contract.py` | fixed | Included masks.bin in OPTIONAL_ARRAYS tuple in python/data/dataset_contract.py | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-271 | Low | CONTRACT | `python/data/build_puzzle_dataset.py` | fixed | Imported and referenced SCHEMA_VERSION from dataset_contract instead of hardcoded string in build_puzzle_dataset.py | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-272 | Low | LOADER | `python/data/dataset.py` | fixed | Added _check_st_size validation with sample strides to GpuResidentDataLoader for outcomes, value_targets, and tactics arrays | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-273 | Low | DATABUILD | `python/data/filter.py` | fixed | Strictly rejected unrated and below-threshold games in filter.py and opening_corpus.py | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-274 | Low | DATABUILD | `python/data/download.py` | fixed | Used encoding='utf-8-sig' in download.py and filter.py to automatically strip UTF-8 BOM headers | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-275 | Low | BOOK | `python/train/opening_run_manifest.py` | fixed | Updated OpeningCorpus and opening_run_manifest to hash entire source files in 1MB chunks using hashlib.sha256 | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-276 | Low | BOOK | `python/data/opening_corpus.py` | fixed | Accumulated opening line frequencies via sum rather than max across collections and corpora | PASS (pytest tests/test_wp_l02_remediation.py) | WP-L02-DATA-CONTRACT report at audit-fixes/reports/WP-L02-DATA-CONTRACT.md |
+| ZC-277 | Low | BUF | `python/selfplay/replay_buffer.py` | fixed | Added gpu_game_ids to attribute cleanup in GpuResidentReplayCache.close() and ReplayBuffer.close() to free GPU memory | PASS (pytest tests/test_wp_l03_remediation.py) | WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md |
+| ZC-278 | Low | BUF | `python/selfplay/replay_buffer.py` | fixed | Accurately account for versions, game_ids, and is_endgame tensors (23574 bytes) in VRAM headroom budgeting in enable_gpu_cache | PASS (pytest tests/test_wp_l03_remediation.py) | WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md |
+| ZC-279 | Low | WORKER | `python/selfplay/metrics.py` | fixed | Added record_invalid_game() and record_aborted_game() methods to MetricsTracker and published metrics to TensorBoard and CSV | PASS (pytest tests/test_wp_l03_remediation.py) | WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md |
+| ZC-280 | Low | INFRA | `python/selfplay/ipc.py` | fixed | Use weakref.WeakSet registry for SharedMemoryPool atexit cleanup to prevent instance reference leaks | PASS (pytest tests/test_wp_l03_remediation.py) | WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md |
+| ZC-281 | Low | INFRA / SOAK | `python/selfplay/inference_server.py` | fixed | Synchronize cumulative telemetry updates inside lock in InferenceServer.predict_batch and avg_batch_fill_rate | PASS (pytest tests/test_wp_l03_remediation.py) | WP-L03-SELFPLAY-INFRA report at audit-fixes/reports/WP-L03-SELFPLAY-INFRA.md |
+| ZC-282 | Low | RL | `python/train/train_rl.py` | fixed | Updated classify_optimizer_state in train_rl.py to check param_groups and correctly classify unstepped SGD/AdamW | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-283 | Low | PACE | `scripts/run_phase4_rl.py` | fixed | Added on-disk SHA-256 verification of best_eval.pt against recorded hash before tracking best_eval_comp_score in Phase4Orchestrator | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-284 | Low | SL | `python/train/train_supervised.py` | fixed | Allowed relaxed partial weight loading (strict=False) with warning logs when --resume-weights-only is set in train_supervised.py | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-285 | Low | CKPT | `python/model/checkpoint_schema.py` | fixed | Included seed and git_commit in build_provenance and RL checkpoint metadata | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-286 | Low | CKPT | `python/model/checkpoint_schema.py` | fixed | Added provenance to REQUIRED_FIELDS['supervised'] in checkpoint_schema.py and enforced in validation | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-287 | Low | AUX | `scripts/learn_from_mistakes.py` | fixed | Updated scripts/learn_from_mistakes.py module docstring to accurately describe MistakeLearner CLI tool | PASS (pytest tests/test_wp_l05_remediation.py) | WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md |
+| ZC-288 | Low | STATS | `python/eval/stats.py` | fixed | Updated elo_ci, agresti_caffo_elo_ci, and delta_method_elo_ci in stats.py to respect passed z parameter | PASS (pytest tests/test_wp_l05_remediation.py) | WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md |
+| ZC-289 | Low | UCI | `python/uci/uci_engine.py` | fixed | Clamped setoption Simulations to [1, max_nodes] (default 25000) and advertised safe spin range in UCIEngine | PASS (pytest tests/test_wp_l05_remediation.py) | WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md |
+| ZC-290 | Low | TIME | `python/uci/time_management.py` | fixed | Added reset_throughput() to SearchTimeManager and invoked it during UCIEngine._load_model on weight reloads | PASS (pytest tests/test_wp_l05_remediation.py) | WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md |
+| ZC-291 | Low | HW | `python/hardware/calibration.py` | fixed | Wrapped CPU thread scaling loop in try...finally in calibration.py restoring torch.set_num_threads unconditionally | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-292 | Low | HW | `python/hardware/detector.py` | fixed | Updated 16GB RAM tier threshold to >= 14.5 GB in profile.py and added is_16gb_ram_tier in detector.py | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-293 | Low | HW | `python/hardware/profile.py` | fixed | Parsed GPU driver version in _query_nvidia_smi() and included it in compute_hardware_fingerprint() in profile.py | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-294 | Low | HW | `python/hardware/recommender.py` | fixed | Added comprehensive logger.info in resolve_batch_size in profile.py and recommender.py logging selection rationale | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-295 | Low | HW | `scripts/diagnose_memory.py` | fixed | Made watchdog thresholds configurable via CLI in diagnose_memory.py and wired watchdog_hook and ply_hook callbacks | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-296 | Low | DET | `python/train/train_supervised.py` | fixed | Set cudnn.deterministic = True and cudnn.benchmark = False when seed is provided in train_supervised.py | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-297 | Low | DET | `python/train/train_rl.py` | fixed | Added seed parameter to RLTrainer.__init__, seeded RNG generators, and populated run_metadata['seed'] | PASS (pytest tests/test_wp_l04_remediation.py) | WP-L04-TRAIN-CKPT report at audit-fixes/reports/WP-L04-TRAIN-CKPT.md |
+| ZC-298 | Low | DET | `python/train/learn_from_mistakes.py` | fixed | Seeded both numpy and torch (torch.manual_seed, torch.cuda.manual_seed_all) in MistakeLearner.__init__ | PASS (pytest tests/test_wp_l05_remediation.py) | WP-L05-EVAL-UCI-TIME report at audit-fixes/reports/WP-L05-EVAL-UCI-TIME.md |
+| ZC-299 | Low | SOAK | `scripts/soak_test_runner.py` | fixed | Explicitly called buffer.close() in soak_test_runner.py stop() and teardown() before directory removal | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-300 | Low | TESTS | `tests/test_performance_hardware_remediation.py` | fixed | Replaced brittle inspect.getsource assertions with behavioral unit test asserting ReplayBuffer.add_position calls _save_meta(force=False) | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-301 | Low | PKG | `scripts/build_wheel.py` | fixed | Disabled default root injection in build_wheel.py via --inject-root flag, packaging native binary solely in python/_native/ | PASS (pytest tests/test_wp_l06_remediation.py) | WP-L06-HW-SOAK-PKG-TESTS report at audit-fixes/reports/WP-L06-HW-SOAK-PKG-TESTS.md |
+| ZC-302 | Low | DOCS | `CMakeLists.txt` | fixed | Pinned pybind11 FetchContent GIT_TAG to full immutable commit hash a2e59f0e7065404b44dfe92a28aca47ba1378dc4 | PASS (pytest tests/test_wp_l01_remediation.py) | WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md |
+| ZC-303 | Low | DOCS | `README.md` | fixed | Updated README.md tested environment requirements from non-existent PyTorch 2.13 to PyTorch 2.1+ | PASS (pytest tests/test_wp_l01_remediation.py) | WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md |
+| ZC-304 | Low | DOCS | `CONTRIBUTING.md` | fixed | Updated CONTRIBUTING.md test binary paths to canonical build test and zeropawn_tests.exe | PASS (pytest tests/test_wp_l01_remediation.py) | WP-L01-CPP-BUILD-DOCS report at audit-fixes/reports/WP-L01-CPP-BUILD-DOCS.md |

@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import tracemalloc
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import psutil
@@ -98,6 +98,9 @@ def run_memory_diagnostic(
     buffer_capacity: int = 20_000,
     allow_resignation: bool = False,
     output_dir: Path = Path("docs/perf/memory_diagnostic"),
+    watchdog_threshold_mb: float = 6000.0,
+    min_free_ram_mb: float = 2000.0,
+    watchdog_hook: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -144,14 +147,29 @@ def run_memory_diagnostic(
     positions_generated = [0]
     games_completed = [0]
 
-    # Tracking cache vs ply
+    # Tracking cache vs ply (ZC-295)
     cache_vs_ply_records: List[Dict[str, Any]] = []
     max_cache_seen = [0]
+    worker_ref: List[Optional[SelfPlayWorker]] = [None]
+    cache_lock = threading.Lock()
 
     def ply_hook(info: Dict[str, Any]):
-        ply = info.get("ply", 0)
-        # Scan live mcts cache sizes
-        pass
+        w = worker_ref[0]
+        if w is None:
+            return
+        tid = threading.get_ident()
+        with w.counter_lock:
+            g = w.active_games.get(tid)
+        if g is not None:
+            c_size = g.mcts.cache_size()
+            with cache_lock:
+                if c_size > max_cache_seen[0]:
+                    max_cache_seen[0] = c_size
+                cache_vs_ply_records.append({
+                    "game_id": info.get("game_id"),
+                    "ply": info.get("ply", 0),
+                    "cache_size": c_size,
+                })
 
     def sink(positions: List[SavedPosition], summary: GameSummary):
         buffer.add_positions(positions)
@@ -176,7 +194,9 @@ def run_memory_diagnostic(
         tablebase_path=str(REPO_ROOT / "data/syzygy"),
         tablebase_max_pieces=5,
         position_sink=sink,
+        ply_hook=ply_hook,
     )
+    worker_ref[0] = worker
 
     worker.start()
     start_time = time.time()
@@ -191,7 +211,7 @@ def run_memory_diagnostic(
             time.sleep(1.0)
             now = time.time()
 
-            # MANDATORY WATCHDOG (checked every 1s)
+            # MANDATORY WATCHDOG (checked every 1s, ZC-295)
             mem_info = proc.memory_info()
             full_info = proc.memory_full_info()
             vm = psutil.virtual_memory()
@@ -200,15 +220,25 @@ def run_memory_diagnostic(
             rss_mb = mem_info.rss / (1024.0 * 1024.0)
             free_ram_mb = vm.available / (1024.0 * 1024.0)
 
-            if rss_mb > 6000.0:
-                watchdog_fired = f"Process RSS={rss_mb:.1f} MB exceeded 6.0 GB limit (6000 MB)"
+            if rss_mb > watchdog_threshold_mb:
+                watchdog_fired = f"Process RSS={rss_mb:.1f} MB exceeded limit ({watchdog_threshold_mb:.1f} MB)"
                 logger.critical("WATCHDOG TRIGGERED: %s! Aborting run.", watchdog_fired)
                 emit_report(event_line("WATCHDOG", watchdog_fired))
+                if watchdog_hook is not None:
+                    try:
+                        watchdog_hook(watchdog_fired)
+                    except Exception as hook_err:
+                        logger.error("Watchdog callback hook failed: %s", hook_err)
                 break
-            if free_ram_mb < 2000.0:
-                watchdog_fired = f"System Free RAM={free_ram_mb:.1f} MB dropped below 2.0 GB safety floor (2000 MB)"
+            if free_ram_mb < min_free_ram_mb:
+                watchdog_fired = f"System Free RAM={free_ram_mb:.1f} MB dropped below {min_free_ram_mb:.1f} MB safety floor"
                 logger.critical("WATCHDOG TRIGGERED: %s! Aborting run.", watchdog_fired)
                 emit_report(event_line("WATCHDOG", watchdog_fired))
+                if watchdog_hook is not None:
+                    try:
+                        watchdog_hook(watchdog_fired)
+                    except Exception as hook_err:
+                        logger.error("Watchdog callback hook failed: %s", hook_err)
                 break
 
             if now >= next_sample or now >= end_time:
@@ -285,6 +315,10 @@ def run_memory_diagnostic(
                 next_sample += sample_interval_sec
     finally:
         worker.stop()
+        try:
+            buffer.close()
+        except Exception:
+            pass
         shutil.rmtree(buf_dir, ignore_errors=True)
         tracemalloc.stop()
 
@@ -307,8 +341,11 @@ def run_memory_diagnostic(
     result = {
         "concurrency": concurrency,
         "duration_sec": duration_sec,
+        "watchdog_threshold_mb": watchdog_threshold_mb,
+        "min_free_ram_mb": min_free_ram_mb,
         "watchdog_fired": watchdog_fired,
         "max_single_game_cache_seen": max_cache_seen[0],
+        "cache_vs_ply_count": len(cache_vs_ply_records),
         "delta_rss_after_180s_mb": round(delta_after_180, 1),
         "rss_growth_rate_after_180s_mb_per_min": round(rate_mb_per_min, 2),
         "is_flat_after_3min": is_flat,
@@ -330,6 +367,18 @@ if __name__ == "__main__":
     parser.add_argument("--interval", type=float, default=30.0)
     parser.add_argument("--buffer-cap", type=int, default=20_000)
     parser.add_argument("--allow-resignation", action="store_true", default=False)
+    parser.add_argument(
+        "--watchdog-threshold-mb",
+        type=float,
+        default=6000.0,
+        help="Process RSS watchdog ceiling in MB (default: 6000.0, ZC-295)",
+    )
+    parser.add_argument(
+        "--min-free-ram-mb",
+        type=float,
+        default=2000.0,
+        help="System free RAM safety floor in MB (default: 2000.0, ZC-295)",
+    )
     args = parser.parse_args()
 
     ctx = run_context("memory-diag")
@@ -359,6 +408,16 @@ if __name__ == "__main__":
                     args.allow_resignation,
                     "user" if args.allow_resignation else "default",
                 ),
+                (
+                    "watchdog_threshold_mb",
+                    args.watchdog_threshold_mb,
+                    "user" if args.watchdog_threshold_mb != 6000.0 else "default",
+                ),
+                (
+                    "min_free_ram_mb",
+                    args.min_free_ram_mb,
+                    "user" if args.min_free_ram_mb != 2000.0 else "default",
+                ),
             ]
         )
     )
@@ -369,6 +428,8 @@ if __name__ == "__main__":
             sample_interval_sec=args.interval,
             buffer_capacity=args.buffer_cap,
             allow_resignation=args.allow_resignation,
+            watchdog_threshold_mb=args.watchdog_threshold_mb,
+            min_free_ram_mb=args.min_free_ram_mb,
         )
         emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))
     except KeyboardInterrupt:

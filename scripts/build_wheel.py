@@ -205,16 +205,12 @@ def check_sources(native: bool) -> int:
 
 
 def inject_root_extension(wheel_path: Path) -> None:
-    """Also place the native extension at site-packages root via ``<name>.data``.
+    """Inject native extension at site-packages root via ``<name>.data``.
 
-    The staged copy under ``python/_native/`` is importable once ``import
-    python`` has run (see the bootstrap in ``python/__init__.py``), but the
-    installed-wheel contract is that plain ``import zeropawn_cpp`` works with
-    no prior import. Files under ``<name>.data/platlib/`` are installed into
-    the environment's platlib root (site-packages), where a pyd named
-    ``zeropawn_cpp.cp312-win_amd64.pyd`` IS a top-level importable extension.
-    The runtime DLL sits beside it, found via the altered search path used for
-    extension imports. RECORD is regenerated so pip's hash verification passes.
+    NOTE (ZC-301): This is disabled by default because it packages the native
+    extension binary a second time in the wheel, doubling wheel size.
+    The canonical package location is ``python/_native/``, which is loaded
+    by ``python/__init__.py``.
     """
     import base64
     import csv
@@ -327,6 +323,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-only", action="store_true", help="Verify staging sources exist and exit."
     )
+    parser.add_argument(
+        "--inject-root",
+        action="store_true",
+        default=False,
+        help="Also inject extension at platlib root (deprecated; duplicates binary in wheel, ZC-301).",
+    )
     args = parser.parse_args(argv)
 
     if args.check_only:
@@ -336,7 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         stage_native()
     stage_data()
     wheel = build_wheel(args.output_dir)
-    if not args.skip_native:
+    # ZC-301: Package native extension in canonical location python/_native only, avoiding duplicate
+    if not args.skip_native and args.inject_root:
         inject_root_extension(wheel)
     print(f"[done] {wheel}")
     print(f"[done]   sha256 {sha256(wheel)}")

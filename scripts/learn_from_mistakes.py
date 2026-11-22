@@ -1,20 +1,32 @@
-"""CLI script for error-driven learning on offline tactical puzzles.
+"""CLI script for error-driven learning on tactical puzzles.
 
-STATUS (S1-06/S2-11, 2026-11-03): this is the standalone LEGACY/DEV variant.
-The CLI-wired production trainer is ``python/train/learn_from_mistakes.py``
-(``zeropawn puzzles learn``). The two share no code and implement DIFFERENT
-curricula (this one: offline spaced-repetition/sweet-spot/replay-ratio; the
-CLI one: online hard-example mining). Fixes to one do NOT transfer to the other.
+This standalone CLI tool drives the core ``MistakeLearner`` engine and
+curriculum runners from ``python.train.learn_from_mistakes`` (sharing the
+underlying active learning logic with ``zeropawn puzzles learn``). It provides
+interactive rich-terminal progress reporting, curriculum orchestration, and
+pre/post benchmark verification.
 
 Key Features:
-1. Multi-Pass Spaced Repetition (--epochs 3-5): reiterates on mistake batches until mastered.
-2. Cumulative Replay Buffer (--replay-ratio 0.25): mixes past mistakes to prevent forgetting.
-3. Sweet Spot Curriculum (--sweet-spot): focuses on high-leverage 1100-2100 Elo tactics.
-4. Dual Benchmark: evaluates BOTH Raw Policy accuracy AND MCTS Search solve rate.
+1. Active Hard-Example Mining: Evaluates model on puzzle positions and trains
+   exclusively on mistakes with cross-entropy policy and winning WDL value targets.
+2. Autonomous Curriculum Progression (--curriculum, --sweet-spot): Advances
+   tier-by-tier across rating bands (e.g. sweet spot 1100 -> 2100 Elo or full
+   1000 -> 3000 Elo) until mastery targets are attained.
+3. Multi-Pass Spaced Repetition (--epochs 3-5): Reiterates gradient updates on
+   each mistake batch until mastered.
+4. Cumulative Replay Buffer (--replay-ratio 0.25): Mixes historical mistakes into
+   each batch to prevent catastrophic forgetting.
+5. Anchor Regularization (--anchor-ratio 0.50): Interleaves correctly solved
+   positions as anchors to stabilize representation learning.
+6. Dual Benchmark (--benchmark): Evaluates raw policy accuracy and optional
+   MCTS search solve rate on held-out puzzle benchmarks before and after training.
 
 Usage:
     # Run sweet spot curriculum (1100 -> 2100 Elo) with 3 epochs & MCTS benchmark
     python scripts/learn_from_mistakes.py --curriculum --sweet-spot --epochs 3 --benchmark
+
+    # Single-set active learning on 500 puzzles rated 1400-1800
+    python scripts/learn_from_mistakes.py -p data/puzzles/tactics.csv -n 500 --min-rating 1400 --max-rating 1800
 """
 
 from __future__ import annotations

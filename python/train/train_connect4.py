@@ -140,6 +140,18 @@ def train_connect4(
     save_path: str = "models/connect4_model.pt",
     seed: int | None = None,
 ) -> str:
+    """Train Connect 4 model using self-play RL experience.
+
+    Args:
+        num_games: Number of self-play games to generate.
+        sims: Number of MCTS simulations per move.
+        epochs: Number of gradient steps / training passes over buffer batches per update interval.
+        batch_size: Minimum buffer size before training and batch size baseline.
+        save_path: Destination path for saved model checkpoint.
+        seed: Random seed for deterministic reproducibility.
+    """
+    if epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {epochs}")
     # ZC-211: Handle bare filename save_path (Path.parent.mkdir handles "." cleanly)
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -168,30 +180,31 @@ def train_connect4(
 
         if len(buffer) >= batch_size and g % 5 == 0:
             model.train()
-            batch = random.sample(buffer, min(len(buffer), batch_size * 2))
-            states = torch.tensor(np.array([s[0] for s in batch]), dtype=torch.float32).to(device)
-            target_p = torch.tensor(np.array([s[1] for s in batch]), dtype=torch.float32).to(device)
-            target_wdl = torch.tensor([s[2] for s in batch], dtype=torch.long).to(device)
+            for _ in range(epochs):
+                batch = random.sample(buffer, min(len(buffer), batch_size * 2))
+                states = torch.tensor(np.array([s[0] for s in batch]), dtype=torch.float32).to(device)
+                target_p = torch.tensor(np.array([s[1] for s in batch]), dtype=torch.float32).to(device)
+                target_wdl = torch.tensor([s[2] for s in batch], dtype=torch.long).to(device)
 
-            # Normalize raw visit counts into a target distribution.
-            target_p = target_p / target_p.sum(dim=1, keepdim=True).clamp_min(1e-8)
+                # Normalize raw visit counts into a target distribution.
+                target_p = target_p / target_p.sum(dim=1, keepdim=True).clamp_min(1e-8)
 
-            p_logits, wdl_logits = model(states)
+                p_logits, wdl_logits = model(states)
 
-            # Losses (ZC-176: execute in float32 for numerical stability)
-            p_loss = F.cross_entropy(p_logits.float(), target_p)
-            v_loss = F.cross_entropy(wdl_logits.float(), target_wdl)
-            loss = p_loss + 0.5 * v_loss
+                # Losses (ZC-176: execute in float32 for numerical stability)
+                p_loss = F.cross_entropy(p_logits.float(), target_p)
+                v_loss = F.cross_entropy(wdl_logits.float(), target_wdl)
+                loss = p_loss + 0.5 * v_loss
 
-            if not torch.isfinite(loss.detach()):
-                logger.warning("Non-finite loss at game %d; skipping optimizer step", g)
-                optimizer.zero_grad(set_to_none=True)
-                continue
+                if not torch.isfinite(loss.detach()):
+                    logger.warning("Non-finite loss at game %d; skipping optimizer step", g)
+                    optimizer.zero_grad(set_to_none=True)
+                    continue
 
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
+                optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
 
         if g % 20 == 0 or g == num_games:
             elapsed = time.time() - start_time
@@ -220,4 +233,22 @@ def train_connect4(
 
 
 if __name__ == "__main__":
-    train_connect4()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Train Connect 4 model")
+    parser.add_argument("--epochs", type=int, default=3, help="Training epochs per update (default: 3)")
+    parser.add_argument("--games", "--num-games", dest="num_games", type=int, default=120, help="Self-play games (default: 120)")
+    parser.add_argument("--sims", type=int, default=35, help="MCTS simulations per move (default: 35)")
+    parser.add_argument("--batch-size", type=int, default=32, help="Batch size (default: 32)")
+    parser.add_argument("--save-path", type=str, default="models/connect4_model.pt", help="Output model path")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed")
+    args = parser.parse_args()
+
+    train_connect4(
+        num_games=args.num_games,
+        sims=args.sims,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        save_path=args.save_path,
+        seed=args.seed,
+    )

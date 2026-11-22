@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import random
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -371,7 +372,15 @@ class MistakeLearner:
         self.device = device
         self.batch_size = batch_size
         self.value_loss_weight = value_loss_weight
+        self.seed = seed
         self.model.to(self.device)
+        # ZC-298 (DET-08): Seed python, numpy, and torch RNGs when seed is provided.
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
         # SA5-03: replay/anchor sampling and sample shuffling draw from this
         # dedicated generator. A caller-provided seed (CLI --seed) makes the
         # sampled training composition reproducible; without one the

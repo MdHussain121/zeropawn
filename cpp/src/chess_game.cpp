@@ -262,18 +262,26 @@ static bool is_valid_uci_format(std::string_view uci) {
     if (uci[2] < 'a' || uci[2] > 'h') return false;
     if (uci[3] < '1' || uci[3] > '8') return false;
     if (uci.size() == 5) {
-        char p = uci[4];
-        if (p != 'q' && p != 'r' && p != 'b' && p != 'n' &&
-            p != 'k' && p != 'Q' && p != 'R' && p != 'B' && p != 'N' && p != 'K') {
+        char p = static_cast<char>(std::tolower(static_cast<unsigned char>(uci[4])));
+        if (p != 'q' && p != 'r' && p != 'b' && p != 'n') {
             return false;
         }
     }
     return true;
 }
 
+static std::string normalize_uci(std::string_view uci) {
+    std::string s(uci);
+    if (s.size() == 5) {
+        s[4] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[4])));
+    }
+    return s;
+}
+
 bool ChessGame::is_legal(const std::string& uci) const {
     if (!is_valid_uci_format(uci)) return false;
-    chess::Move m = chess::uci::uciToMove(board_, uci);
+    const std::string norm_uci = normalize_uci(uci);
+    chess::Move m = chess::uci::uciToMove(board_, norm_uci);
     if (m == chess::Move::NO_MOVE) return false;
     if (m.typeOf() == chess::Move::CASTLING) {
         if (board_.at<chess::PieceType>(m.from()) != chess::PieceType::KING ||
@@ -292,7 +300,8 @@ bool ChessGame::is_legal(const std::string& uci) const {
 
 bool ChessGame::make_move_uci(const std::string& uci) {
     if (!is_valid_uci_format(uci)) return false;
-    chess::Move m = chess::uci::uciToMove(board_, uci);
+    const std::string norm_uci = normalize_uci(uci);
+    chess::Move m = chess::uci::uciToMove(board_, norm_uci);
     if (m == chess::Move::NO_MOVE) return false;
     if (m.typeOf() == chess::Move::CASTLING) {
         if (board_.at<chess::PieceType>(m.from()) != chess::PieceType::KING ||

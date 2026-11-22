@@ -118,6 +118,7 @@ def compute_hardware_fingerprint(hw: HardwareInfo) -> str:
         f"{hw.gpu_total_vram_mb:.0f}",
         hw.pytorch_version,
         str(hw.cuda_runtime_version),
+        str(hw.cuda_driver_version) if hw.cuda_available else "N/A",
         str(hw.native_cpp_version),
         str(PROFILE_SCHEMA_VERSION),
     ]
@@ -228,7 +229,8 @@ def calibrate_and_create_profile(
 
         # 4. Self-Play: maximum multi-game GPU saturation
         # Concurrency 24 with batch size 32-64 maximizes tensor core throughput
-        sp_c = 24 if hw.system_total_ram_gb >= 16.0 else 16
+        # Use realistic threshold (>= 14.5 GB) for 16GB RAM tier accounting for BIOS-reserved memory (ZC-292)
+        sp_c = 24 if hw.system_total_ram_gb >= 14.5 else 16
         sp_b = 32 if vram_mb >= 6000 else 16
         workloads["selfplay"] = WorkloadConfig(
             search_mode="serial",  # serial MCTS per game thread; coalesced by aggregator
@@ -307,21 +309,65 @@ def resolve_batch_size(
     default: int = 16,
     device: Optional[str] = None,
 ) -> int:
-    """Resolve batch size, honoring explicit integers or autotuning when 'auto' or None."""
+    """Resolve batch size, honoring explicit integers or autotuning when 'auto' or None.
+
+    Logs the rationale for the selected batch size based on available VRAM and device (ZC-294).
+    """
     if user_batch_size is None or str(user_batch_size).lower() in ("auto", "0", ""):
         try:
             prof = calibrate_and_create_profile()
             cfg = prof.workloads.get(workload, prof.workloads.get("uci", {}))
             if device == "cpu":
+                logger.info(
+                    "Resolved batch size 4 for workload '%s' on device 'cpu' "
+                    "(rationale: CPU execution bounds batch size for low latency)",
+                    workload,
+                )
                 return 4
-            return int(cfg.get("batch_size", default))
+            resolved = int(cfg.get("batch_size", default))
+            target_dev = device or cfg.get("device", "cuda")
+            rationale = cfg.get(
+                "rationale",
+                f"Profile autotuned batch size {resolved} based on available VRAM and device ({target_dev})",
+            )
+            logger.info(
+                "Resolved batch size %d for workload '%s' on device '%s' (rationale: %s)",
+                resolved,
+                workload,
+                target_dev,
+                rationale,
+            )
+            return resolved
         except Exception as e:
-            logger.debug("Autotuner fallback to default batch size %d: %s", default, e)
-            return 4 if device == "cpu" else default
+            fallback = 4 if device == "cpu" else default
+            logger.info(
+                "Autotuner fallback to batch size %d for workload '%s' (device=%s) due to error: %s",
+                fallback,
+                workload,
+                device,
+                e,
+            )
+            return fallback
     try:
         val = int(user_batch_size)
-        return max(1, min(256, val))
-    except (ValueError, TypeError):
+        clamped = max(1, min(256, val))
+        logger.info(
+            "Resolved user-specified batch size %d (clamped to %d) for workload '%s' on device '%s'",
+            val,
+            clamped,
+            workload,
+            device or "auto",
+        )
+        return clamped
+    except (ValueError, TypeError) as e:
+        logger.info(
+            "Invalid user batch size '%s'; falling back to default %d for workload '%s' (device=%s): %s",
+            user_batch_size,
+            default,
+            workload,
+            device,
+            e,
+        )
         return default
 
 

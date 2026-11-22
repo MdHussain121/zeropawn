@@ -766,6 +766,8 @@ class GpuResidentDataLoader:
 
         val_targets_path = self.data_dir / "value_targets.bin"
         if val_targets_path.exists():
+            if self.num_samples > 0:
+                _check_st_size(val_targets_path, self.num_samples * 3 * 4, sample_stride=3 * 4)
             targets_m = np.memmap(
                 val_targets_path,
                 dtype=np.float32,
@@ -776,6 +778,8 @@ class GpuResidentDataLoader:
 
         outcomes_path = self.data_dir / "outcomes.bin"
         if outcomes_path.exists():
+            if self.num_samples > 0:
+                _check_st_size(outcomes_path, self.num_samples * 1, sample_stride=1)
             outcomes_m = np.memmap(
                 outcomes_path,
                 dtype=np.uint8,
@@ -840,6 +844,22 @@ class GpuResidentDataLoader:
                     t_bytes = t_planes_path.stat().st_size
                     tactics_n = max(t_bytes // plane_bytes, 0)
             if tactics_n > 0:
+                t_plane_stride = int(np.prod(self.planes_shape) * 4)
+                _check_st_size(
+                    self.tactics_dir / "planes.bin",
+                    tactics_n * t_plane_stride,
+                    sample_stride=t_plane_stride,
+                )
+                _check_st_size(
+                    self.tactics_dir / "moves.bin",
+                    tactics_n * 2,
+                    sample_stride=2,
+                )
+                _check_st_size(
+                    self.tactics_dir / "plies.bin",
+                    tactics_n * 2,
+                    sample_stride=2,
+                )
                 t_planes_m = np.memmap(
                     self.tactics_dir / "planes.bin",
                     dtype=np.float32,
@@ -857,14 +877,17 @@ class GpuResidentDataLoader:
                 # their labels (SLQ-06) and 255 rows stay masked.
                 t_targets_path = self.tactics_dir / "value_targets.bin"
                 t_outcomes_m: Optional[np.memmap] = None
-                if (self.tactics_dir / "outcomes.bin").exists():
+                t_outcomes_path = self.tactics_dir / "outcomes.bin"
+                if t_outcomes_path.exists():
+                    _check_st_size(t_outcomes_path, tactics_n * 1, sample_stride=1)
                     t_outcomes_m = np.memmap(
-                        self.tactics_dir / "outcomes.bin",
+                        t_outcomes_path,
                         dtype=np.uint8,
                         mode="r",
                         shape=(tactics_n,),
                     )
                 if t_targets_path.exists():
+                    _check_st_size(t_targets_path, tactics_n * 3 * 4, sample_stride=3 * 4)
                     t_targets_arr = np.asarray(
                         np.memmap(t_targets_path, dtype=np.float32, mode="r", shape=(tactics_n, 3))
                     )

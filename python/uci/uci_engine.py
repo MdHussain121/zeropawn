@@ -417,6 +417,8 @@ class UCIEngine:
             self.last_engine_action = None
             self.last_engine_move = None
             self.prev_moves_at_search = None
+            if hasattr(self, "time_manager") and self.time_manager is not None:
+                self.time_manager.reset_throughput()
             logger.info("Loaded checkpoint %s on %s", path, self.device)
             return True
         except Exception as e:
@@ -433,6 +435,8 @@ class UCIEngine:
             self.last_engine_action = None
             self.last_engine_move = None
             self.prev_moves_at_search = None
+            if hasattr(self, "time_manager") and self.time_manager is not None:
+                self.time_manager.reset_throughput()
             logger.error("Failed to load model from %s: %s", path, e)
             return False
 
@@ -796,8 +800,13 @@ class UCIEngine:
             # offer a hash-size control that would silently do nothing.
             ckpt_str = str(self.checkpoint_path) if self.checkpoint_path else "none"
             self._write_stdout(f"option name WeightsFile type string default {ckpt_str}\n")
+            max_sims = (
+                getattr(self.mcts_config, "max_nodes", 25000)
+                if self.mcts_config is not None
+                else 25000
+            )
             self._write_stdout(
-                f"option name Simulations type spin default {self.default_sims} min 10 max 10000\n"
+                f"option name Simulations type spin default {self.default_sims} min 1 max {max_sims}\n"
             )
             self._write_stdout(f"option name CP_UCT type string default {self.c_puct}\n")
             self._write_stdout(f"option name FPU type string default {self.fpu_reduction}\n")
@@ -865,7 +874,15 @@ class UCIEngine:
                         self.time_manager.move_overhead = self.move_overhead
                         self.time_manager.move_overhead_ms = self.move_overhead
                 elif opt_name == "simulations":
-                    self.default_sims = int(opt_val)
+                    try:
+                        max_sims = (
+                            getattr(self.mcts_config, "max_nodes", 25000)
+                            if self.mcts_config is not None
+                            else 25000
+                        )
+                        self.default_sims = max(1, min(max_sims, int(opt_val)))
+                    except ValueError:
+                        logger.debug("Invalid Simulations value: %s", opt_val)
                 elif opt_name in ("cp_uct", "cpuct", "c_puct"):
                     self.c_puct = float(opt_val)
                     self.mcts_config.c_puct = self.c_puct

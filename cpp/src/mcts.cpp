@@ -784,46 +784,15 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
         }
     }
 
-    // Aggregate statistics at root (S1-09 cross-binding: this inline block and
-    // MCTS::aggregate() below are line-for-line equivalent today; the inline
-    // block serves the serial/internal-batched paths of search(), aggregate()
-    // serves the legacy search_batched path. ANY semantic change to one MUST be
-    // mirrored in the other or the paths silently diverge.)
-    int total_visits = 0;
-    int max_visits = -1;
-    int best_act = -1;
-    float sum_q = 0.0f;
-
-    for (int i = 0; i < num_legal; ++i) {
-        int act = root_->legal_actions[i];
-        int n = root_->visit_counts[i];
-        total_visits += n;
-        if (act >= 0 && act < static_cast<int>(result.action_visits.size())) {
-            result.action_visits[act] = static_cast<float>(n);
-        }
-        if (n > max_visits) {
-            max_visits = n;
-            best_act = act;
-        }
-        if (n > 0) {
-            sum_q += root_->total_values[i];
-        }
-    }
-
-    result.best_action = best_act;
-    result.root_value = (total_visits > 0) ? (sum_q / total_visits) : 0.0f;
+    // Aggregate statistics at root via aggregate() (ZC-264 refactoring to eliminate duplicate code)
+    const int num_actions = root_state.num_actions();
+    result = aggregate(*root_, num_legal, num_actions);
+    result.batch_size = config_.batch_size;
     result.retained_visits = retained_visits;
     // Actual simulations completed; an aborted search returns the best move
     // from the tree built so far rather than the requested budget.
     result.new_simulations = sims_performed_total;
     last_retained_visits_ = retained_visits;
-
-    // Normalize action visits to distribution
-    if (total_visits > 0) {
-        for (auto& v : result.action_visits) {
-            v /= static_cast<float>(total_visits);
-        }
-    }
 
     // Post-search lifecycle checks
     if (!config_.reuse_tree) {
@@ -927,10 +896,8 @@ void MCTS::cache_insert(uint64_t h, std::vector<float> policy, float value) {
 }
 
 SearchResult MCTS::aggregate(const Node& root, int num_legal, int num_actions) const {
-    // S1-09 cross-binding: mirror of the inline root-aggregation block inside
-    // search() (see the comment there). This method serves ONLY the legacy
-    // search_batched path; the serial/internal-batched paths aggregate inline.
-    // ANY semantic change to one MUST be mirrored in the other.
+    // Canonical root-aggregation logic (ZC-264): unified implementation shared by
+    // search() (serial/internal-batched paths) and search_batched() (legacy path).
     SearchResult result;
     result.action_visits.assign(num_actions, 0.0f);
     int total_visits = 0;

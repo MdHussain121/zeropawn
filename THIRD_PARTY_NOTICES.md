@@ -4,16 +4,17 @@ ZeroPawn incorporates or depends on third-party open-source software. This docum
 
 ---
 
-## 1. chess-library (Disservin / Niklas Fiekas)
+## 1. chess-library (Disservin)
 
 - **Source:** Vendored in `cpp/vendor/chess-library/`
 - **License:** MIT License
-- **Copyright:** Copyright (c) 2023 Disservin, Niklas Fiekas
+- **Copyright:** Copyright (c) 2023 disservin
+- **Upstream Repository:** https://github.com/Disservin/chess-library
 
 ```text
 MIT License
 
-Copyright (c) 2023 Disservin, Niklas Fiekas
+Copyright (c) 2023 disservin
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -34,12 +35,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-*Erratum (audit S1-01, 2026-11-02):* the vendored `chess.hpp` is **not**
-byte-identical to upstream — it carries exactly one local functional patch
-(`Square::is_valid()` also rejecting negative squares, which the encoder's
-en-passant plane guard depends on). The vendored file's "AUTO GENERATED" banner
-is therefore not literally true. See
-`cpp/vendor/chess-library/LOCAL_PATCHES.md` for the exact hunk, the vendored
+*Erratum (audit S1-01 / ZC-266 / ZC-267):* the vendored `chess.hpp` is **not**
+byte-identical to upstream — it carries local functional patches documented in
+`cpp/vendor/chess-library/LOCAL_PATCHES.md` (`Square::is_valid()` total bounds check
+`[0, 64)`, halfmove clock widening to `uint16_t`, and `isRepetition` safety guards).
+See `cpp/vendor/chess-library/LOCAL_PATCHES.md` for exact hunks, the vendored
 base commit (`61e0a694`, 0.9.4), and upgrade guidance.
 
 ---
@@ -58,7 +58,7 @@ base commit (`61e0a694`, 0.9.4), and upgrade guidance.
 
 ## 3. pybind11
 
-- **Nature:** Compile-time C++/Python binding header library (CMake FetchContent, `GIT_TAG v2.13.6`); its compiled object code is embedded in the shipped `zeropawn_cpp` native extension
+- **Nature:** Compile-time C++/Python binding header library (CMake FetchContent, pinned commit `a2e59f0e7065404b44dfe92a28aca47ba1378dc4` [v2.13.6]); its compiled object code is embedded in the shipped `zeropawn_cpp` native extension
 - **License:** BSD 3-Clause License
 - **Copyright:** Copyright (c) 2016 Wenzel Jakob <wenzel.jakob@epfl.ch>, All rights reserved.
 - **Upstream Repository:** https://github.com/pybind/pybind11
@@ -92,15 +92,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 4. Stockfish
+## 4. Stockfish & NNUE
 
-- **Nature:** External engine executable invoked out-of-process via standard UCI pipes (`tools/stockfish.exe` or system PATH)
+- **Nature:** External engine executable invoked out-of-process via standard UCI pipes (`tools/stockfish.exe` or system PATH), utilizing NNUE (Efficiently Updatable Neural Network) evaluation technology and evaluation networks
 - **License:** GNU General Public License v3.0 (GPLv3)
-- **Copyright:** Copyright (c) 2008-2024 Stockfish Developers
+- **Copyright:** Copyright (c) 2008-2024 Stockfish Developers (see https://github.com/official-stockfish/Stockfish/blob/master/AUTHORS)
+- **NNUE Technology & Evaluation:** NNUE evaluation was originally developed by Yu Nasu for computer shogi and ported/adapted for Stockfish by the Stockfish team; Stockfish NNUE code and evaluation networks are licensed under GPLv3 (with associated training datasets under CC0/GPLv3)
 - **Upstream Repository:** https://github.com/official-stockfish/Stockfish
 
 *Notice regarding process separation:*  
-Stockfish is an external standalone program executed over standard pipes using the Universal Chess Interface (UCI) protocol. It is not statically or dynamically linked into ZeroPawn's binary or address space.
+Stockfish (including its bundled NNUE evaluation) is an external standalone program executed over standard pipes using the Universal Chess Interface (UCI) protocol. It is not statically or dynamically linked into ZeroPawn's binary or address space.
 
 ---
 

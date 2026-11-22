@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, TextIO, Union
 import urllib.request
 import urllib.error
 
@@ -112,6 +112,18 @@ def check_size_limit(size_bytes: int, max_bytes: int = MAX_ALLOWED_BYTES_DEFAULT
     return True
 
 
+def open_text_file(
+    path: Union[str, Path],
+    mode: str = "r",
+    encoding: str = "utf-8-sig",
+    errors: str = "replace",
+    **kwargs: Any,
+) -> TextIO:
+    """Open text files using utf-8-sig to automatically strip UTF-8 BOM (ZC-274)."""
+    return open(Path(path), mode=mode, encoding=encoding, errors=errors, **kwargs)
+
+
+
 def download_file(
     url: str,
     destination: Path,
@@ -165,7 +177,7 @@ def download_file(
         sidecar = Path(str(destination) + ".sha256")
         if remote_size > 0 and existing_size == remote_size:
             if sidecar.is_file():
-                expected_hash = sidecar.read_text(encoding="utf-8").split()[0].strip()
+                expected_hash = sidecar.read_text(encoding="utf-8-sig").split()[0].strip()
                 actual_hash = _hash_file(destination)
                 if actual_hash != expected_hash:
                     print(

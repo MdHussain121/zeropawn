@@ -1018,6 +1018,88 @@ void test_wp_m01_cpp_rules() {
     std::cout << "[PASS] test_wp_m01_cpp_rules\n";
 }
 
+void test_wp_l01_remediation() {
+    // ZC-263: UCI uppercase underpromotion alias check
+    // Position: White pawn on e7, can promote to Q, R, B, N
+    {
+        zeropawn::ChessGame g;
+        TEST_CHECK(g.set_fen("8/4P3/8/8/8/8/8/k6K w - - 0 1"), "set_fen promotion position");
+
+        // Verify case-insensitive legality
+        TEST_CHECK(g.is_legal("e7e8q") && g.is_legal("e7e8Q"), "e7e8q / e7e8Q is legal");
+        TEST_CHECK(g.is_legal("e7e8r") && g.is_legal("e7e8R"), "e7e8r / e7e8R is legal");
+        TEST_CHECK(g.is_legal("e7e8b") && g.is_legal("e7e8B"), "e7e8b / e7e8B is legal");
+        TEST_CHECK(g.is_legal("e7e8n") && g.is_legal("e7e8N"), "e7e8n / e7e8N is legal");
+
+        // Illegal king promotion
+        TEST_CHECK(!g.is_legal("e7e8k") && !g.is_legal("e7e8K"), "e7e8k / e7e8K is illegal");
+
+        // Test make_move_uci with uppercase 'N'
+        zeropawn::ChessGame gn = g;
+        TEST_CHECK(gn.make_move_uci("e7e8N"), "make_move_uci e7e8N succeeds");
+        TEST_CHECK(gn.raw_board().at(chess::Square("e8")).type() == chess::PieceType::KNIGHT,
+                   "e7e8N must promote to KNIGHT, not QUEEN");
+
+        // Test make_move_uci with uppercase 'R'
+        zeropawn::ChessGame gr = g;
+        TEST_CHECK(gr.make_move_uci("e7e8R"), "make_move_uci e7e8R succeeds");
+        TEST_CHECK(gr.raw_board().at(chess::Square("e8")).type() == chess::PieceType::ROOK,
+                   "e7e8R must promote to ROOK, not QUEEN");
+
+        // Test make_move_uci with uppercase 'B'
+        zeropawn::ChessGame gb = g;
+        TEST_CHECK(gb.make_move_uci("e7e8B"), "make_move_uci e7e8B succeeds");
+        TEST_CHECK(gb.raw_board().at(chess::Square("e8")).type() == chess::PieceType::BISHOP,
+                   "e7e8B must promote to BISHOP, not QUEEN");
+
+        // Test make_move_uci with uppercase 'Q'
+        zeropawn::ChessGame gq = g;
+        TEST_CHECK(gq.make_move_uci("e7e8Q"), "make_move_uci e7e8Q succeeds");
+        TEST_CHECK(gq.raw_board().at(chess::Square("e8")).type() == chess::PieceType::QUEEN,
+                   "e7e8Q promotes to QUEEN");
+    }
+
+    // Black uppercase promotion
+    {
+        zeropawn::ChessGame gb;
+        TEST_CHECK(gb.set_fen("8/8/8/8/8/8/4p3/k6K b - - 0 1"), "black pawn on e2");
+        TEST_CHECK(gb.is_legal("e2e1N"), "e2e1N is legal for black");
+        TEST_CHECK(gb.make_move_uci("e2e1N"), "make_move_uci e2e1N succeeds");
+        TEST_CHECK(gb.raw_board().at(chess::Square("e1")).type() == chess::PieceType::KNIGHT,
+                   "e2e1N promotes to black KNIGHT");
+    }
+
+    // ZC-264: Unified root aggregation in search() delegating to aggregate()
+    {
+        zeropawn::ChessGame game;
+        zeropawn::MCTSConfig cfg;
+        cfg.batch_size = 1;
+        cfg.reuse_tree = false;
+        zeropawn::MCTS mcts(cfg);
+
+        auto dummy_eval = [](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+            std::vector<float> p(g.num_actions(), 0.0f);
+            auto legals = g.legal_actions();
+            for (int a : legals) {
+                p[a] = 1.0f / legals.size();
+            }
+            return {p, 0.05f};
+        };
+
+        zeropawn::SearchResult res = mcts.search(game, 30, dummy_eval);
+        TEST_CHECK(res.best_action >= 0, "res.best_action is valid");
+        TEST_CHECK(res.new_simulations == 30, "res.new_simulations matches simulation budget");
+        TEST_CHECK(res.action_visits.size() == static_cast<size_t>(game.num_actions()),
+                   "action_visits matches num_actions");
+
+        float sum_v = 0.0f;
+        for (float v : res.action_visits) sum_v += v;
+        TEST_CHECK(std::abs(sum_v - 1.0f) < 1e-4f, "action_visits sums to 1.0");
+    }
+
+    std::cout << "[PASS] test_wp_l01_remediation\n";
+}
+
 int main() {
     test_stub();
     test_board_basics();
@@ -1039,6 +1121,7 @@ int main() {
     test_chess_rules_remediation();
     test_zc052();
     test_wp_m01_cpp_rules();
+    test_wp_l01_remediation();
     std::cout << "\nAll C++ tests passed successfully.\n";
     return 0;
 }

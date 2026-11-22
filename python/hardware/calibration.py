@@ -192,19 +192,21 @@ def run_calibration(
         except Exception as e:
             warnings.append(f"CUDA stream validation error: {e}")
 
-    # 4. CPU Thread Scaling Check (measuring 1, 2, 4 threads)
+    # 4. CPU Thread Scaling Check (measuring 1, 2, 4 threads) (ZC-291)
     try:
         orig_threads = torch.get_num_threads()
-        for th in (1, 2, 4):
-            if time.time() >= deadline:
-                break
-            torch.set_num_threads(th)
-            a = torch.randn(256, 256)
-            t_s = time.perf_counter()
-            for _ in range(5):
-                _ = torch.mm(a, a)
-            cpu_thread_scaling[th] = (time.perf_counter() - t_s) * 1000.0
-        torch.set_num_threads(orig_threads)
+        try:
+            for th in (1, 2, 4):
+                if time.time() >= deadline:
+                    break
+                torch.set_num_threads(th)
+                a = torch.randn(256, 256)
+                t_s = time.perf_counter()
+                for _ in range(5):
+                    _ = torch.mm(a, a)
+                cpu_thread_scaling[th] = (time.perf_counter() - t_s) * 1000.0
+        finally:
+            torch.set_num_threads(orig_threads)
     except Exception as e:
         warnings.append(f"CPU thread scaling check error: {e}")
 

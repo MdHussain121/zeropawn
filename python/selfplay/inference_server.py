@@ -139,12 +139,13 @@ class InferenceServer:
 
         self.model.eval()
 
-        # Telemetry metrics
+        # Telemetry metrics (synchronized by _window_lock; ZC-281)
         self.total_evaluations = 0
         self.total_batches = 0
         self.total_batch_size_sum = 0
         self.total_inference_time_sec = 0.0
         self._window_lock = threading.Lock()
+        self._telemetry_lock = self._window_lock  # ZC-281: Lock protecting cumulative & window telemetry
         self._window_evaluations = 0
         self._window_batches = 0
         self._window_time_sec = 0.0
@@ -443,12 +444,12 @@ class InferenceServer:
             elapsed = time.perf_counter() - start_time
             batch_size = states_t.shape[0]
 
-            # Update telemetry
-            self.total_evaluations += batch_size
-            self.total_batches += 1
-            self.total_batch_size_sum += batch_size
-            self.total_inference_time_sec += elapsed
+            # Update telemetry under lock (ZC-281)
             with self._window_lock:
+                self.total_evaluations += batch_size
+                self.total_batches += 1
+                self.total_batch_size_sum += batch_size
+                self.total_inference_time_sec += elapsed
                 self._window_evaluations += batch_size
                 self._window_batches += 1
                 self._window_time_sec += elapsed
@@ -458,9 +459,10 @@ class InferenceServer:
     @property
     def avg_batch_fill_rate(self) -> float:
         """Average batch fill relative to max_batch_size."""
-        if self.total_batches == 0:
-            return 0.0
-        return (self.total_batch_size_sum / self.total_batches) / self.max_batch_size
+        with self._window_lock:
+            if self.total_batches == 0:
+                return 0.0
+            return (self.total_batch_size_sum / self.total_batches) / self.max_batch_size
 
     @property
     def current_fill_rate(self) -> float:
