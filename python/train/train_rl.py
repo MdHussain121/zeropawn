@@ -321,7 +321,7 @@ class RLTrainer:
         entropy_bonus_end: Optional[float] = None,
         artifact_ticket: Optional[ProductionWriteTicket] = None,
         label: str = "rl-trainer",
-        normalize_policy_by_batch: bool = False,
+        normalize_policy_by_batch: bool = True,
         seed: Optional[int] = None,
     ) -> None:
         """Construct the trainer.
@@ -384,10 +384,10 @@ class RLTrainer:
 
         self.base_lr = float(base_lr)
         self.min_lr = float(min_lr)
-        # Optimizer hyperparameters kept as attributes: _init_optimizer() and
-        # save_checkpoint() re-read them (audit S2-09 kept these two real
-        # assignments from the former alias block; the rest of that block was
-        # literal ``self.x = self.x`` no-ops and is deleted).
+        # Optimizer hyperparameters kept as attributes: save_checkpoint()
+        # re-reads them (audit S2-09 kept these real assignments from the
+        # former alias block; the rest of that block was literal
+        # ``self.x = self.x`` no-ops and is deleted).
         self.momentum = float(momentum)
         self.weight_decay = float(weight_decay)
         self.warmup_steps = int(warmup_steps)
@@ -524,29 +524,6 @@ class RLTrainer:
         # statement was a literal self-assignment no-op, and reflection-style
         # readers (getattr on run_metadata/step_num/push counters) reference
         # attributes set above, not aliases.
-
-    def _init_optimizer(self) -> SGD:
-        """Recreate the SGD optimizer this RL trainer expects, preserving its constructor intent.
-
-        This exists so checkpoint loading can re-create a fresh optimizer without
-        re-running the whole constructor path.
-        """
-        return SGD(
-            self.model.parameters(),
-            lr=self.base_lr,
-            momentum=self.momentum,
-            weight_decay=self.weight_decay,
-        )
-
-    def _init_scheduler(self) -> WarmupCosineDecayScheduler:
-        """Recreate the learning-rate scheduler this RL trainer expects."""
-        return WarmupCosineDecayScheduler(
-            optimizer=self.optimizer,
-            warmup_steps=self.warmup_steps,
-            total_steps=self.total_steps,
-            base_lr=self.base_lr,
-            min_lr=self.min_lr,
-        )
 
     # Keys torch re-derives on load or shares across optimizer families.
     _COMMON_OPTIMIZER_KEYS = frozenset(
@@ -770,6 +747,25 @@ class RLTrainer:
                 detail,
             )
 
+        # Snapshot replay-buffer cursors before reconciliation so a failed resume
+        # rolls back any buffer-cursor mutation alongside model/optimizer state (ZC-086).
+        _buf_sentinel = object()
+        orig_buf_write_head = (
+            getattr(self.replay_buffer, "write_head", _buf_sentinel)
+            if self.replay_buffer is not None
+            else _buf_sentinel
+        )
+        orig_buf_size = (
+            getattr(self.replay_buffer, "size", _buf_sentinel)
+            if self.replay_buffer is not None
+            else _buf_sentinel
+        )
+        orig_buf_total_added = (
+            getattr(self.replay_buffer, "total_added", _buf_sentinel)
+            if self.replay_buffer is not None
+            else _buf_sentinel
+        )
+
         # ── Replay-buffer ↔ checkpoint reconciliation before mutation (ZC-086 / SR-04 / CKP-05) ──
         if hasattr(self.replay_buffer, "write_head"):
             snapshot = ckpt.get("buffer_state")
@@ -982,6 +978,13 @@ class RLTrainer:
             self.last_push_step = orig_last_push_step
             self.model_version = orig_model_version
             self.run_metadata = orig_run_metadata
+            if self.replay_buffer is not None:
+                if orig_buf_write_head is not _buf_sentinel:
+                    self.replay_buffer.write_head = orig_buf_write_head
+                if orig_buf_size is not _buf_sentinel:
+                    self.replay_buffer.size = orig_buf_size
+                if orig_buf_total_added is not _buf_sentinel:
+                    self.replay_buffer.total_added = orig_buf_total_added
             raise
 
         logger.info("Resumed training from %s at step %d", path_str, self.step_num)

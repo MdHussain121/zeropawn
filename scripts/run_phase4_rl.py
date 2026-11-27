@@ -321,14 +321,9 @@ class Phase4Orchestrator:
         keep_checkpoints: int = 3,
         keep_tfevents: int = 1,
         # ── Task 5: memory-safety parameters ──────────────────────────────
-        # Audit S4-08: max_wait_ms is currently INERT end-to-end — it fed only
-        # the InferenceServer SHM-serving-loop knob (no production consumer);
-        # the worker's dispatcher uses its own default. The CLI flag is kept
-        # for interface stability and documented as a no-op until a deliberate
-        # decision threads it into the worker's aggregator (behavior change).
-        # SA5-02 remediation: the CLI/help surface (train parser, standalone
-        # launcher, config registry) now documents the no-op honestly, and
-        # tests/test_max_wait_ms_contract.py pins this contract.
+        # max_wait_ms is forwarded to SelfPlayWorker (its WorkerBatchAggregator
+        # dispatch timeout); InferenceServer's legacy SHM-serving-loop knob is
+        # unused in direct-client mode.
         max_wait_ms: float = 1.0,
         watchdog_rss_gb: float = 7.5,
         watchdog_free_ram_gb: float = 2.0,
@@ -1761,14 +1756,28 @@ class Phase4Orchestrator:
             except Exception as e:
                 logger.exception("Promotion SPRT failed; refusing to promote on failure")
                 return "FAILED", f"{type(e).__name__}: {e}"
-        s = result["sprt"]
-        detail = (
-            f"{s['n']} games W{s['wins']}/D{s['draws']}/L{s['losses']} vs {baseline_label}, "
-            f"LLR {s['llr']:+.2f} bounds [{s['lower_bound']:.2f}, {s['upper_bound']:.2f}]"
-        )
-        logger.info("[PROMOTION SPRT] %s — %s", result["final_status"], detail)
-        self._event("PROMOTION_SPRT", f"{result['final_status']}: {detail}")
-        return result["final_status"], detail
+        if not isinstance(result, dict):
+            logger.error("Promotion SPRT returned non-dict result: %r", result)
+            return "FAILED", f"malformed SPRT result type: {type(result).__name__}"
+        final_status = result.get("final_status")
+        s = result.get("sprt")
+        if not isinstance(final_status, str) or not final_status or not isinstance(s, dict):
+            logger.error("Promotion SPRT returned malformed result shape: %r", result)
+            return "FAILED", f"malformed SPRT result keys: {sorted(result.keys())}"
+        try:
+            detail = (
+                f"{int(s.get('n', 0))} games "
+                f"W{int(s.get('wins', 0))}/D{int(s.get('draws', 0))}/L{int(s.get('losses', 0))} "
+                f"vs {baseline_label}, "
+                f"LLR {float(s.get('llr', 0.0)):+.2f} "
+                f"bounds [{float(s.get('lower_bound', 0.0)):.2f}, {float(s.get('upper_bound', 0.0)):.2f}]"
+            )
+        except (TypeError, ValueError) as e:
+            logger.error("Promotion SPRT returned non-numeric sprt fields: %r (%s)", s, e)
+            return "FAILED", f"malformed SPRT stats: {type(e).__name__}: {e}"
+        logger.info("[PROMOTION SPRT] %s — %s", final_status, detail)
+        self._event("PROMOTION_SPRT", f"{final_status}: {detail}")
+        return final_status, detail
 
     def _save_best_eval_state(self, **fields: object) -> None:
         payload = dict(fields)
@@ -1970,16 +1979,31 @@ class Phase4Orchestrator:
                 f"error={match_res.get('error')}",
             )
 
+        match_res = match_res if isinstance(match_res, dict) else {}
+        engine_wins = int(match_res.get("engine_wins") or 0)
+        engine_draws = int(match_res.get("engine_draws") or 0)
+        engine_losses = int(match_res.get("engine_losses") or 0)
+        raw_engine_score = match_res.get("engine_score")
+        engine_score = float(raw_engine_score) if raw_engine_score is not None else 0.0
+        raw_draw_rate = match_res.get("draw_rate")
+        draw_rate = float(raw_draw_rate) if raw_draw_rate is not None else 0.0
+        raw_total_games = match_res.get("total_games")
+        total_games = (
+            int(raw_total_games)
+            if raw_total_games is not None
+            else (engine_wins + engine_draws + engine_losses)
+        )
+
         logger.info(
-            f"[EVAL CYCLE] Match Result: W: {match_res['engine_wins']} "
-            f"D: {match_res['engine_draws']} L: {match_res['engine_losses']} | "
-            f"Score: {match_res['engine_score'] * 100:.1f}% | Draw Rate: {match_res['draw_rate'] * 100:.1f}%"
+            f"[EVAL CYCLE] Match Result: W: {engine_wins} "
+            f"D: {engine_draws} L: {engine_losses} | "
+            f"Score: {engine_score * 100:.1f}% | Draw Rate: {draw_rate * 100:.1f}%"
         )
         self._event(
             "EVAL",
-            f"match W={match_res['engine_wins']} D={match_res['engine_draws']} "
-            f"L={match_res['engine_losses']} score={match_res['engine_score'] * 100:.1f}% "
-            f"draw_rate={match_res['draw_rate'] * 100:.1f}%",
+            f"match W={engine_wins} D={engine_draws} "
+            f"L={engine_losses} score={engine_score * 100:.1f}% "
+            f"draw_rate={draw_rate * 100:.1f}%",
         )
 
         now = time.time()
@@ -1999,12 +2023,12 @@ class Phase4Orchestrator:
             round(solve_rate, 4),
             puzzle_res["solved"],
             puzzle_res["total"],
-            round(match_res["engine_score"], 4),
-            match_res["engine_wins"],
-            match_res["engine_draws"],
-            match_res["engine_losses"],
-            round(match_res["draw_rate"], 4),
-            match_res["total_games"],
+            round(engine_score, 4),
+            engine_wins,
+            engine_draws,
+            engine_losses,
+            round(draw_rate, 4),
+            total_games,
             # Audit RL-27: the seed the match actually ran with (the compile-time
             # MCTS default was recorded here before, even when the run seeded
             # the match from --seed).
@@ -2031,7 +2055,7 @@ class Phase4Orchestrator:
         # from actual games only.
         row.extend(
             eval_elo_columns(
-                match_res["engine_wins"], match_res["engine_draws"], match_res["engine_losses"]
+                engine_wins, engine_draws, engine_losses
             )
         )
         row.extend([model_sha, stockfish_sha16, self._run_commit, int(partial)])
@@ -2064,7 +2088,7 @@ class Phase4Orchestrator:
 
         # Promotion gate: save models/checkpoints_rl/best_eval.pt only when the candidate
         # is demonstrably strong, then only when it improves on the previous best score.
-        comp_score = float(match_res["engine_score"]) * 0.7 + float(solve_rate) * 0.3
+        comp_score = engine_score * 0.7 + float(solve_rate) * 0.3
         eligible, gate_reason = self._promotion_gate(match_res, puzzle_rate=solve_rate)
         if eligible and self.promotion_sprt_max_games > 0:
             # Sequential-testing protocol (EV-03): a threshold pass alone can be
@@ -2159,17 +2183,19 @@ class Phase4Orchestrator:
         )
 
         # Log to TensorBoard
-        step = self.trainer.step_num
-        self.metrics_tracker.writer.add_scalar(
-            "eval/puzzle_solve_rate", solve_rate, global_step=step
-        )
-        self.metrics_tracker.writer.add_scalar(
-            "eval/match_score", match_res["engine_score"], global_step=step
-        )
-        self.metrics_tracker.writer.add_scalar(
-            "eval/match_draw_rate", match_res["draw_rate"], global_step=step
-        )
-        self.metrics_tracker.writer.flush()
+        writer = getattr(self.metrics_tracker, "writer", None)
+        if writer is not None:
+            step = self.trainer.step_num
+            writer.add_scalar(
+                "eval/puzzle_solve_rate", solve_rate, global_step=step
+            )
+            writer.add_scalar(
+                "eval/match_score", engine_score, global_step=step
+            )
+            writer.add_scalar(
+                "eval/match_draw_rate", draw_rate, global_step=step
+            )
+            writer.flush()
 
         logger.info(f"[EVAL CYCLE] Completed in {time.time() - eval_start:.1f}s.")
         self._event("EVAL_END", f"evaluation completed in {time.time() - eval_start:.1f}s")
@@ -2352,10 +2378,14 @@ class Phase4Orchestrator:
                 self._note_trigger(
                     "_warned_low_gpu",
                     "TRIGGER",
-                    f"GPU utilization {gpu_util:.1f}% < 60% sustained (LOG-ONLY warning)",
+                    f"GPU utilization {float(gpu_util):.1f}% < 60% sustained for {self.low_gpu_util_counter} checks",
                 )
                 logger.warning(
-                    f"ALERT: GPU utilization has remained below 60% for sustained period (current: {gpu_util:.1f}%)."
+                    f"ALERT: GPU utilization has remained below 60% for sustained period (current: {float(gpu_util):.1f}%)."
+                )
+                raise SafetyTriggerException(
+                    f"CRITICAL STOP TRIGGER: GPU utilization remained below 60% for "
+                    f"{self.low_gpu_util_counter} consecutive checks (current: {float(gpu_util):.1f}%)."
                 )
         else:
             self.low_gpu_util_counter = 0
@@ -3301,8 +3331,8 @@ class Phase4Orchestrator:
                 keep_tfevents=self.keep_tfevents,
             )
             logger.info("Post-run cleanup: %s", report)
-        except (OSError, ValueError) as e:
-            logger.debug("post-run cleanup skipped: %s", e)
+        except Exception as exc:
+            logger.warning("Post-run cleanup failed: %s", exc, exc_info=True)
 
     def shutdown(self) -> None:
         """Alias for stop() to cleanly shut down worker threads and save checkpoint (ZC-090)."""
@@ -3548,9 +3578,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help=(
-            "Accepted for compatibility; currently IGNORED (no-op — audit "
-            "S4-08/SA5-02): batch dispatch waiting is governed by the "
-            "self-play worker's internal dispatcher timeout (default: 1.0)"
+            "Maximum batch-aggregation wait time in milliseconds forwarded to "
+            "SelfPlayWorker (default: 1.0)"
         ),
     )
     parser.add_argument(

@@ -38,24 +38,6 @@ DEFAULT_MANIFEST_PATH = _repo_root / "docs" / "syzygy_manifest.txt"
 BASE_URL_HTTPS = "https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl"
 BASE_URL_DTZ_HTTPS = "https://tablebase.lichess.ovh/tables/standard/3-4-5-dtz"
 MD5_URL_LICHESS = "https://tablebase.lichess.ovh/tables/standard/md5"
-MD5_URL_SESSE = "https://tablebase.sesse.net/syzygy/3-4-5/checksum.md5"
-
-LICENSE_VERBATIM = """
-================================================================================
-SYZYGY TABLEBASE LICENSE AND TERMS OF USE
-================================================================================
-Syzygy endgame tablebases were created by Ronald de Man.
-
-Ronald de Man (creator and copyright holder of the probing code and format):
-"This code may be redistributed and/or modified without restrictions."
-
-Tablebase data files (.rtbw and .rtbz):
-The tablebase data files represent mathematical end-game truths computed from
-the standard rules of chess. They are distributed freely without copyright
-restrictions as Public Domain (CC0 equivalent) across open chess mirrors
-(Lichess, Sesse, Stockfish community repositories) for research and tournament use.
-================================================================================
-""".strip()
 
 
 def load_manifest(manifest_path: Optional[Path | str] = None) -> dict[str, dict[str, Any]]:

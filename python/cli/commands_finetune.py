@@ -67,29 +67,91 @@ def scan_checkpoints() -> list[dict]:
     return ckpts
 
 
-def merge_datasets(selection: list[dict], merge_dir: Path) -> tuple[Path, Path]:
+def merge_datasets(
+    selection: list[dict],
+    merge_dir: Path,
+    *,
+    force: bool = False,
+) -> tuple[Path, Path]:
     """Concatenate bins of the selected datasets into merge_dir (train/val)."""
+    from python.data.dataset_contract import SCHEMA_VERSION
+    from python.data.dataset_validation import (
+        CheckStatus,
+        require_validated_dataset,
+        validate_split,
+        write_receipt,
+    )
+
+    if not selection:
+        raise ValueError("merge aborted: no input datasets provided")
+
     if merge_dir.exists():
-        shutil.rmtree(merge_dir)
+        if not merge_dir.is_dir():
+            raise FileExistsError(f"merge aborted: {merge_dir} exists and is not a directory")
+        if any(merge_dir.iterdir()):
+            if not force:
+                raise FileExistsError(
+                    f"merge aborted: output directory {merge_dir} already exists and is non-empty; "
+                    "pass --force/--yes to overwrite."
+                )
+            shutil.rmtree(merge_dir)
+
+    # Gate 1 (CB-4): Validate all input datasets and check cross-split game_id disjointness
+    # before writing any merged output bytes.
+    split_gates: dict[str, list[Any]] = {"train": [], "val": []}
+    split_metas: dict[str, list[dict[str, Any]]] = {"train": [], "val": []}
+    split_game_ids: dict[str, set[int]] = {"train": set(), "val": set()}
+
+    for ds in selection:
+        for split in ("train", "val"):
+            src_split = ds["dir"] / split
+            gate = require_validated_dataset(src_split, consumer="merge_datasets")
+            split_gates[split].append(gate)
+            meta = json.loads((src_split / "metadata.json").read_text(encoding="utf-8"))
+            split_metas[split].append(meta)
+            gids_path = src_split / "game_ids.bin"
+            if gids_path.is_file() and gids_path.stat().st_size > 0:
+                gids = np.fromfile(gids_path, dtype=np.uint64)
+                split_game_ids[split].update(int(x) for x in np.unique(gids))
+
+    shared_gids = split_game_ids["train"] & split_game_ids["val"]
+    if shared_gids:
+        raise ValueError(
+            f"merge aborted: {len(shared_gids)} game ID(s) overlap between train and val "
+            "across merge inputs"
+        )
+
+    bin_specs: dict[str, tuple[Any, Any]] = {
+        "planes.bin": (np.float32, lambda n: (n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)),
+        "moves.bin": (np.int16, lambda n: (n,)),
+        "outcomes.bin": (np.uint8, lambda n: (n,)),
+        "game_ids.bin": (np.uint64, lambda n: (n,)),
+        "plies.bin": (np.int16, lambda n: (n,)),
+    }
+    schema2_specs: dict[str, tuple[Any, Any]] = {
+        "masks.bin": (np.uint8, lambda n: (n, (NUM_ACTIONS + 7) // 8)),
+        "stm.bin": (np.uint8, lambda n: (n,)),
+        "value_targets.bin": (np.float32, lambda n: (n, 3)),
+        "policy_targets.bin": (np.float32, lambda n: (n, NUM_ACTIONS)),
+        "dtz_targets.bin": (np.float32, lambda n: (n,)),
+    }
+
     for split in ("train", "val"):
         (merge_dir / split).mkdir(parents=True, exist_ok=True)
-        total = 0
-        for ds in selection:
-            src = ds["dir"] / split
-            meta = json.loads((src / "metadata.json").read_text(encoding="utf-8"))
-            total += int(meta.get("num_samples", 0))
+        counts: list[int] = []
+        for meta in split_metas[split]:
+            n = int(meta.get("num_samples", 0))
+            if n < 0:
+                raise ValueError(f"merge aborted: negative num_samples ({n}) in split '{split}'")
+            counts.append(n)
+        total = sum(counts)
+
         # Optional schema-2 sidecars: every input must either carry the
         # sidecar or the merged output must drop it LOUDLY — a silent drop
         # would strip the legal-mask stream (the SLQ-05 root-cause pattern)
         # and the side-to-move record (SLQ-13) from the merged artifact.
-        schema2_files: dict[str, tuple[np.dtype, Any]] = {}
-        for fname, dtype, shape_fn in (
-            ("masks.bin", np.uint8, lambda n: (n, (NUM_ACTIONS + 7) // 8)),
-            ("stm.bin", np.uint8, lambda n: (n,)),
-            ("value_targets.bin", np.float32, lambda n: (n, 3)),
-            ("policy_targets.bin", np.float32, lambda n: (n, NUM_ACTIONS)),
-            ("dtz_targets.bin", np.float32, lambda n: (n,)),
-        ):
+        schema2_files: dict[str, tuple[Any, Any]] = {}
+        for fname, spec in schema2_specs.items():
             inputs_with = [ds for ds in selection if (ds["dir"] / split / fname).is_file()]
             if inputs_with and len(inputs_with) != len(selection):
                 raise ValueError(
@@ -100,52 +162,61 @@ def merge_datasets(selection: list[dict], merge_dir: Path) -> tuple[Path, Path]:
                     "all rows; rebuild the inputs with a schema-2 builder first."
                 )
             if inputs_with:
-                schema2_files[fname] = (dtype, shape_fn)
+                schema2_files[fname] = spec
+
+        all_specs = {**bin_specs, **schema2_files}
+
+        # Verify actual file byte sizes match declared num_samples before memmapping (CB-4).
+        for ds, n in zip(selection, counts):
+            for fname, (dtype, shape_fn) in all_specs.items():
+                src = ds["dir"] / split / fname
+                if not src.is_file():
+                    raise FileNotFoundError(f"merge aborted: missing {src}")
+                expected_bytes = int(np.prod(shape_fn(n))) * np.dtype(dtype).itemsize
+                actual_bytes = src.stat().st_size
+                if actual_bytes != expected_bytes:
+                    raise ValueError(
+                        f"merge aborted: {src} size mismatch ({actual_bytes} bytes != "
+                        f"expected {expected_bytes} bytes for {n} samples)"
+                    )
 
         # stream-copy each bin file
-        for fname in (*_BIN_FILES, *schema2_files.keys()):
-            dtypes = {
-                "planes.bin": np.float32,
-                "moves.bin": np.int16,
-                "outcomes.bin": np.uint8,
-                "game_ids.bin": np.uint64,
-                "plies.bin": np.int16,
-                **{name: spec[0] for name, spec in schema2_files.items()},
-            }
-            if fname not in dtypes:
+        for fname, (dtype, shape_fn) in all_specs.items():
+            out_path = merge_dir / split / fname
+            if total == 0:
+                out_path.write_bytes(b"")
                 continue
-            dtype = dtypes[fname]
-            if fname == "planes.bin":
-                out_mm = np.memmap(
-                    merge_dir / split / fname,
-                    dtype=dtype,
-                    mode="w+",
-                    shape=(total, NUM_PLANES, BOARD_SIZE, BOARD_SIZE),
-                )
-            else:
-                shape = schema2_files[fname][1](total) if fname in schema2_files else (total,)
-                out_mm = np.memmap(merge_dir / split / fname, dtype=dtype, mode="w+", shape=shape)
+            out_mm = np.memmap(out_path, dtype=dtype, mode="w+", shape=shape_fn(total))
             offset = 0
-            for ds in selection:
+            for ds, n in zip(selection, counts):
+                if n == 0:
+                    continue
                 src = ds["dir"] / split / fname
-                meta = json.loads((ds["dir"] / split / "metadata.json").read_text(encoding="utf-8"))
-                n = int(meta.get("num_samples", 0))
-                if fname == "planes.bin":
-                    in_mm = np.memmap(
-                        src, dtype=dtype, mode="r", shape=(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
-                    )
-                elif fname in schema2_files:
-                    in_mm = np.memmap(src, dtype=dtype, mode="r", shape=schema2_files[fname][1](n))
-                else:
-                    in_mm = np.memmap(src, dtype=dtype, mode="r", shape=(n,))
+                in_mm = np.memmap(src, dtype=dtype, mode="r", shape=shape_fn(n))
                 out_mm[offset : offset + n] = in_mm[:]
                 offset += n
                 del in_mm
             assert offset == total, f"bin size mismatch in {fname}: {offset} != {total}"
             out_mm.flush()
             del out_mm
+
+        # Derive kind and role from validated input datasets (CB-5).
+        input_roles = {g.role.name for g in split_gates[split]}
+        if len(input_roles) == 1:
+            merged_role = next(iter(input_roles))
+            input_kinds = {
+                str(m.get("kind", "")).strip() for m in split_metas[split] if m.get("kind")
+            }
+            merged_kind = next(iter(input_kinds)) if len(input_kinds) == 1 else merged_role
+        else:
+            merged_role = "unified"
+            merged_kind = "unified"
+
         meta = {
+            "schema_version": SCHEMA_VERSION,
             "split": split,
+            "kind": merged_kind,
+            "role": merged_role,
             "num_samples": total,
             "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
             "dtype_planes": "float32",
@@ -164,15 +235,34 @@ def merge_datasets(selection: list[dict], merge_dir: Path) -> tuple[Path, Path]:
         )
         print(f"  merged {split}: {total:,} positions from {[ds['name'] for ds in selection]}")
 
-    # Certify and write validation receipt for the merged dataset (ZC-123)
-    from python.data.dataset_validation import validate_split, write_receipt
-
+    # Certify and write validation receipt for the merged dataset (ZC-123, CB-2, CB-3)
     reports = {}
     for split in ("train", "val"):
         s_dir = merge_dir / split
         if s_dir.is_dir():
-            reports[split] = validate_split(s_dir, deep=True)
-    write_receipt(merge_dir, reports, overall="pass")
+            reports[split] = validate_split(
+                s_dir,
+                scan_planes="full",
+                compute_hashes=True,
+                check_build_record=False,
+            )
+
+    if any(r.has_fail for r in reports.values()):
+        overall = "fail"
+    elif any(r.has_skipped_required or r.has_bounded for r in reports.values()):
+        overall = "incomplete"
+    else:
+        overall = "pass"
+
+    write_receipt(merge_dir, reports, overall=overall)
+    if overall != "pass":
+        failed_details = [
+            f"{sp}:{res.name}({res.status.value}): {res.detail}"
+            for sp, rep in reports.items()
+            for res in rep.results
+            if res.status not in (CheckStatus.PASS, CheckStatus.NOT_APPLICABLE)
+        ]
+        raise ValueError(f"Merged dataset validation {overall}: " + "; ".join(failed_details[:5]))
 
     return merge_dir / "train", merge_dir / "val"
 
@@ -295,20 +385,34 @@ def run_finetune(args: argparse.Namespace) -> int:
         # --- merge if multiple datasets ---
         if len(picked_ds) > 1:
             print_info("Multiple datasets selected - merging bins (one-time copy)...")
+            from python.data.dataset_contract import DatasetContractError
             from python.data.dataset_validation import verify_receipt
 
             tmp_merge_ctx = tempfile.TemporaryDirectory(
                 dir=str(REPO_ROOT / "data"), prefix="_mix_tmp_"
             )
             merge_dir = Path(tmp_merge_ctx.name)
-            tr_dir, va_dir = merge_datasets(picked_ds, merge_dir)
+            try:
+                tr_dir, va_dir = merge_datasets(picked_ds, merge_dir)
+            except (DatasetContractError, FileNotFoundError, FileExistsError, ValueError) as exc:
+                print_error(f"Dataset merge failed: {exc}")
+                return 1
             ok, reasons, _ = verify_receipt(merge_dir)
             if not ok:
                 print_error(f"Merged dataset receipt validation failed: {reasons}")
                 return 1
         else:
+            from python.data.dataset_contract import DatasetContractError
+            from python.data.dataset_validation import require_validated_dataset
+
             tr_dir = picked_ds[0]["dir"] / "train"
             va_dir = picked_ds[0]["dir"] / "val"
+            for split_dir in (tr_dir, va_dir):
+                try:
+                    require_validated_dataset(split_dir, consumer="zeropawn finetune")
+                except (DatasetContractError, FileNotFoundError) as exc:
+                    print_error(f"Dataset validation failed for {split_dir}: {exc}")
+                    return 1
 
         # --- train ---
         from python.train.train_supervised import train_supervised

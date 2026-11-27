@@ -414,10 +414,6 @@ class MetricsTracker:
             elif "tactical_mix_ratio" in metrics:
                 self.recent_tactical_mixes.append(metrics["tactical_mix_ratio"])
 
-    def get_latest_metrics(self) -> Dict[str, float]:
-        """Return the latest computed set of 12 metrics."""
-        return self.compute_metrics()
-
     def compute_metrics(
         self,
         buffer_size: Optional[int] = None,

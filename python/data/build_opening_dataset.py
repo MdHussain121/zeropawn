@@ -25,7 +25,7 @@ import python  # noqa: F401  (ensures zeropawn_cpp + DLL paths)
 import zeropawn_cpp
 from python.data.opening_corpus import OpeningCorpus
 import python.data.fen_utils  # noqa: F401
-from python.data.build_dataset import OUTCOME_UNAVAILABLE
+from python.data.build_dataset import OUTCOME_UNAVAILABLE, hash_game_id
 from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
 
 logger = logging.getLogger(__name__)
@@ -34,14 +34,22 @@ logger = logging.getLogger(__name__)
 def build_opening_dataset(
     corpus: OpeningCorpus,
     output_dir: Union[str, Path],
-    val_ratio: float = 0.1,
+    val_ratio: float = 0.02,
+    test_ratio: float = 0.01,
     include_all_qualified: bool = True,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Export opening corpus into binary train and val datasets."""
+    """Export opening corpus into binary train, val, and test datasets."""
+    if val_ratio < 0.0 or test_ratio < 0.0 or (val_ratio + test_ratio) >= 1.0:
+        raise ValueError(
+            f"Invalid split ratios val_ratio={val_ratio}, test_ratio={test_ratio}; "
+            "must be >= 0.0 and sum to < 1.0"
+        )
+
     output_dir = Path(output_dir)
     train_dir = output_dir / "train"
     val_dir = output_dir / "val"
+    test_dir = output_dir / "test"
     train_dir.mkdir(parents=True, exist_ok=True)
     val_dir.mkdir(parents=True, exist_ok=True)
 
@@ -51,6 +59,8 @@ def build_opening_dataset(
     samples_by_group: Dict[str, List[Dict[str, Any]]] = {}
     train_samples: List[Dict[str, Any]] = []
     val_samples: List[Dict[str, Any]] = []
+    test_samples: List[Dict[str, Any]] = []
+    skipped_encode = 0
 
     corpus.update_qualification_status()
 
@@ -68,8 +78,13 @@ def build_opening_dataset(
             continue
 
         # Encode board planes
-        cpp_game = zeropawn_cpp.ChessGame(pos.fen)
-        planes = zeropawn_cpp.encode_state(cpp_game)
+        try:
+            cpp_game = zeropawn_cpp.ChessGame(pos.fen)
+            planes = zeropawn_cpp.encode_state(cpp_game)
+        except Exception as exc:
+            skipped_encode += 1
+            logger.warning("Skipping opening position %s due to C++ encode error: %s", pos.fen, exc)
+            continue
 
         # Build policy distribution across qualified moves
         weights = []
@@ -112,6 +127,17 @@ def build_opening_dataset(
             outcome = 1  # Draw
             value_target = np.array([0.30, 0.40, 0.30], dtype=np.float32)
 
+        # Group by opening ECO code / opening line to prevent data leakage between splits (ZC-074)
+        line_key = pos.eco or pos.opening_name
+        if not line_key:
+            game_ids = set()
+            for ev in pos.moves.values():
+                game_ids.update(ev.distinct_game_ids)
+            if game_ids:
+                line_key = f"game_{sorted(game_ids)[0]}"
+            else:
+                line_key = key
+
         sample = {
             "fen": pos.fen,
             "planes": planes,
@@ -122,62 +148,74 @@ def build_opening_dataset(
             "ply": pos.ply,
             "eco": pos.eco or "A00",
             "side_to_move": pos.side_to_move,
+            "gid": hash_game_id(f"opening_{line_key}"),
         }
-
-        # Group by opening ECO code / opening line to prevent data leakage between train and val (ZC-074)
-        line_key = pos.eco or pos.opening_name
-        if not line_key:
-            game_ids = set()
-            for ev in pos.moves.values():
-                game_ids.update(ev.distinct_game_ids)
-            if game_ids:
-                line_key = f"game_{sorted(game_ids)[0]}"
-            else:
-                line_key = key
         samples_by_group.setdefault(line_key, []).append(sample)
 
-    # Partition groups across train and val splits by opening line
+    # Partition groups across train, val, and test splits by opening line
     sorted_line_keys = sorted(samples_by_group.keys())
     if len(sorted_line_keys) <= 1:
         single_samples = [s for group in samples_by_group.values() for s in group]
-        if val_ratio > 0.0 and len(single_samples) > 1:
-            num_val = max(1, int(len(single_samples) * val_ratio))
-            perm_rng = random.Random(seed)
-            shuffled = list(single_samples)
-            perm_rng.shuffle(shuffled)
-            val_samples = shuffled[:num_val]
-            train_samples = shuffled[num_val:]
-        else:
-            train_samples = single_samples
+        num_val = (
+            max(1, int(len(single_samples) * val_ratio))
+            if val_ratio > 0.0 and len(single_samples) > 1
+            else 0
+        )
+        remaining = len(single_samples) - num_val
+        num_test = (
+            max(1, int(len(single_samples) * test_ratio))
+            if test_ratio > 0.0 and remaining > 1
+            else 0
+        )
+        perm_rng = random.Random(seed)
+        shuffled = list(single_samples)
+        perm_rng.shuffle(shuffled)
+        val_samples = shuffled[:num_val]
+        test_samples = shuffled[num_val : num_val + num_test]
+        train_samples = shuffled[num_val + num_test :]
     else:
+        val_pct = int(round(val_ratio * 100))
+        test_pct = int(round(test_ratio * 100))
         for lk in sorted_line_keys:
             group_samples = samples_by_group[lk]
             h = int(hashlib.sha256(f"{lk}:{seed}".encode("utf-8")).hexdigest()[:8], 16)
-            if (h % 100) < int(val_ratio * 100):
+            bucket = h % 100
+            if bucket < val_pct:
                 val_samples.extend(group_samples)
+            elif bucket < val_pct + test_pct:
+                test_samples.extend(group_samples)
             else:
                 train_samples.extend(group_samples)
 
-        if not train_samples and val_samples:
+        if not train_samples and (val_samples or test_samples):
             sorted_groups = sorted(
                 sorted_line_keys, key=lambda k: len(samples_by_group[k]), reverse=True
             )
             transfer_key = sorted_groups[0]
             transfer_samples = samples_by_group[transfer_key]
             train_samples.extend(transfer_samples)
-            val_samples = [s for s in val_samples if s not in transfer_samples]
+            transfer_set = {id(s) for s in transfer_samples}
+            val_samples = [s for s in val_samples if id(s) not in transfer_set]
+            test_samples = [s for s in test_samples if id(s) not in transfer_set]
 
     if not train_samples:
         raise RuntimeError("No qualified opening samples found to build dataset.")
 
     _write_dataset_split(train_dir, train_samples, "train")
     _write_dataset_split(val_dir, val_samples, "val")
+    if test_samples:
+        test_dir.mkdir(parents=True, exist_ok=True)
+        _write_dataset_split(test_dir, test_samples, "test")
 
     # ZC-183: Opening dataset builder emits BuildRecord provenance
     from python.data.dataset_contract import BuildRecord, detect_git_commit, sha256_file
 
+    split_dirs_to_record = [("train", train_dir), ("val", val_dir)]
+    if test_samples:
+        split_dirs_to_record.append(("test", test_dir))
+
     outputs: Dict[str, Dict[str, str]] = {}
-    for s_name, s_dir in [("train", train_dir), ("val", val_dir)]:
+    for s_name, s_dir in split_dirs_to_record:
         outputs[s_name] = {}
         for f_name in (
             "planes.bin",
@@ -195,9 +233,11 @@ def build_opening_dataset(
 
     summary = {
         "output_dir": str(output_dir),
-        "total_samples": len(train_samples) + len(val_samples),
+        "total_samples": len(train_samples) + len(val_samples) + len(test_samples),
         "train_samples": len(train_samples),
         "val_samples": len(val_samples),
+        "test_samples": len(test_samples),
+        "skipped_encode": skipped_encode,
     }
 
     BuildRecord(
@@ -205,6 +245,7 @@ def build_opening_dataset(
         source={"type": "OpeningCorpus", "num_positions": len(corpus.positions)},
         config={
             "val_ratio": val_ratio,
+            "test_ratio": test_ratio,
             "include_all_qualified": include_all_qualified,
             "seed": seed,
         },
@@ -219,7 +260,7 @@ def build_opening_dataset(
 
     # Final explicit validation of splits
     from python.data.dataset_validation import validate_split, write_receipt
-    for d, s in [(train_dir, "train"), (val_dir, "val")]:
+    for d, s in [(s_dir, s_name) for s_name, s_dir in split_dirs_to_record]:
         has_build_rec = (d / "build_record.json").is_file() or (d.parent / "build_record.json").is_file()
         rep = validate_split(d, scan_planes="full", compute_hashes=True, check_build_record=has_build_rec)
         
@@ -307,7 +348,11 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
             planes_mm[i] = s["planes"]
             moves_mm[i] = np.int16(s["move_idx"])
             outcomes_mm[i] = np.uint8(s["outcome"])
-            game_ids_mm[i] = np.uint64(i + 1)
+            game_ids_mm[i] = np.uint64(
+                s["gid"]
+                if "gid" in s
+                else hash_game_id(f"opening_{s.get('eco', '')}_{s.get('fen', '')}")
+            )
             plies_mm[i] = np.int16(s["ply"])
             stm_mm[i] = np.uint8(1 if s["side_to_move"] else 0)
             val_targets_mm[i] = s["value_target"]

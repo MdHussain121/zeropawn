@@ -334,6 +334,8 @@ class InferenceServer:
         the reason; the caller (RLTrainer.push_weights) fail-closes on the
         version delta so trainer and server weights never diverge.
         """
+        if not state_dict:
+            raise ValueError("Cannot load empty state_dict")
         curr_stream = (
             torch.cuda.current_stream(self.device)
             if (self.device.type == "cuda" and torch.cuda.is_available())

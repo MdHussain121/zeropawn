@@ -923,6 +923,9 @@ class ReplayBuffer:
         self.buffer_generation: Optional[str] = None
         self._lock = threading.Lock()
         self._last_meta_save = 0.0
+        self._ring_epoch = 0
+        self._eligible_cache_key: Optional[Tuple[int, int, int, int]] = None
+        self._eligible_cache_indices: Optional[np.ndarray] = None
         self._games_since_meta = 0
         self._meta_throttle_games = 10
         self._meta_throttle_secs = 30.0
@@ -1142,6 +1145,7 @@ class ReplayBuffer:
                 future_mask = self.versions > restored_version
                 if np.any(future_mask):
                     self.versions[future_mask] = UNKNOWN_MODEL_VERSION
+                    self._ring_epoch = getattr(self, "_ring_epoch", 0) + 1
                     if not self.in_memory and hasattr(self.versions, "flush"):
                         try:
                             self.versions.flush()
@@ -2434,6 +2438,7 @@ class ReplayBuffer:
             self.write_head = (self.write_head + 1) % self.capacity
             self.size = min(self.capacity, self.size + 1)
             self.total_added += 1
+            self._ring_epoch = getattr(self, "_ring_epoch", 0) + 1
 
             if self.gpu_cache is not None:
                 self.gpu_cache.add_positions(
@@ -2570,6 +2575,7 @@ class ReplayBuffer:
             # Honest accounting (SR-11): records truncated away by an oversized
             # flush were still produced by self-play and must be counted.
             self.total_added += n_offered
+            self._ring_epoch = getattr(self, "_ring_epoch", 0) + 1
 
             if self.gpu_cache is not None:
                 self.gpu_cache.add_positions(
@@ -2609,19 +2615,33 @@ class ReplayBuffer:
         """
         if self.size <= 0:
             raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
-        versions_slice = np.array(self.versions[: self.size], dtype=np.int32)
-        if versions_slice.size == 0:
-            raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
-        valid_versions = versions_slice[versions_slice >= 0]
-        max_ver = int(valid_versions.max()) if valid_versions.size > 0 else int(versions_slice.max())
-        is_eg = self._is_endgame[: self.size]
-        eligible = np.nonzero(
-            ((versions_slice >= (max_ver - STALENESS_WINDOW)) | is_eg) & (versions_slice >= 0)
-        )[0]
+        cache_key = (
+            getattr(self, "_ring_epoch", 0),
+            int(self.size),
+            int(self.write_head),
+            int(self.total_added),
+        )
+        if (
+            getattr(self, "_eligible_cache_key", None) == cache_key
+            and getattr(self, "_eligible_cache_indices", None) is not None
+        ):
+            eligible = self._eligible_cache_indices
+        else:
+            versions_slice = np.asarray(self.versions[: self.size], dtype=np.int32)
+            if versions_slice.size == 0:
+                raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
+            valid_versions = versions_slice[versions_slice >= 0]
+            max_ver = int(valid_versions.max()) if valid_versions.size > 0 else int(versions_slice.max())
+            is_eg = self._is_endgame[: self.size]
+            eligible = np.nonzero(
+                ((versions_slice >= (max_ver - STALENESS_WINDOW)) | is_eg) & (versions_slice >= 0)
+            )[0]
+            self._eligible_cache_key = cache_key
+            self._eligible_cache_indices = eligible
         if eligible.size >= n:
             sub = torch.randint(0, eligible.size, (n,), generator=self.generator).numpy()
             return eligible[sub]
-        if eligible.size < versions_slice.size:
+        if eligible.size < self.size:
             self.staleness_fallback_count += 1
             now = time.monotonic()
             if now - getattr(self, "_last_staleness_warn", 0.0) >= 60.0:
@@ -2630,7 +2650,7 @@ class ReplayBuffer:
                     "[BUFFER] Staleness fallback: only %d of %d live rows are within the "
                     "%d-version window; sampling all rows for this request",
                     int(eligible.size),
-                    int(versions_slice.size),
+                    int(self.size),
                     STALENESS_WINDOW,
                 )
         return torch.randint(0, self.size, (n,), generator=self.generator).numpy()
@@ -3287,52 +3307,55 @@ class ReplayBuffer:
             return
         self._closed = True
         try:
-            self.flush_to_disk()
-        except Exception:
-            logger.debug("flush_to_disk failed during close", exc_info=True)
-        self._save_meta(force=True)
-        for name in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
-            arr = getattr(self, name, None)
-            if isinstance(arr, np.memmap):
-                try:
-                    arr.flush()
-                except (ValueError, OSError):
-                    logger.debug("flush failed for %s", name, exc_info=True)
-                try:
-                    arr._mmap.close()  # type: ignore[attr-defined]
-                except (AttributeError, ValueError, OSError):
-                    logger.debug("memmap close failed for %s", name, exc_info=True)
-        if self.human_dataset is not None:
-            close_fn = getattr(self.human_dataset, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except (ValueError, OSError):
-                    logger.debug("human dataset close failed", exc_info=True)
-        if self.gpu_cache is not None:
             try:
-                self.gpu_cache.close()
-            except (RuntimeError, ValueError):
-                logger.debug("gpu cache close failed", exc_info=True)
-            self.gpu_cache = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        if self._human_gpu_planes is not None:
-            self._human_gpu_planes = None
-            self._human_gpu_moves = None
-            self._human_gpu_outcomes = None
-            self._human_cache_size = 0
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        if self._tactical_gpu_planes is not None:
-            self._tactical_gpu_planes = None
-            self._tactical_gpu_moves = None
-            self._tactical_gpu_outcomes = None
-            self._tactical_cache_size = 0
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        if hasattr(self, "gpu_game_ids"):
-            self.gpu_game_ids = None
+                self.flush_to_disk()
+            except Exception:
+                logger.error("flush_to_disk failed during close", exc_info=True)
+                raise
+            self._save_meta(force=True)
+        finally:
+            for name in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
+                arr = getattr(self, name, None)
+                if isinstance(arr, np.memmap):
+                    try:
+                        arr.flush()
+                    except (ValueError, OSError):
+                        logger.debug("flush failed for %s", name, exc_info=True)
+                    try:
+                        arr._mmap.close()  # type: ignore[attr-defined]
+                    except (AttributeError, ValueError, OSError):
+                        logger.debug("memmap close failed for %s", name, exc_info=True)
+            if self.human_dataset is not None:
+                close_fn = getattr(self.human_dataset, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except (ValueError, OSError):
+                        logger.debug("human dataset close failed", exc_info=True)
+            if self.gpu_cache is not None:
+                try:
+                    self.gpu_cache.close()
+                except (RuntimeError, ValueError):
+                    logger.debug("gpu cache close failed", exc_info=True)
+                self.gpu_cache = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            if self._human_gpu_planes is not None:
+                self._human_gpu_planes = None
+                self._human_gpu_moves = None
+                self._human_gpu_outcomes = None
+                self._human_cache_size = 0
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            if self._tactical_gpu_planes is not None:
+                self._tactical_gpu_planes = None
+                self._tactical_gpu_moves = None
+                self._tactical_gpu_outcomes = None
+                self._tactical_cache_size = 0
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            if hasattr(self, "gpu_game_ids"):
+                self.gpu_game_ids = None
 
     def __del__(self) -> None:
         try:

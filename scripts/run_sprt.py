@@ -120,7 +120,7 @@ def capped_sensitivity(
     elo1: float = 30.0,
     alpha: float = 0.05,
     beta: float = 0.05,
-    variance: str = "fixed",
+    variance: str = "empirical",
 ) -> dict:
     """Sensitivity of the SPRT decision to the capped-game scoring policy (S5-05).
 
@@ -268,6 +268,7 @@ class SprtMatchRunner:
         cap_policy: str = "exclude",
         sprt_variance: str = "empirical",
         openings_path: Optional[Union[str, Path]] = None,
+        enable_value_adjudication: bool = False,
     ):
         if cap_policy not in VALID_CAP_POLICIES:
             raise ValueError(
@@ -278,6 +279,7 @@ class SprtMatchRunner:
         self.workers = workers
         self.cap_policy = cap_policy
         self.sprt_variance = sprt_variance
+        self.enable_value_adjudication = enable_value_adjudication
         self.candidate_checkpoint = candidate_checkpoint
         self.base_checkpoint = base_checkpoint
 
@@ -411,9 +413,13 @@ class SprtMatchRunner:
         while plies < max_plies:
             if game.is_game_over():
                 break
-            if game.half_move_clock() >= 60:
+            if game.half_move_clock() >= 100:
                 return _finish(
-                    "1/2-1/2", reason="fifty_move_countdown", outcome_class="genuine_draw"
+                    "1/2-1/2", reason="fifty_move_rule", outcome_class="genuine_draw"
+                )
+            elif game.half_move_clock() >= 60:
+                return _finish(
+                    "inconclusive", reason="fifty_move_countdown", outcome_class="inconclusive"
                 )
 
             white_to_move = bool(game.side_to_move())
@@ -434,30 +440,31 @@ class SprtMatchRunner:
                 )
 
             # Root-value adjudication: 4 consecutive plies beyond ±0.92 ends the
-            # game (both sides see the same evidence; symmetric between arms).
-            if root_val < -0.92:
-                consecutive_hopeless += 1
-                if consecutive_hopeless >= 4:
-                    loser_is_white = white_to_move
-                    return _finish(
-                        "0-1" if loser_is_white else "1-0",
-                        reason="value_cutoff_loss",
-                        outcome_class="decisive",
-                    )
-            else:
-                consecutive_hopeless = 0
+            # game when enabled (default False, matching MatchRunner).
+            if getattr(self, "enable_value_adjudication", False):
+                if root_val < -0.92:
+                    consecutive_hopeless += 1
+                    if consecutive_hopeless >= 4:
+                        loser_is_white = white_to_move
+                        return _finish(
+                            "0-1" if loser_is_white else "1-0",
+                            reason="value_cutoff_loss",
+                            outcome_class="decisive",
+                        )
+                else:
+                    consecutive_hopeless = 0
 
-            if root_val > 0.92:
-                consecutive_winning += 1
-                if consecutive_winning >= 4:
-                    winner_is_white = white_to_move
-                    return _finish(
-                        "1-0" if winner_is_white else "0-1",
-                        reason="value_cutoff_win",
-                        outcome_class="decisive",
-                    )
-            else:
-                consecutive_winning = 0
+                if root_val > 0.92:
+                    consecutive_winning += 1
+                    if consecutive_winning >= 4:
+                        winner_is_white = white_to_move
+                        return _finish(
+                            "1-0" if winner_is_white else "0-1",
+                            reason="value_cutoff_win",
+                            outcome_class="decisive",
+                        )
+                else:
+                    consecutive_winning = 0
 
             game.make_move_uci(move_uci)
             moves.append(move_uci)
@@ -721,6 +728,12 @@ class SprtMatchRunner:
                 break
 
         final_status = sprt["decision"] if sprt["decision"] != "CONTINUE" else "INCONCLUSIVE"
+        elo_ci_lower = sprt.get("elo_lo")
+        promotion_eligible = (
+            final_status == "ACCEPT_H1"
+            and elo_ci_lower is not None
+            and elo_ci_lower > 0.0
+        )
         return {
             "name": name,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -738,6 +751,9 @@ class SprtMatchRunner:
             "openings_sha256": _file_sha256(self.openings_path),
             "sprt": sprt,
             "final_status": final_status,
+            "elo_ci_lower": elo_ci_lower,
+            "promotion_eligible": promotion_eligible,
+            "promoted": promotion_eligible,
             "games_count": len(games_played),
             "pgn_path": str(pgn_file),
             # Audit S5-05: explicit cap accounting (per candidate color and
@@ -748,7 +764,9 @@ class SprtMatchRunner:
             "capped_candidate_white": counts["capped_candidate_white"],
             "capped_candidate_black": counts["capped_candidate_black"],
             "uncounted_games": counts["uncounted_games"],
-            "capped_sensitivity": capped_sensitivity(games_played, elo0=elo0, elo1=elo1),
+            "capped_sensitivity": capped_sensitivity(
+                games_played, elo0=elo0, elo1=elo1, variance=variance_mode
+            ),
             # Audit RL-20: adjudication provenance for the SPRT evidence
             # (value-cutoff counts keyed on the recorded reason, matching
             # MatchRunner's summary accounting).
@@ -800,6 +818,12 @@ def main() -> int:
     parser.add_argument("--elo0", type=float, default=0.0)
     parser.add_argument("--elo1", type=float, default=30.0)
     parser.add_argument("--name", default=None, help="Override the result name (promotion tests)")
+    parser.add_argument(
+        "--enable-value-adjudication",
+        action="store_true",
+        default=False,
+        help="Enable root-value ±0.92 adjudication (default False, matching MatchRunner)",
+    )
     args = parser.parse_args()
 
     try:
@@ -823,6 +847,7 @@ def main() -> int:
         workers=args.workers,
         cap_policy=args.cap_policy,
         sprt_variance=args.sprt_variance,
+        enable_value_adjudication=args.enable_value_adjudication,
     )
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)

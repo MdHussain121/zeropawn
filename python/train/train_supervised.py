@@ -1600,9 +1600,12 @@ def train_supervised(
                 if w_size == 0:
                     return
 
-                target_accum = accum_target if accum_target is not None else w_size
-                is_remainder = w_size < target_accum
-                grad_scale = (w_size / target_accum) if (is_remainder and target_accum > 0) else 1.0
+                # SL-P1: train_step receives accum_steps=w_size, so each microbatch's
+                # loss is already divided by the actual window size w_size (including
+                # remainder windows where w_size < accum_target). Do not downscale
+                # gradients by w_size / accum_target, which would under-weight
+                # remainder-window updates.
+                grad_scale = 1.0
 
                 # Calculate total valid WDL samples across this effective window
                 v_total = 0

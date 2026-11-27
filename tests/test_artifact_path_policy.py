@@ -360,7 +360,7 @@ def test_cleanup_sweeps_only_released_lock_sentinels(tmp_path):
 
 
 def test_env_var_production_write_authorization(tmp_path, monkeypatch):
-    """ZEROPAWN_ALLOW_PRODUCTION_WRITE or ZEROPAWN_PRODUCTION_TICKET allows write."""
+    """C-1: env-var backdoors do NOT authorize production writes; only an explicit ticket does."""
     prod = _fake_production_root(tmp_path, monkeypatch)
     target = prod / "checkpoints_supervised_run" / "best_model.pt"
     # Unset env var -> fails
@@ -369,9 +369,15 @@ def test_env_var_production_write_authorization(tmp_path, monkeypatch):
     with pytest.raises(ProtectedArtifactWriteError):
         assert_safe_artifact_destination(target)
 
-    # Set env var -> authorized
+    # Env var backdoor removed in C-1 -> still fails without an explicit ticket
     monkeypatch.setenv("ZEROPAWN_ALLOW_PRODUCTION_WRITE", "1")
-    assert assert_safe_artifact_destination(target) == target
+    monkeypatch.setenv("ZEROPAWN_PRODUCTION_TICKET", "1")
+    with pytest.raises(ProtectedArtifactWriteError):
+        assert_safe_artifact_destination(target)
+
+    # Explicit ProductionWriteTicket authorizes the write
+    ticket = ProductionWriteTicket.issue_for_explicit_path(target)
+    assert assert_safe_artifact_destination(target, ticket=ticket) == target
 
 
 def test_rl_trainer_production_model_auto_authorizes_production_destination(

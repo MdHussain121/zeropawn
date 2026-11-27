@@ -1,0 +1,5 @@
+concurrency,min_batch_size,aborted,counted_sec,sims_per_sec,positions_per_hour,games_per_hour,completed_games,proj_train_steps_hr,avg_game_duration_sec,avg_batch_size,avg_latency_ms,fill_rate,timeout_flush_pct,total_flushes,initial_free_ram_gb,min_free_ram_gb,max_ram_drop_gb,peak_vram_mb,avg_model_version_lag
+6,,True,,,,,,,,,,,,,,,,,
+6,,True,,,,,,,,,,,,,,,,,
+6,,True,,,,,,,,,,,,,,,,,
+6,,True,,,,,,,,,,,,,,,,,

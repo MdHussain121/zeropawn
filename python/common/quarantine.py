@@ -32,8 +32,6 @@ logger = logging.getLogger(__name__)
 # "ckpt-10-supervised_baseline_20261031").
 EXPECTED_BASELINE_HASH_PREFIX = "01cead16"
 FULL_BASELINE_SHA256 = "01cead16a445f5a228e78ec85da6f1e68bcf1e6de15c1f3219edda3b544b74ef"
-LEGACY_BASELINE_HASH_PREFIX = "79a72ef7"
-LEGACY_BASELINE_SHA256 = "79a72ef746f4bfda2555fe7d0ec04970be7ccd4a39e282e16a05594ed15bc36b"
 
 
 def compute_file_sha256(path: Path, max_bytes: Optional[int] = None) -> str:

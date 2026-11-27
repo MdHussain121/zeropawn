@@ -361,8 +361,8 @@ def test_rl_trainer_loss_equivalence_with_defaults(tmp_path):
     full_p_logits = p_logits[full_mask].float()
     full_visits = visits[full_mask].float()
     log_probs = torch.nn.functional.log_softmax(full_p_logits, dim=-1)
-    # Pre-change: target was full_visits directly
-    expected_pol_loss = -(full_visits * log_probs).sum(dim=-1).mean()
+    # ZC-201: policy loss is normalized by full batch size B (not N_full)
+    expected_pol_loss = -(full_visits * log_probs).sum() / planes.shape[0]
     expected_wdl_loss = torch.nn.functional.cross_entropy(w_logits.float(), outcomes)
     # Entropy is measured over the legal-move set only (R-01): the visited slots are the
     # legal-move proxy, so illegal slots are excluded from the distribution.

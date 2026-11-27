@@ -27,7 +27,7 @@ from python.selfplay.pacing_regulator import PacingRegulator, pacing_target_step
 from python.selfplay.replay_buffer import ReplayBuffer
 from python.selfplay.worker import SavedPosition
 from python.train.train_rl import RLTrainer
-from scripts.run_phase4_rl import Phase4Orchestrator
+from scripts.run_phase4_rl import Phase4Orchestrator, SafetyTriggerException
 
 
 def _create_dummy_positions(n: int, full_prob: float = 0.5) -> list[SavedPosition]:
@@ -391,10 +391,11 @@ def test_zc205_zero_gpu_utilization_advances_stall_counter(tmp_path, caplog):
         orch.check_safety_triggers({"policy_entropy": 1.0})
         assert orch.low_gpu_util_counter == 2
 
-        # Fast-forward to 119
+        # Fast-forward to 119 -> 120th check triggers SafetyTriggerException
         orch.low_gpu_util_counter = 119
         with caplog.at_level(logging.WARNING):
-            orch.check_safety_triggers({"policy_entropy": 1.0})
+            with pytest.raises(SafetyTriggerException, match="GPU utilization remained below 60%"):
+                orch.check_safety_triggers({"policy_entropy": 1.0})
 
         assert orch.low_gpu_util_counter == 120
         assert any("ALERT: GPU utilization has remained below 60%" in record.message for record in caplog.records)

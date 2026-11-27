@@ -40,11 +40,13 @@ from python.train.train_supervised import (
 # ---------------------------------------------------------------------------
 
 
-def _make_positions(n: int, outcomes=None, plies=None, tactical=False):
+def _make_positions(
+    n: int, outcomes=None, plies=None, tactical=False, gid_offset: int = 1000, seed: int = 7
+):
     """Synthetic PositionData objects for save_dataset_split."""
     from types import SimpleNamespace
 
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(seed)
     positions = []
     for i in range(n):
         planes = rng.random(PLANES_SHAPE, dtype=np.float32)
@@ -55,7 +57,7 @@ def _make_positions(n: int, outcomes=None, plies=None, tactical=False):
                 planes=planes,
                 move_idx=int(rng.integers(0, 4672)),
                 outcome=outcome,
-                game_id=1000 + i,
+                game_id=gid_offset + i,
                 ply=ply,
                 pos_hash=0,
                 legal_mask=np.packbits(
@@ -74,9 +76,15 @@ def _write_certified_dataset(root: Path, n_train=64, n_val=16, n_test=8):
     # admits every row.
     outcomes_train = [0, 1, 2] * (n_train // 3) + [0] * (n_train % 3)
     outcomes_other = [0, 1, 2] * ((n_val + n_test) // 3)
-    train = _make_positions(n_train, outcomes=outcomes_train, plies=[10] * n_train)
-    val = _make_positions(n_val, outcomes=outcomes_other[:n_val], plies=[10] * n_val)
-    test = _make_positions(n_test, outcomes=outcomes_other[n_val:], plies=[10] * n_test)
+    train = _make_positions(
+        n_train, outcomes=outcomes_train, plies=[10] * n_train, gid_offset=1000, seed=7
+    )
+    val = _make_positions(
+        n_val, outcomes=outcomes_other[:n_val], plies=[10] * n_val, gid_offset=2000, seed=8
+    )
+    test = _make_positions(
+        n_test, outcomes=outcomes_other[n_val:], plies=[10] * n_test, gid_offset=3000, seed=9
+    )
     save_dataset_split(root / "train", train, "train")
     save_dataset_split(root / "val", val, "val")
     save_dataset_split(root / "test", test, "test")

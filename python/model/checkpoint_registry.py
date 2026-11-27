@@ -210,6 +210,26 @@ def registry_lock(repo_root: str | Path = ".", timeout: float = 30.0):
     return lock
 
 
+def _write_registry_locked(
+    registry: Dict[str, Any],
+    repo_root: str | Path = ".",
+    *,
+    stamp_verified: bool = False,
+) -> Path:
+    """Atomically write the registry assuming ``registry_lock`` is already held."""
+    from python.common.artifacts import atomic_write_json
+
+    reg_path = registry_path(repo_root)
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(registry)
+    if stamp_verified:
+        import time as _time
+
+        payload["last_verified"] = _time.strftime("%Y-%m-%d %H:%M:%S")
+    atomic_write_json(reg_path, payload)
+    return reg_path
+
+
 def write_registry(
     registry: Dict[str, Any],
     repo_root: str | Path = ".",
@@ -223,18 +243,10 @@ def write_registry(
     through tmp + fsync + ``os.replace`` while holding the registry's
     cross-process lock, so two verifier/designation sessions cannot interleave.
     """
-    from python.common.artifacts import atomic_write_json
-
-    reg_path = registry_path(repo_root)
-    reg_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = dict(registry)
-    if stamp_verified:
-        import time as _time
-
-        payload["last_verified"] = _time.strftime("%Y-%m-%d %H:%M:%S")
     with registry_lock(repo_root, timeout=30.0):
-        atomic_write_json(reg_path, payload)
-    return reg_path
+        return _write_registry_locked(
+            registry, repo_root, stamp_verified=stamp_verified
+        )
 
 
 def upsert_registry_entry(
@@ -285,7 +297,7 @@ def upsert_registry_entry(
                 break
         else:
             entries.append(entry)
-        write_registry(registry, repo_root)
+        _write_registry_locked(registry, repo_root)
         return registry
 
 
@@ -389,19 +401,16 @@ def verify_checkpoint_identity(
                 ),
             }
         if sha is not None:
-            try:
-                from python.common.quarantine import QuarantineManager
+            from python.common.quarantine import QuarantineManager
 
-                qm = QuarantineManager(repo_root=root)
-                if qm.is_disqualified_hash(sha):
-                    return {
-                        "status": "quarantined",
-                        "sha256": sha,
-                        "entry_id": None,
-                        "detail": "cryptographic digest matches quarantined or disqualified artifact",
-                    }
-            except Exception:
-                pass
+            qm = QuarantineManager(repo_root=root)
+            if qm.is_disqualified_hash(sha):
+                return {
+                    "status": "quarantined",
+                    "sha256": sha,
+                    "entry_id": None,
+                    "detail": "cryptographic digest matches quarantined or disqualified artifact",
+                }
         return {
             "status": "unregistered",
             "sha256": sha,

@@ -280,65 +280,6 @@ class WorkerBatchAggregator:
             self.total_eval_calls += 1
         return res0, res1
 
-    def evaluate_games_batch(self, games: List[Any]) -> List[Tuple[np.ndarray, float]]:
-        """Batch evaluator for the canonical ``search(batch_evaluator=...)`` contract.
-
-        Encodes each game, submits every leaf through the same cross-game
-        batching pipeline as ``evaluate_game_state``, and returns results in
-        input order (the C++ batched path indexes results by input position).
-        """
-        if not games:
-            return []
-        entries: List[Tuple[Any, List[Any], threading.Event]] = []
-        full_batches: List[List[Any]] = []
-        with self.lock:
-            for g in games:
-                if hasattr(g, "num_planes") and g.num_planes() == 3:
-                    state = g.encode_state()
-                else:
-                    state = zeropawn_cpp.encode_state(g)
-                res_box: List[Any] = [None, None, None]  # [policy, scalar_val, error]
-                evt = threading.Event()
-                arr_time = time.perf_counter()
-                if not self.pending:
-                    self.first_arrival_time = arr_time
-                self.pending.append((state, res_box, evt, arr_time))
-                entries.append((state, res_box, evt))
-                if len(self.pending) >= self.max_batch_size:
-                    batch = self.pending[: self.max_batch_size]
-                    self.pending = self.pending[self.max_batch_size :]
-                    self.first_arrival_time = (
-                        self.pending[0][3]
-                        if self.pending and len(self.pending[0]) > 3
-                        else (time.perf_counter() if self.pending else None)
-                    )
-                    full_batches.append(batch)
-            if self.pending:
-                self.cond.notify()
-        if full_batches:
-            with self._window_lock:
-                self.flush_capacity_count += len(full_batches)
-            for batch in full_batches:
-                if self.pipelined:
-                    self.gpu_queue.put(batch)
-                else:
-                    self._flush_batch(batch)
-
-        results: List[Tuple[np.ndarray, float]] = []
-        for _, res_box, evt in entries:
-            if not evt.wait(timeout=60):
-                raise InferenceError("Timed out waiting for batched inference result")
-            res0, res1, err = res_box[0], res_box[1], res_box[2]
-            if isinstance(res0, BaseException):
-                # Fail closed: the flush already logged the underlying error.
-                with self._window_lock:
-                    self.failed_eval_requests += 1
-                raise res0
-            if err is not None:
-                raise InferenceError(f"Leaf evaluation failed: {err}") from err
-            results.append((res0, res1))
-        return results
-
     def get_window_queue_wait_ms(self) -> float:
         """Returns and resets average queue wait time in ms since last call."""
         with self._window_lock:
@@ -645,27 +586,33 @@ class WorkerBatchAggregator:
             )
         rows = planes.reshape(n, *layout)
 
-        res_boxes: List[Tuple[List[Any], threading.Event]] = []
+        arr_time = time.perf_counter()
+        res_boxes: List[Tuple[List[Any], threading.Event]] = [
+            ([None, None, None], threading.Event()) for _ in range(n)
+        ]
+        items: List[Tuple[Any, List[Any], threading.Event, float]] = [
+            (rows[i], res_boxes[i][0], res_boxes[i][1], arr_time) for i in range(n)
+        ]
         full_batches: List[List[Any]] = []
         with self.lock:
-            for i in range(n):
-                res_box: List[Any] = [None, None, None]
-                evt = threading.Event()
-                arr_time = time.perf_counter()
+            if items:
                 if not self.pending:
                     self.first_arrival_time = arr_time
-                self.pending.append((rows[i], res_box, evt, arr_time))
+                self.pending.extend(items)
                 if len(self.pending) >= self.max_batch_size:
-                    batch = self.pending[: self.max_batch_size]
-                    self.pending = self.pending[self.max_batch_size :]
+                    n_full = len(self.pending) // self.max_batch_size
+                    take = n_full * self.max_batch_size
+                    full_batches = [
+                        self.pending[k : k + self.max_batch_size]
+                        for k in range(0, take, self.max_batch_size)
+                    ]
+                    self.pending = self.pending[take:]
                     if not self.pending:
                         self.first_arrival_time = None
                     else:
                         self.first_arrival_time = (
-                            self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
+                            self.pending[0][3] if len(self.pending[0]) > 3 else arr_time
                         )
-                    full_batches.append(batch)
-                res_boxes.append((res_box, evt))
             if self.pending:
                 self.cond.notify()
 
@@ -1093,11 +1040,23 @@ class SelfPlayGame:
                 chosen_action = search_result.best_action
 
             # 6. Apply action and record position
+            # Normalize MCTS visit counts into a probability distribution
+            # before storing (SavedPosition.visits contract: finite, >=0, sum ~= 1.0).
+            visit_sum = float(visit_distribution.sum(dtype=np.float64))
+            if visit_sum > 0.0 and np.isfinite(visit_sum):
+                normalized_visits = (visit_distribution / visit_sum).astype(np.float32, copy=False)
+            else:
+                normalized_visits = np.zeros_like(visit_distribution, dtype=np.float32)
+                if legal_actions:
+                    normalized_visits[legal_actions] = np.float32(1.0 / len(legal_actions))
+                elif normalized_visits.size > 0:
+                    normalized_visits.fill(np.float32(1.0 / normalized_visits.size))
+
             current_version = self.aggregator.last_model_version
             self.raw_positions.append(
                 {
                     "planes": planes,
-                    "visits": visit_distribution,
+                    "visits": normalized_visits,
                     "is_white": is_white,
                     "is_full_search": is_full_search,
                     "model_version": current_version,

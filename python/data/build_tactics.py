@@ -48,6 +48,8 @@ import python  # noqa: F401  (ensures zeropawn_cpp + DLL paths)
 import zeropawn_cpp
 from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
 from python.data.build_dataset import (
+    DEFAULT_TEST_RATIO,
+    DEFAULT_VAL_RATIO,
     OUTCOME_UNAVAILABLE,
     PositionData,
     hash_game_id,
@@ -153,18 +155,31 @@ def _collect_puzzle_records(
     return puzzles, skip_reasons, total_rows
 
 
+def _candidate_split_for_gid(gid: int, val_pct: int, test_pct: int) -> str:
+    bucket = gid % 100
+    if bucket < val_pct:
+        return "val"
+    if bucket < val_pct + test_pct:
+        return "test"
+    return "train"
+
+
 def _assign_split_by_family(
     puzzles: dict[str, _PuzzleRecord],
+    val_pct: int = 2,
+    test_pct: int = 1,
 ) -> tuple[dict[str, str], dict[str, int]]:
     """Group puzzles into connected components by shared encoded state and
     assign each component to one split (audit F-02/F-06).
 
     Component rule: train if any member puzzle's own hash-based candidate is
-    train (preserving the 98/2 balance), else val. Deterministic and input
-    order independent. Returns (puzzle_id -> split, component size histogram).
+    train, else val if any is val, else test (preserving the 97/2/1 balance).
+    Deterministic and input order independent. Returns (puzzle_id -> split,
+    component size histogram).
     """
     candidate_split = {
-        pid: ("val" if rec.gid % 100 < 2 else "train") for pid, rec in puzzles.items()
+        pid: _candidate_split_for_gid(rec.gid, val_pct, test_pct)
+        for pid, rec in puzzles.items()
     }
 
     # Union-find over puzzles sharing an exact encoded state.
@@ -190,17 +205,19 @@ def _assign_split_by_family(
             elif prev != pid:
                 union(prev, pid)
 
+    precedence = {"test": 0, "val": 1, "train": 2}
     component_split: dict[str, str] = {}
     for pid in puzzles:
         root = find(pid)
+        cand = candidate_split[pid]
         if root not in component_split:
             # A component's initial split is its FIRST member's hash-based
             # candidate (not "train" — that default made every component
             # train and left the val split permanently empty, a latent bug in
             # this builder surfaced by the 2026-10-31 rebuild, audit SLQ-10).
-            component_split[root] = candidate_split[pid]
-        if candidate_split[pid] == "train":
-            component_split[root] = "train"
+            component_split[root] = cand
+        elif precedence[cand] > precedence[component_split[root]]:
+            component_split[root] = cand
 
     final_split = {pid: component_split[find(pid)] for pid in puzzles}
 
@@ -221,9 +238,10 @@ def _detect_conflicts_and_dedup(
     stats = {
         "train": {"exact_duplicates_removed": 0, "target_conflicts": 0},
         "val": {"exact_duplicates_removed": 0, "target_conflicts": 0},
+        "test": {"exact_duplicates_removed": 0, "target_conflicts": 0},
     }
     conflict_examples: list[dict] = []
-    kept: dict[str, dict[bytes, tuple[str, int, int]]] = {"train": {}, "val": {}}
+    kept: dict[str, dict[bytes, tuple[str, int, int]]] = {"train": {}, "val": {}, "test": {}}
     for pid in sorted(puzzles):
         split = split_of[pid]
         seen = kept[split]
@@ -262,7 +280,8 @@ def _write_split_from_records(
     kept: dict[bytes, tuple[str, int, int]],
     puzzles: dict[str, _PuzzleRecord],
     chunk_size: int,
-) -> int:
+    promote: bool = True,
+) -> tuple[int, int]:
     """Re-encode and stream the accepted records to split part files, then
     atomically promote them. Rows are written in ascending (PuzzleId,
     solver_seq) order, so each puzzle's solution line is replayed
@@ -376,24 +395,44 @@ def _write_split_from_records(
             )
             chunk.clear()
 
-    for name, part_path in part_paths.items():
-        final_path = split_dir / f"{name}.bin"
-        if final_path.exists():
-            final_path.unlink()
-        part_path.replace(final_path)
+    if promote:
+        for name, part_path in part_paths.items():
+            final_path = split_dir / f"{name}.bin"
+            if final_path.exists():
+                final_path.unlink()
+            part_path.replace(final_path)
     return n_rows, n_mate
 
 
-def _verify_serialized_output(output_dir: Path, n_train: int, n_val: int) -> dict:
-    """Exhaustive final verification of the SERIALIZED artifacts: re-read both
+def _promote_split_parts(split_dir: Path) -> None:
+    """Atomically promote staged .bin.part files in split_dir to .bin."""
+    for name in ("planes", "moves", "outcomes", "game_ids", "plies", "masks", "stm"):
+        part_path = split_dir / f"{name}.bin.part"
+        final_path = split_dir / f"{name}.bin"
+        if part_path.exists():
+            if final_path.exists():
+                final_path.unlink()
+            part_path.replace(final_path)
+
+
+def _verify_serialized_output(
+    output_dir: Path,
+    n_train: int,
+    n_val: int,
+    n_test: int = 0,
+    use_part: bool = False,
+) -> dict:
+    """Exhaustive final verification of the SERIALIZED artifacts: re-read all
     splits' planes row-wise and assert zero cross-split encoded states."""
     import numpy as np
+
+    planes_name = "planes.bin.part" if use_part else "planes.bin"
 
     def row_hashes(split_dir: Path, n: int) -> set[bytes]:
         if n == 0:
             return set()
         mm = np.memmap(
-            split_dir / "planes.bin",
+            split_dir / planes_name,
             dtype=np.float32,
             mode="r",
             shape=(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE),
@@ -415,11 +454,13 @@ def _verify_serialized_output(output_dir: Path, n_train: int, n_val: int) -> dic
 
     train_keys = row_hashes(output_dir / "train", n_train)
     val_keys = row_hashes(output_dir / "val", n_val)
-    overlap = train_keys & val_keys
+    test_keys = row_hashes(output_dir / "test", n_test)
+    overlap = (train_keys & val_keys) | (train_keys & test_keys) | (val_keys & test_keys)
     return {
         "exhaustive": True,
         "train_unique_states": len(train_keys),
         "val_unique_states": len(val_keys),
+        "test_unique_states": len(test_keys),
         "cross_split_overlap": len(overlap),
         "passed": len(overlap) == 0,
     }
@@ -430,22 +471,32 @@ def build_tactics_dataset(
     output_dir: str | Path,
     max_solver_plies: int = 4,
     chunk_size: int = 10_000,
+    val_ratio: float = DEFAULT_VAL_RATIO,
+    test_ratio: float = DEFAULT_TEST_RATIO,
 ) -> tuple[int, int]:
     """Build the tactics dataset with position-family split integrity."""
+    val_pct = int(round(val_ratio * 100))
+    test_pct = int(round(test_ratio * 100))
+    if val_ratio < 0.0 or test_ratio < 0.0 or not (0 <= val_pct + test_pct <= 99):
+        raise ValueError(
+            f"val_ratio={val_ratio}, test_ratio={test_ratio} outside valid [0.0, 0.99] sum range"
+        )
+
     csv_path = Path(csv_path)
     out_dir = Path(output_dir)
     train_dir = out_dir / "train"
     val_dir = out_dir / "val"
+    test_dir = out_dir / "test"
 
     source_sha = sha256_file(csv_path)
     puzzles, skip_reasons, total_rows = _collect_puzzle_records(csv_path, max_solver_plies)
     print(f"Parsed {len(puzzles):,} puzzles from {total_rows:,} rows; skip reasons: {skip_reasons}")
 
-    split_of, component_sizes = _assign_split_by_family(puzzles)
+    split_of, component_sizes = _assign_split_by_family(puzzles, val_pct=val_pct, test_pct=test_pct)
     n_cross_family = sum(
         1
         for pid, rec in puzzles.items()
-        if ("val" if rec.gid % 100 < 2 else "train") != split_of[pid]
+        if _candidate_split_for_gid(rec.gid, val_pct, test_pct) != split_of[pid]
     )
     if n_cross_family:
         print(
@@ -454,34 +505,55 @@ def build_tactics_dataset(
         )
 
     conflict_report = _detect_conflicts_and_dedup(puzzles, split_of)
-    for split in ("train", "val"):
+    for split in ("train", "val", "test"):
         s = conflict_report["stats"][split]
         print(
             f"{split}: exact duplicates removed {s['exact_duplicates_removed']:,}, "
             f"target conflicts {s['target_conflicts']:,}"
         )
 
-    n_train, train_mate_rows = _write_split_from_records(
-        train_dir, conflict_report["kept"]["train"], puzzles, chunk_size
-    )
-    n_val, val_mate_rows = _write_split_from_records(
-        val_dir, conflict_report["kept"]["val"], puzzles, chunk_size
-    )
-    print(
-        f"Serialized train {n_train:,} rows ({train_mate_rows:,} mate-labelled), "
-        f"val {n_val:,} rows ({val_mate_rows:,} mate-labelled)"
-    )
-
-    verification = _verify_serialized_output(out_dir, n_train, n_val)
-    if not verification["passed"]:
-        raise RuntimeError(
-            "Final serialized-output verification FAILED: "
-            f"{verification['cross_split_overlap']} encoded states cross the train/val boundary"
+    try:
+        n_train, train_mate_rows = _write_split_from_records(
+            train_dir, conflict_report["kept"]["train"], puzzles, chunk_size, promote=False
         )
-    print(
-        f"Final serialized verification PASSED: 0 cross-split states "
-        f"(train {verification['train_unique_states']:,} unique, val {verification['val_unique_states']:,} unique)"
-    )
+        n_val, val_mate_rows = _write_split_from_records(
+            val_dir, conflict_report["kept"]["val"], puzzles, chunk_size, promote=False
+        )
+        n_test, test_mate_rows = _write_split_from_records(
+            test_dir, conflict_report["kept"]["test"], puzzles, chunk_size, promote=False
+        )
+        print(
+            f"Serialized train {n_train:,} rows ({train_mate_rows:,} mate-labelled), "
+            f"val {n_val:,} rows ({val_mate_rows:,} mate-labelled), "
+            f"test {n_test:,} rows ({test_mate_rows:,} mate-labelled)"
+        )
+
+        verification = _verify_serialized_output(out_dir, n_train, n_val, n_test, use_part=True)
+        if not verification["passed"]:
+            raise RuntimeError(
+                "Final serialized-output verification FAILED: "
+                f"{verification['cross_split_overlap']} encoded states cross split boundaries"
+            )
+        print(
+            f"Final serialized verification PASSED: 0 cross-split states "
+            f"(train {verification['train_unique_states']:,} unique, "
+            f"val {verification['val_unique_states']:,} unique, "
+            f"test {verification['test_unique_states']:,} unique)"
+        )
+
+        # Promote staged .bin.part files to .bin only after verification passes
+        for split_dir in (train_dir, val_dir, test_dir):
+            _promote_split_parts(split_dir)
+    except Exception:
+        for split_dir in (train_dir, val_dir, test_dir):
+            if split_dir.exists():
+                for pattern in ("*.bin.part", "*.bin"):
+                    for p in split_dir.glob(pattern):
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+        raise
 
     label_semantics = {
         "role": "policy_tactics",
@@ -512,9 +584,11 @@ def build_tactics_dataset(
         json.dump({"split": "train", "num_samples": n_train, **metadata_common}, f, indent=2)
     with open(val_dir / "metadata.json", "w", encoding="utf-8") as f:
         json.dump({"split": "val", "num_samples": n_val, **metadata_common}, f, indent=2)
+    with open(test_dir / "metadata.json", "w", encoding="utf-8") as f:
+        json.dump({"split": "test", "num_samples": n_test, **metadata_common}, f, indent=2)
 
-    output_hashes = {"train": {}, "val": {}}
-    for split_name, split_dir in (("train", train_dir), ("val", val_dir)):
+    output_hashes = {"train": {}, "val": {}, "test": {}}
+    for split_name, split_dir in (("train", train_dir), ("val", val_dir), ("test", test_dir)):
         for array_file in sorted(split_dir.glob("*.bin")) + [split_dir / "metadata.json"]:
             output_hashes[split_name][array_file.name] = sha256_file(array_file)
 
@@ -523,9 +597,14 @@ def build_tactics_dataset(
         source={"path": str(csv_path), "sha256": source_sha, "rows": total_rows},
         config={
             "max_solver_plies": max_solver_plies,
-            "split_rule": "hash_game_id('tactics_'+PuzzleId) % 100 < 2 -> val candidate; "
-            "puzzle families connected by shared encoded states assigned to one split "
-            "(train if any member is a train candidate)",
+            "val_ratio": val_ratio,
+            "test_ratio": test_ratio,
+            "split_rule": (
+                f"hash_game_id('tactics_'+PuzzleId) % 100: <{val_pct} -> val candidate, "
+                f"{val_pct}..<{val_pct + test_pct} -> test candidate, else train candidate; "
+                "puzzle families connected by shared encoded states assigned to one split "
+                "(train > val > test precedence)"
+            ),
             "write_order": "(PuzzleId, solver_seq) ascending",
             "conflict_policy": "same-state/different-target: first by (PuzzleId, solver_seq) wins; "
             "all conflicts counted and exampled in this record",
@@ -541,9 +620,11 @@ def build_tactics_dataset(
             "train_mate_rows": train_mate_rows,
             "val_rows": n_val,
             "val_mate_rows": val_mate_rows,
+            "test_rows": n_test,
+            "test_mate_rows": test_mate_rows,
             **{
                 f"{split}_{key}": value
-                for split in ("train", "val")
+                for split in ("train", "val", "test")
                 for key, value in conflict_report["stats"][split].items()
             },
         },
@@ -568,8 +649,16 @@ def main() -> None:
         default=4,
         help="Cap solver positions per puzzle (bounds veryLong skew).",
     )
+    parser.add_argument("--val-ratio", type=float, default=DEFAULT_VAL_RATIO)
+    parser.add_argument("--test-ratio", type=float, default=DEFAULT_TEST_RATIO)
     args = parser.parse_args()
-    n_tr, n_val = build_tactics_dataset(args.csv, args.output_dir, args.max_solver_plies)
+    n_tr, n_val = build_tactics_dataset(
+        args.csv,
+        args.output_dir,
+        args.max_solver_plies,
+        val_ratio=args.val_ratio,
+        test_ratio=args.test_ratio,
+    )
     print(f"DONE: train={n_tr} val={n_val} in {args.output_dir}")
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rich import box
@@ -12,8 +14,8 @@ from rich.table import Table
 from python.cli.config import (
     ALIAS_MAP,
     CONFIG_REGISTRY,
-    DEFAULT_CONFIG_FILE,
     get_config_option,
+    get_default_config_file,
     load_config_file,
     reset_config_option,
     resolve_configuration,
@@ -85,6 +87,14 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "key", nargs="?", default="all", help="Key to reset, or 'all' to reset entire file"
     )
     p_reset.add_argument("--file", "-f", type=str, default=None, help="Target config file")
+    p_reset.add_argument(
+        "--yes",
+        "-y",
+        "--force",
+        dest="yes",
+        action="store_true",
+        help="Confirm resetting all configuration options without prompting",
+    )
     p_reset.set_defaults(func=run_config_reset)
 
     # 6. Validate
@@ -124,6 +134,19 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     p_imp.add_argument("input", help="Source JSON file path")
     p_imp.add_argument(
         "--target", type=str, default=None, help="Target config file (default: configs/config.json)"
+    )
+    p_imp.add_argument(
+        "--merge",
+        action="store_true",
+        help="Merge imported settings into existing configuration instead of replacing",
+    )
+    p_imp.add_argument(
+        "--yes",
+        "-y",
+        "--force",
+        dest="yes",
+        action="store_true",
+        help="Confirm replacing existing configuration without prompting",
     )
     p_imp.set_defaults(func=run_config_import)
 
@@ -182,7 +205,7 @@ def run_config_list(args: argparse.Namespace) -> int:
 
 
 def run_config_show(args: argparse.Namespace) -> int:
-    cfg_file = getattr(args, "file", None) or DEFAULT_CONFIG_FILE
+    cfg_file = getattr(args, "file", None) or get_default_config_file()
     settings = load_config_file(cfg_file)
 
     if not settings:
@@ -258,9 +281,37 @@ def run_config_set(args: argparse.Namespace) -> int:
         return 1
 
 
+def _confirm_destructive_action(
+    prompt_text: str, refusal_text: str, args: argparse.Namespace
+) -> bool:
+    """Return True if --yes/--force is set or the user confirms interactively."""
+    if getattr(args, "yes", False) or getattr(args, "force", False):
+        return True
+    if sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+        try:
+            answer = input(f"{prompt_text} [y/N]: ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() in ("y", "yes"):
+            return True
+        console.print("[yellow]Operation cancelled.[/yellow]")
+        return False
+    console.print(f"[bold red]{refusal_text}[/bold red]")
+    return False
+
+
 def run_config_reset(args: argparse.Namespace) -> int:
     cfg_file = getattr(args, "file", None)
-    ok, msg = reset_config_option(args.key, cfg_file)
+    key = getattr(args, "key", "all")
+    if key is None or str(key).lower() == "all":
+        target = cfg_file or get_default_config_file()
+        if not _confirm_destructive_action(
+            f"Reset ALL configuration settings in {target} to defaults?",
+            "Refusing to reset all configuration settings without --yes/--force confirmation.",
+            args,
+        ):
+            return 1
+    ok, msg = reset_config_option(key, cfg_file)
     if ok:
         console.print(f"[bold green]{msg}[/bold green]")
         return 0
@@ -270,7 +321,7 @@ def run_config_reset(args: argparse.Namespace) -> int:
 
 
 def run_config_validate(args: argparse.Namespace) -> int:
-    cfg_file = getattr(args, "file", None) or DEFAULT_CONFIG_FILE
+    cfg_file = getattr(args, "file", None) or get_default_config_file()
     settings = load_config_file(cfg_file)
     errors = validate_config_dict(settings)
     if not errors:
@@ -288,7 +339,7 @@ def run_config_validate(args: argparse.Namespace) -> int:
 
 
 def run_config_diff(args: argparse.Namespace) -> int:
-    file_a = args.file_a or str(DEFAULT_CONFIG_FILE)
+    file_a = args.file_a or str(get_default_config_file())
     file_b = args.file_b
 
     dict_a = load_config_file(file_a)
@@ -340,7 +391,7 @@ def run_config_export(args: argparse.Namespace) -> int:
 
     payload = {
         "version": "1.0",
-        "exported_at": json.loads(json.dumps(Path.cwd().name)),  # dummy trigger
+        "exported_at": datetime.now(timezone.utc).isoformat(),
         "preset": args.preset,
         "configuration": resolved.as_dict(),
     }
@@ -374,10 +425,23 @@ def run_config_import(args: argparse.Namespace) -> int:
             console.print(f"  [red]- {err}[/red]")
         return 1
 
-    ok = save_config_file(settings, args.target)
+    target_path = Path(args.target) if args.target else get_default_config_file()
+    if getattr(args, "merge", False):
+        existing = load_config_file(args.target)
+        final_settings = {**existing, **settings}
+    else:
+        if target_path.is_file() and not _confirm_destructive_action(
+            f"Replace existing configuration in {target_path}?",
+            f"Refusing to overwrite existing configuration '{target_path}' without --merge or --yes/--force.",
+            args,
+        ):
+            return 1
+        final_settings = settings
+
+    ok = save_config_file(final_settings, args.target)
     if ok:
         console.print(
-            f"[bold green]Successfully imported {len(settings)} configuration options to {args.target or DEFAULT_CONFIG_FILE}[/bold green]"
+            f"[bold green]Successfully imported {len(settings)} configuration options to {target_path}[/bold green]"
         )
         return 0
     return 1

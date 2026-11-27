@@ -645,6 +645,8 @@ def _plane_row_hashes(
 ) -> Tuple[Dict[bytes, List[int]], int]:
     """Row-wise MD5 of serialized plane records. Returns (hash -> row indices, rows hashed)."""
     n = num_samples if limit is None else min(limit, num_samples)
+    if n <= 0:
+        return {}, 0
     mm = np.memmap(planes_path, dtype=np.float32, mode="r", shape=(num_samples, *PLANES_SHAPE))
     hashes: Dict[bytes, List[int]] = {}
     chunk = 2048
@@ -1085,6 +1087,47 @@ def require_validated_dataset(
             f"{consumer}: cannot consume test split '{data_dir}' for training. "
             "Test splits are strictly reserved for evaluation."
         )
+
+    # Enforce cross-split integrity (group-ID disjointness and state overlap)
+    # when sibling split directories exist under the same dataset root.
+    if data_dir.name in ("train", "val", "test"):
+        sibling_splits = {
+            name: data_dir.parent / name
+            for name in ("train", "val", "test")
+            if (data_dir.parent / name).is_dir()
+            and (data_dir.parent / name / "metadata.json").is_file()
+        }
+        split_results: List[CheckResult] = []
+        if "train" in sibling_splits and "val" in sibling_splits:
+            split_results = check_split_integrity(
+                sibling_splits["train"],
+                sibling_splits["val"],
+                exhaustive_states=deep,
+                test_dir=sibling_splits.get("test"),
+            )
+        elif "train" in sibling_splits and "test" in sibling_splits:
+            split_results = check_split_integrity(
+                sibling_splits["train"],
+                sibling_splits["test"],
+                exhaustive_states=deep,
+            )
+        elif "val" in sibling_splits and "test" in sibling_splits:
+            split_results = check_split_integrity(
+                sibling_splits["val"],
+                sibling_splits["test"],
+                exhaustive_states=deep,
+            )
+        failed_splits = [r for r in split_results if r.status == CheckStatus.FAIL]
+        if failed_splits:
+            msg = (
+                f"{consumer}: split integrity check failed under {data_dir.parent}: "
+                + "; ".join(r.detail for r in failed_splits)
+            )
+            if allow_uncertified:
+                warnings.append(f"UNCERTIFIED DATA: {msg}")
+                logger.warning(warnings[-1])
+            else:
+                raise DatasetContractError(msg)
 
     return GateResult(
         data_dir=str(data_dir),

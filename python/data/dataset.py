@@ -151,7 +151,12 @@ def _validate_meta(metadata: Dict[str, Any]) -> tuple[int, tuple[int, ...]]:
     return num_samples, planes_shape  # type: ignore[return-value]
 
 
-def _check_st_size(path: Path, expected_bytes: int, sample_stride: Optional[int] = None) -> None:
+def _check_st_size(
+    path: Path,
+    expected_bytes: int,
+    sample_stride: Optional[int] = None,
+    exact: bool = False,
+) -> None:
     try:
         actual = path.stat().st_size
     except OSError as e:
@@ -163,6 +168,8 @@ def _check_st_size(path: Path, expected_bytes: int, sample_stride: Optional[int]
             raise ValueError(
                 f"{path.name} has trailing unaligned bytes: {actual} bytes is not a multiple of sample_stride {sample_stride}"
             )
+    if exact and actual > expected_bytes:
+        raise ValueError(f"{path.name} has trailing data: {actual} > {expected_bytes} bytes")
 
 
 def _outcome_to_value_target(outcomes: np.ndarray, is_syzygy: bool) -> np.ndarray:
@@ -242,26 +249,31 @@ class BinaryChessDataset(Dataset):
             self.data_dir / "planes.bin",
             self.num_samples * plane_bytes_per_sample,
             sample_stride=plane_bytes_per_sample,
+            exact=True,
         )
         _check_st_size(
             self.data_dir / "moves.bin",
             self.num_samples * np.dtype(np.int16).itemsize,
             sample_stride=np.dtype(np.int16).itemsize,
+            exact=True,
         )
         _check_st_size(
             self.data_dir / "outcomes.bin",
             self.num_samples * np.dtype(np.uint8).itemsize,
             sample_stride=np.dtype(np.uint8).itemsize,
+            exact=True,
         )
         _check_st_size(
             self.data_dir / "game_ids.bin",
             self.num_samples * np.dtype(np.uint64).itemsize,
             sample_stride=np.dtype(np.uint64).itemsize,
+            exact=True,
         )
         _check_st_size(
             self.data_dir / "plies.bin",
             self.num_samples * np.dtype(np.int16).itemsize,
             sample_stride=np.dtype(np.int16).itemsize,
+            exact=True,
         )
 
         # Open memmap arrays in read-only mode
@@ -304,6 +316,25 @@ class BinaryChessDataset(Dataset):
             )
         else:
             self.plies = np.array([], dtype=np.int16)
+
+        stm_path = self.data_dir / "stm.bin"
+        if stm_path.exists():
+            _check_st_size(
+                stm_path,
+                self.num_samples * np.dtype(np.uint8).itemsize,
+                sample_stride=np.dtype(np.uint8).itemsize,
+            )
+            if self.num_samples > 0:
+                self.stm: Optional[Union[np.memmap, np.ndarray]] = np.memmap(
+                    stm_path,
+                    dtype=np.uint8,
+                    mode="r",
+                    shape=(self.num_samples,),
+                )
+            else:
+                self.stm = np.array([], dtype=np.uint8)
+        else:
+            self.stm = None
 
         # Optional Stockfish blended value targets: (N, 3) float32
         val_targets_path = self.data_dir / "value_targets.bin"
@@ -395,11 +426,14 @@ class BinaryChessDataset(Dataset):
         planes_np = np.array(self.planes[idx], dtype=np.float32)
         move = int(self.moves[idx])
         outcome = int(self.outcomes[idx])
-        # Support both 3-class master outcomes (0-2) and 5-class syzygy outcomes (0-4, 255 unavailable)
-        valid_outcomes = {0, 1, 2, 3, 4, OUTCOME_UNAVAILABLE}
+        # Support 3-class master outcomes (0-2) and 5-class syzygy outcomes (0-4), plus 255 unavailable
+        is_syzygy = getattr(self, "is_syzygy", False)
+        valid_outcomes = (
+            {0, 1, 2, 3, 4, OUTCOME_UNAVAILABLE} if is_syzygy else {0, 1, 2, OUTCOME_UNAVAILABLE}
+        )
         if outcome not in valid_outcomes:
             raise ValueError(
-                f"Invalid outcome {outcome} at idx {idx}; expected one of {valid_outcomes}"
+                f"Invalid outcome {outcome} at idx {idx}; expected one of {sorted(valid_outcomes)}"
             )
         # Bit-cast uint64 to signed int64 safely to avoid overflow error on Windows
         game_id_val = int(np.int64(np.uint64(self.game_ids[idx])))
@@ -425,6 +459,9 @@ class BinaryChessDataset(Dataset):
         if self.masks is not None:
             unpacked = np.unpackbits(np.array(self.masks[idx]), count=NUM_ACTIONS)
             sample["legal_mask"] = torch.from_numpy(unpacked.astype(np.bool_))
+
+        if self.stm is not None:
+            sample["stm"] = torch.tensor(int(self.stm[idx]), dtype=torch.uint8)
 
         if outcome == OUTCOME_UNAVAILABLE:
             # Masked value target — the only contract for unavailable outcomes
@@ -471,6 +508,8 @@ class BinaryChessDataset(Dataset):
             "outcomes",
             "game_ids",
             "plies",
+            "stm",
+            "masks",
             "value_targets",
             "policy_targets",
             "dtz_targets",
@@ -719,9 +758,14 @@ class GpuResidentDataLoader:
                 self.data_dir / "planes.bin",
                 self.num_samples * plane_stride,
                 sample_stride=plane_stride,
+                exact=True,
             )
-            _check_st_size(self.data_dir / "moves.bin", self.num_samples * 2, sample_stride=2)
-            _check_st_size(self.data_dir / "plies.bin", self.num_samples * 2, sample_stride=2)
+            _check_st_size(
+                self.data_dir / "moves.bin", self.num_samples * 2, sample_stride=2, exact=True
+            )
+            _check_st_size(
+                self.data_dir / "plies.bin", self.num_samples * 2, sample_stride=2, exact=True
+            )
 
         # Open memmaps
         planes_m = np.memmap(
@@ -760,6 +804,23 @@ class GpuResidentDataLoader:
                 mode="r",
                 shape=(self.num_samples, MASK_PACKED_BYTES),
             )
+            self._memmaps.append(masks_m)
+
+        stm_arr: Optional[np.ndarray] = None
+        stm_path = self.data_dir / "stm.bin"
+        if stm_path.exists():
+            if self.num_samples > 0:
+                _check_st_size(stm_path, self.num_samples * 1, sample_stride=1)
+                _stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="r", shape=(self.num_samples,))
+                try:
+                    stm_arr = np.array(_stm_mm, dtype=np.uint8)
+                finally:
+                    try:
+                        _stm_mm._mmap.close()  # type: ignore[attr-defined]
+                    except (AttributeError, ValueError, OSError):
+                        logger.debug("stm memmap close failed", exc_info=True)
+            else:
+                stm_arr = np.array([], dtype=np.uint8)
 
         targets_m: Optional[np.memmap] = None
         policy_targets_m: Optional[np.memmap] = None
@@ -838,7 +899,7 @@ class GpuResidentDataLoader:
         t_masks_m: Optional[np.memmap] = None
         t_policy_targets_m: Optional[np.memmap] = None
         master_moves_m = moves_m
-        t_moves_raw: Optional[np.memmap] = None
+        t_moves_raw: Optional[np.ndarray] = None
         if self.tactics_dir is not None and self.tactics_dir.exists() and self.tactics_dir.is_dir():
             t_meta_path = self.tactics_dir / "metadata.json"
             if not t_meta_path.exists():
@@ -885,67 +946,93 @@ class GpuResidentDataLoader:
                     mode="r",
                     shape=(tactics_n, *self.planes_shape),
                 )
-                t_moves_m = np.memmap(
-                    self.tactics_dir / "moves.bin", dtype=np.int16, mode="r", shape=(tactics_n,)
-                )
-                t_moves_raw = t_moves_m
-                t_plies_m = np.memmap(
-                    self.tactics_dir / "plies.bin", dtype=np.int16, mode="r", shape=(tactics_n,)
-                )
-                # Value targets: prefer an explicit stream; otherwise decode
-                # from the shard's own outcomes so mate-labelled rows keep
-                # their labels (SLQ-06) and 255 rows stay masked.
-                t_targets_path = self.tactics_dir / "value_targets.bin"
+                t_moves_m: Optional[np.memmap] = None
+                t_plies_m: Optional[np.memmap] = None
                 t_outcomes_m: Optional[np.memmap] = None
-                t_outcomes_path = self.tactics_dir / "outcomes.bin"
-                if t_outcomes_path.exists():
-                    _check_st_size(t_outcomes_path, tactics_n * 1, sample_stride=1)
-                    t_outcomes_m = np.memmap(
-                        t_outcomes_path,
-                        dtype=np.uint8,
-                        mode="r",
-                        shape=(tactics_n,),
+                t_targets_m: Optional[np.memmap] = None
+                t_stm_m: Optional[np.memmap] = None
+                try:
+                    t_moves_m = np.memmap(
+                        self.tactics_dir / "moves.bin", dtype=np.int16, mode="r", shape=(tactics_n,)
                     )
-                if t_targets_path.exists():
-                    _check_st_size(t_targets_path, tactics_n * 3 * 4, sample_stride=3 * 4)
-                    t_targets_arr = np.asarray(
-                        np.memmap(t_targets_path, dtype=np.float32, mode="r", shape=(tactics_n, 3))
+                    t_plies_m = np.memmap(
+                        self.tactics_dir / "plies.bin", dtype=np.int16, mode="r", shape=(tactics_n,)
                     )
-                elif t_outcomes_m is not None:
-                    t_targets_arr = _outcome_to_value_target(np.asarray(t_outcomes_m), t_is_syzygy)
-                else:
-                    t_targets_arr = np.zeros((tactics_n, 3), dtype=np.float32)
+                    # Value targets: prefer an explicit stream; otherwise decode
+                    # from the shard's own outcomes so mate-labelled rows keep
+                    # their labels (SLQ-06) and 255 rows stay masked.
+                    t_targets_path = self.tactics_dir / "value_targets.bin"
+                    t_outcomes_path = self.tactics_dir / "outcomes.bin"
+                    if t_outcomes_path.exists():
+                        _check_st_size(t_outcomes_path, tactics_n * 1, sample_stride=1)
+                        t_outcomes_m = np.memmap(
+                            t_outcomes_path,
+                            dtype=np.uint8,
+                            mode="r",
+                            shape=(tactics_n,),
+                        )
+                    if t_targets_path.exists():
+                        _check_st_size(t_targets_path, tactics_n * 3 * 4, sample_stride=3 * 4)
+                        t_targets_m = np.memmap(
+                            t_targets_path, dtype=np.float32, mode="r", shape=(tactics_n, 3)
+                        )
+                        t_targets_arr = np.array(t_targets_m, dtype=np.float32)
+                    elif t_outcomes_m is not None:
+                        t_targets_arr = _outcome_to_value_target(
+                            np.asarray(t_outcomes_m), t_is_syzygy
+                        )
+                    else:
+                        t_targets_arr = np.zeros((tactics_n, 3), dtype=np.float32)
 
-                # Small arrays: concatenate in RAM (a few MB each).
-                moves_m = np.concatenate(
-                    [np.asarray(moves_m), np.asarray(t_moves_m, dtype=np.int16)]
-                )
-                plies_m = np.concatenate(
-                    [np.asarray(plies_m), np.asarray(t_plies_m, dtype=np.int16)]
-                )
-                # Stored plies pass through for tactics rows (SLQ-06): mate
-                # rows carry ply=10 from the builder and must not be reset to 0.
-                if targets_m is not None:
-                    master_targets = np.asarray(targets_m, dtype=np.float32)
-                elif outcomes_m is not None:
-                    master_targets = _outcome_to_value_target(
-                        np.asarray(outcomes_m, dtype=np.uint8), self.is_syzygy
+                    # Small arrays: concatenate in RAM (a few MB each).
+                    moves_m = np.concatenate(
+                        [np.asarray(moves_m), np.asarray(t_moves_m, dtype=np.int16)]
                     )
-                else:
-                    master_targets = np.zeros((master_n, 3), dtype=np.float32)
-                targets_m = np.concatenate([master_targets, t_targets_arr])
+                    t_moves_raw = moves_m[master_n:]
+                    plies_m = np.concatenate(
+                        [np.asarray(plies_m), np.asarray(t_plies_m, dtype=np.int16)]
+                    )
+                    # Stored plies pass through for tactics rows (SLQ-06): mate
+                    # rows carry ply=10 from the builder and must not be reset to 0.
+                    if targets_m is not None:
+                        master_targets = np.asarray(targets_m, dtype=np.float32)
+                    elif outcomes_m is not None:
+                        master_targets = _outcome_to_value_target(
+                            np.asarray(outcomes_m, dtype=np.uint8), self.is_syzygy
+                        )
+                    else:
+                        master_targets = np.zeros((master_n, 3), dtype=np.float32)
+                    targets_m = np.concatenate([master_targets, t_targets_arr])
 
-                master_outcomes = (
-                    np.asarray(outcomes_m, dtype=np.uint8)
-                    if outcomes_m is not None
-                    else np.zeros(master_n, dtype=np.uint8)
-                )
-                t_outcomes_arr = (
-                    np.asarray(t_outcomes_m, dtype=np.uint8)
-                    if t_outcomes_m is not None
-                    else np.full(tactics_n, OUTCOME_UNAVAILABLE, dtype=np.uint8)
-                )
-                outcomes_m = np.concatenate([master_outcomes, t_outcomes_arr])
+                    master_outcomes = (
+                        np.asarray(outcomes_m, dtype=np.uint8)
+                        if outcomes_m is not None
+                        else np.zeros(master_n, dtype=np.uint8)
+                    )
+                    t_outcomes_arr = (
+                        np.asarray(t_outcomes_m, dtype=np.uint8)
+                        if t_outcomes_m is not None
+                        else np.full(tactics_n, OUTCOME_UNAVAILABLE, dtype=np.uint8)
+                    )
+                    outcomes_m = np.concatenate([master_outcomes, t_outcomes_arr])
+
+                    t_stm_path = self.tactics_dir / "stm.bin"
+                    if t_stm_path.exists():
+                        _check_st_size(t_stm_path, tactics_n * 1, sample_stride=1)
+                        if stm_arr is not None:
+                            t_stm_m = np.memmap(
+                                t_stm_path, dtype=np.uint8, mode="r", shape=(tactics_n,)
+                            )
+                            stm_arr = np.concatenate([stm_arr, np.asarray(t_stm_m, dtype=np.uint8)])
+                    elif stm_arr is not None:
+                        stm_arr = None
+                finally:
+                    for _mm in (t_moves_m, t_plies_m, t_outcomes_m, t_targets_m, t_stm_m):
+                        if _mm is not None:
+                            try:
+                                _mm._mmap.close()  # type: ignore[attr-defined]
+                            except (AttributeError, ValueError, OSError):
+                                logger.debug("tactics memmap close failed", exc_info=True)
 
                 t_masks_path = self.tactics_dir / "masks.bin"
                 if t_masks_path.exists():
@@ -1333,6 +1420,15 @@ class GpuResidentDataLoader:
         mask_segments = None
         policy_segments = None
 
+        self.has_stm = stm_arr is not None
+        if stm_arr is not None:
+            stm_t = torch.from_numpy(stm_arr)
+            self.stm_tensor: Optional[torch.Tensor] = (
+                stm_t.to(self.device) if self.spillover_count == 0 else stm_t
+            )
+        else:
+            self.stm_tensor = None
+
         gpu_mb = (self.gpu_capacity * bytes_per_sample) / (1024 * 1024)
         ram_mb = (self.spillover_count * bytes_per_sample) / (1024 * 1024)
         print(
@@ -1513,6 +1609,8 @@ class GpuResidentDataLoader:
                     batch["legal_mask"] = decode_packed_masks(self.gpu_masks[idx])
                 if self.has_policy_targets:
                     batch["policy_target"] = self.gpu_policy_targets[idx]
+                if self.has_stm and self.stm_tensor is not None:
+                    batch["stm"] = self.stm_tensor[idx]
                 yield batch
             elif self.gpu_capacity == 0:
                 # 100% Host RAM resident
@@ -1533,6 +1631,8 @@ class GpuResidentDataLoader:
                     batch["policy_target"] = self.ram_policy_targets[idx_cpu].to(
                         self.device, non_blocking=True
                     )
+                if self.has_stm and self.stm_tensor is not None:
+                    batch["stm"] = self.stm_tensor[idx_cpu].to(self.device, non_blocking=True)
                 yield batch
             else:
                 # Tiered storage: blend GPU VRAM + host RAM spillover
@@ -1548,6 +1648,10 @@ class GpuResidentDataLoader:
                         batch["legal_mask"] = decode_packed_masks(self.gpu_masks[idx])
                     if self.has_policy_targets:
                         batch["policy_target"] = self.gpu_policy_targets[idx]
+                    if self.has_stm and self.stm_tensor is not None:
+                        batch["stm"] = self.stm_tensor[idx.cpu()].to(
+                            self.device, non_blocking=True
+                        )
                     yield batch
                 elif (~mask_gpu).all():
                     idx_ram = (idx - self.gpu_capacity).cpu()
@@ -1567,6 +1671,10 @@ class GpuResidentDataLoader:
                         )
                     if self.has_policy_targets:
                         batch["policy_target"] = self.ram_policy_targets[idx_ram].to(
+                            self.device, non_blocking=True
+                        )
+                    if self.has_stm and self.stm_tensor is not None:
+                        batch["stm"] = self.stm_tensor[idx_ram + self.gpu_capacity].to(
                             self.device, non_blocking=True
                         )
                     yield batch
@@ -1611,4 +1719,8 @@ class GpuResidentDataLoader:
                             self.device, non_blocking=True
                         )
                         batch["policy_target"] = b_policy_targets
+                    if self.has_stm and self.stm_tensor is not None:
+                        batch["stm"] = self.stm_tensor[idx.cpu()].to(
+                            self.device, non_blocking=True
+                        )
                     yield batch

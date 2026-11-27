@@ -22,99 +22,11 @@ from typing import Any, Optional
 
 from python.eval.stats import (
     agresti_caffo_elo_ci,
+    compute_sprt_llr as compute_sprt_llr,
     elo_to_score as elo_to_score,
     score_to_elo as score_to_elo,
     wilson_score_interval,
 )
-
-
-def compute_sprt_llr(
-    wins: int,
-    draws: int,
-    losses: int,
-    elo0: float = 0.0,
-    elo1: float = 30.0,
-    alpha: float = 0.05,
-    beta: float = 0.05,
-    variance: str = "fixed",
-) -> dict[str, Any]:
-    """Sequential Probability Ratio Test (SPRT) log-likelihood ratio.
-
-    Supports both fixed variance (sigma^2 = 0.25, S5-06 convention) and
-    empirical score variance (sigma^2 = Var(x), ZC-030).
-    When variance == 'empirical', uses the empirical game score variance
-    floored at 1e-4, avoiding the 3.8x sample inflation under high draw rates.
-    """
-    n = wins + draws + losses
-    lower_bound = math.log(beta / (1.0 - alpha))
-    upper_bound = math.log((1.0 - beta) / alpha)
-
-    if n == 0:
-        return {
-            "n": 0,
-            "wins": 0,
-            "draws": 0,
-            "losses": 0,
-            "score": 0.0,
-            "elo_diff": None,
-            "elo_lo": None,
-            "elo_hi": None,
-            "llr": 0.0,
-            "lower_bound": lower_bound,
-            "upper_bound": upper_bound,
-            "decision": "CONTINUE",
-            "unadjusted_early_stopping_estimate": False,
-            "conservative_lower_bound": None,
-        }
-
-    s0 = elo_to_score(elo0)
-    s1 = elo_to_score(elo1)
-    delta_s = s1 - s0
-    mu_bar = (s0 + s1) / 2.0
-
-    score = (wins + 0.5 * draws) / n
-
-    if variance == "empirical":
-        var_empirical = (
-            wins * (1.0 - score) ** 2 + draws * (0.5 - score) ** 2 + losses * (0.0 - score) ** 2
-        ) / n
-        sigma_sq = max(var_empirical, 1e-4)
-    else:
-        # Default fixed conservative variance (Audit S5-06)
-        sigma_sq = 0.25
-
-    sum_centered = wins * (1.0 - mu_bar) + draws * (0.5 - mu_bar) + losses * (0.0 - mu_bar)
-    llr = (delta_s / sigma_sq) * sum_centered
-
-    if llr >= upper_bound:
-        decision = "ACCEPT_H1"
-    elif llr <= lower_bound:
-        decision = "REJECT_H1"
-    else:
-        decision = "CONTINUE"
-
-    lo_elo, hi_elo = agresti_caffo_elo_ci(wins, draws, losses, confidence=1.0 - alpha)
-    elo_diff = score_to_elo(score)
-    is_early_stopped = decision in ("ACCEPT_H1", "REJECT_H1")
-
-    return {
-        "n": n,
-        "wins": wins,
-        "draws": draws,
-        "losses": losses,
-        "score": score,
-        "elo_diff": elo_diff,
-        "elo_lo": lo_elo,
-        "elo_hi": hi_elo,
-        "llr": llr,
-        "lower_bound": lower_bound,
-        "upper_bound": upper_bound,
-        "decision": decision,
-        "variance": variance,
-        "sigma_sq": sigma_sq,
-        "unadjusted_early_stopping_estimate": is_early_stopped,
-        "conservative_lower_bound": lo_elo,
-    }
 
 
 def sprt_bounds(alpha: float = 0.05, beta: float = 0.05) -> tuple[float, float]:

@@ -179,30 +179,6 @@ class OpeningBook:
         key = self._canonical_key(board_or_fen)
         return key in self.positions and bool(self.positions[key].get("moves"))
 
-    def check_epd_overlap(self, epd_path: Union[str, Path]) -> Dict[str, Any]:
-        """Audit helper (ZC-015): measure overlap between book positions and an EPD evaluation suite."""
-        epd_p = Path(epd_path)
-        if not epd_p.is_file():
-            raise FileNotFoundError(f"EPD suite not found at {epd_p}")
-        total = 0
-        overlapping = set()
-        with open(epd_p, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                fen = line.split(";")[0].strip()
-                total += 1
-                if self.is_in_book(fen):
-                    overlapping.add(fen)
-        pct = (100.0 * len(overlapping) / total) if total > 0 else 0.0
-        return {
-            "total_epd_positions": total,
-            "overlapping_positions": len(overlapping),
-            "overlap_percent": pct,
-            "overlapping_fens": list(overlapping),
-        }
-
     def _canonical_key(self, board_or_fen: Union[chess.Board, str, Any]) -> str:
         """Extract canonical position key from chess.Board, FEN string, or C++ ChessGame."""
         if isinstance(board_or_fen, chess.Board):

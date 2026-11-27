@@ -146,6 +146,16 @@ def _supervised_artifact_ticket(
     )
 
 
+def _parse_unit_ratio(value: str) -> float:
+    """Parse a float ratio constrained to [0.0, 1.0]."""
+    ratio = float(value)
+    if not (0.0 <= ratio <= 1.0):
+        raise argparse.ArgumentTypeError(
+            f"ratio must be between 0.0 and 1.0, got {ratio}"
+        )
+    return ratio
+
+
 def _add_supervised_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--auto",
@@ -231,8 +241,8 @@ def _add_supervised_arguments(parser: argparse.ArgumentParser) -> None:
         "--workers",
         action=ExplicitTrackingAction,
         type=int,
-        default=2,
-        help="DataLoader worker processes when not GPU-resident (default: 2)",
+        default=0 if sys.platform == "win32" else 2,
+        help="DataLoader worker processes when not GPU-resident (default: 0 on Windows, 2 otherwise)",
     )
     parser.add_argument(
         "--num-blocks",
@@ -253,7 +263,7 @@ def _add_supervised_arguments(parser: argparse.ArgumentParser) -> None:
         "--source-ratio",
         dest="tactics_ratio",
         action=ExplicitTrackingAction,
-        type=float,
+        type=_parse_unit_ratio,
         default=None,
         help="Target ratio for tactical puzzle positions in training (0.0 to 1.0, default: natural composition)",
     )
@@ -267,12 +277,29 @@ def _add_supervised_arguments(parser: argparse.ArgumentParser) -> None:
     try:
         parser.add_argument(
             "--checkpoint",
-            "--resume",
+            "--weights",
             "-c",
             action=ExplicitTrackingAction,
             type=str,
             default=None,
-            help="Path to initial weights or checkpoint to warm-start or resume from",
+            help=(
+                "WEIGHTS-ONLY warm start: load model weights from this checkpoint and start a new "
+                "run (fresh optimizer/scheduler/step; the source step is provenance only). Use "
+                "--resume for a full training-state resume"
+            ),
+        )
+    except argparse.ArgumentError:
+        pass
+    try:
+        parser.add_argument(
+            "--resume",
+            action=ExplicitTrackingAction,
+            type=str,
+            default=None,
+            help=(
+                "FULL resume: restore model, optimizer, scheduler, RNG, and step/epoch state from "
+                "a training checkpoint (mutually exclusive with --checkpoint)"
+            ),
         )
     except argparse.ArgumentError:
         pass
@@ -328,6 +355,30 @@ def _add_supervised_arguments(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="On resume, adopt the CLI's LR/warmup/total-steps geometry instead of the "
         "checkpoint's original schedule (logged loudly). Default: continue the original schedule",
+    )
+    try:
+        parser.add_argument(
+            "--policy-target-temp",
+            action=ExplicitTrackingAction,
+            type=float,
+            default=0.5,
+            help="Temperature for sharpening policy targets (default: 0.5)",
+        )
+    except argparse.ArgumentError:
+        pass
+    parser.add_argument(
+        "--label-smoothing",
+        action=ExplicitTrackingAction,
+        type=float,
+        default=0.05,
+        help="Label smoothing factor for supervised policy cross-entropy loss (default: 0.05)",
+    )
+    parser.add_argument(
+        "--value-loss-weight",
+        action=ExplicitTrackingAction,
+        type=float,
+        default=0.5,
+        help="Weight applied to the WDL value loss in supervised training (default: 0.5)",
     )
 
 
@@ -489,12 +540,8 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         default=1.0,
         metavar="MS",
         help=(
-            "Accepted for compatibility; currently IGNORED (no-op).  Batch "
-            "dispatch waiting is governed by the self-play worker's internal "
-            "dispatcher timeout (WorkerBatchAggregator, 1.5 ms default); the "
-            "inference server's own wait knob is legacy-SHM-only (audit "
-            "S4-08/SA5-02).  The value is parsed and validated but has no "
-            "effect on runtime behavior (default: 1.0)"
+            "IGNORED (no-op compatibility flag kept for interface stability; "
+            "default: 1.0)"
         ),
     )
     parser.add_argument(
@@ -587,7 +634,7 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "--eval-sims",
         type=int,
         default=None,
-        help="MCTS simulations per move during match evaluation (default: 400)",
+        help="MCTS simulations per move during match evaluation (default: None -> 400, or 10 in --verify mode)",
     )
     parser.add_argument(
         "--promotion-sprt-max-games",
@@ -1026,9 +1073,11 @@ def run_supervised_training(args: argparse.Namespace) -> int:
                     "pass a repo-relative dir, then see LOG",
                 )
             if ckpt_dir_path.is_file() or str(ckpt_dir_path).endswith(".pt"):
-                if not getattr(args, "checkpoint", None) and not getattr(args, "resume", None):
-                    setattr(args, "checkpoint", str(ckpt_dir_path))
-                ckpt_dir_path = ckpt_dir_path.parent
+                return _fail(
+                    f"--checkpoint-dir expects a directory, got file/checkpoint path: {ckpt_dir_path}",
+                    "a .pt file or regular file was passed to --checkpoint-dir",
+                    "pass a directory to --checkpoint-dir and use --checkpoint/-c for a .pt file, then see LOG",
+                )
 
         raw_log_dir = getattr(args, "log_dir", None)
         if not raw_log_dir or raw_log_dir == "runs/phase4_rl":
@@ -1176,13 +1225,21 @@ def run_supervised_training(args: argparse.Namespace) -> int:
         gpu_resident = False
         workers = 0
     else:
-        workers = getattr(args, "workers", 0 if sys.platform == "win32" else 2)
+        workers = getattr(args, "workers", None)
+        if workers is None:
+            workers = 0 if sys.platform == "win32" else 2
 
     # 9. Effective parameters (ASCII table replaces the Rich summary panel)
     seed = getattr(args, "seed", None)
     tactics_ratio = getattr(args, "tactics_ratio", None)
     if tactics_ratio is None:
         tactics_ratio = getattr(args, "source_ratio", None)
+    if tactics_ratio is not None and not (0.0 <= tactics_ratio <= 1.0):
+        return _fail(
+            f"--tactics-ratio must be between 0.0 and 1.0, got {tactics_ratio}",
+            "tactics_ratio out of valid range [0.0, 1.0]",
+            "pass a --tactics-ratio value in [0.0, 1.0], then see LOG",
+        )
 
     emit_report(
         parameters_table(
@@ -1282,6 +1339,9 @@ def run_supervised_training(args: argparse.Namespace) -> int:
             verify_identity=getattr(args, "verify_identity", "full"),
             resume_weights_only=init_mode == "warm-start",
             override_schedule=bool(getattr(args, "override_schedule", False)),
+            policy_target_temp=getattr(args, "policy_target_temp", 0.5),
+            label_smoothing=getattr(args, "label_smoothing", 0.05),
+            value_loss_weight=getattr(args, "value_loss_weight", 0.5),
             artifact_ticket=_supervised_artifact_ticket(
                 ckpt_dir_path, raw_ckpt_dir, log_dir_path, raw_log_dir
             ),
@@ -1307,7 +1367,7 @@ def run_supervised_training(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 130))
         return 130
-    except (RuntimeError, OSError, ValueError) as e:
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
         logger.debug("supervised training failed: %s", e)
         return _fail(
             f"Supervised training failed: {e}",
@@ -1850,7 +1910,7 @@ def run_training(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         emit_report(summary_block("INTERRUPTED", time.time() - t0, 0, 130))
         return 130
-    except (RuntimeError, OSError, ValueError) as e:
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
         logger.debug("training failed: %s", e)
         return _fail(
             f"Training failed with error: {e}",

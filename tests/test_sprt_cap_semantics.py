@@ -222,12 +222,16 @@ def _fake_mcts_factory(root_value: float, action_fn=None):
     return _FakeMCTS
 
 
-def _bare_runner(cap_policy: str = "exclude") -> SprtMatchRunner:
+def _bare_runner(
+    cap_policy: str = "exclude",
+    enable_value_adjudication: bool = False,
+) -> SprtMatchRunner:
     runner = SprtMatchRunner.__new__(SprtMatchRunner)
     runner.device = "cpu"
     runner.sims = 1
     runner.workers = 1
     runner.cap_policy = cap_policy
+    runner.enable_value_adjudication = enable_value_adjudication
     runner.candidate_checkpoint = "missing_candidate.pt"
     runner.base_checkpoint = "missing_base.pt"
     runner.candidate_model = None
@@ -245,9 +249,13 @@ def _play(
     max_plies: int = 150,
     action_fn=None,
     cap_policy: str = "exclude",
+    enable_value_adjudication: bool = False,
 ):
     monkeypatch.setattr(zeropawn_cpp, "MCTS", _fake_mcts_factory(root_value, action_fn))
-    runner = _bare_runner(cap_policy=cap_policy)
+    runner = _bare_runner(
+        cap_policy=cap_policy,
+        enable_value_adjudication=enable_value_adjudication,
+    )
     info: dict = {}
     result, moves = runner.play_single_game(
         fen, cand_white, dict(CAND_CFG), dict(BASE_CFG), 12345, max_plies, info
@@ -305,14 +313,15 @@ def test_play_stalemate_is_a_genuine_draw_not_a_cap(monkeypatch):
 
 
 def test_play_fifty_move_countdown_is_a_genuine_draw(monkeypatch):
+    """ZC-103: 60-ply countdown truncation is artificial and marked inconclusive (not genuine_draw)."""
     result, info, _ = _play(monkeypatch, FIFTY_FEN, cand_white=True, root_value=0.0)
-    assert result == "1/2-1/2"
-    assert info["outcome_class"] == "genuine_draw"
+    assert result == "inconclusive"
+    assert info["outcome_class"] == "inconclusive"
     assert info["termination_reason"] == "fifty_move_countdown"
     assert info["adjudicated"] is True
     assert info["adjudication_reason"] == "fifty_move_countdown"
     rec = _record(result, info, cand_white=True)
-    assert rec["cand_outcome"] == "draw"
+    assert rec["cand_outcome"] == "capped"
 
 
 def test_play_ply_cap_is_capped_and_excluded(monkeypatch):
@@ -345,8 +354,10 @@ def test_play_ply_cap_with_draw_policy_still_classifies_capped(monkeypatch):
 def test_play_value_cutoff_loss_adjudication(monkeypatch):
     """Root value -1.0 on every ply: the 4th consecutive hopeless check fires
     with Black to move, so Black loses ('1-0') regardless of candidate color —
-    deterministic under the symmetric two-arm harness."""
-    result, info, _ = _play(monkeypatch, START_FEN, cand_white=False, root_value=-1.0)
+    deterministic under the symmetric two-arm harness when value adjudication is enabled."""
+    result, info, _ = _play(
+        monkeypatch, START_FEN, cand_white=False, root_value=-1.0, enable_value_adjudication=True
+    )
     assert result == "1-0"
     assert info["outcome_class"] == "decisive"
     assert info["termination_reason"] == "value_cutoff_loss"
@@ -356,7 +367,9 @@ def test_play_value_cutoff_loss_adjudication(monkeypatch):
 
 
 def test_play_value_cutoff_win_adjudication(monkeypatch):
-    result, info, _ = _play(monkeypatch, START_FEN, cand_white=True, root_value=1.0)
+    result, info, _ = _play(
+        monkeypatch, START_FEN, cand_white=True, root_value=1.0, enable_value_adjudication=True
+    )
     assert result == "0-1"  # winner is Black (to move at the 4th check)
     assert info["outcome_class"] == "decisive"
     assert info["termination_reason"] == "value_cutoff_win"

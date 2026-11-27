@@ -48,8 +48,6 @@ from python.data.dataset import (
     seed_worker,
     source_aware_collate_fn,
 )
-
-collate_opening_batch = source_aware_collate_fn
 from python.model.chess_net import ChessNet
 from python.train.train_supervised import (
     WarmupCosineScheduler,

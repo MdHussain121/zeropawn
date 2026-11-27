@@ -34,12 +34,25 @@ from python.common.quarantine import QuarantineManager
 # ZC-118: Interactive menu, wizard, and quick run honor 5-tier config
 # =====================================================================
 def test_zc118_load_config_file_zeropawn_json(tmp_path, monkeypatch):
-    """load_config_file() finds zeropawn.json when default configs/config.json is absent."""
-    cfg_file = tmp_path / "zeropawn.json"
-    cfg_file.write_text(json.dumps({"training.batch_size": 256, "settings": {"lr": 0.005}}))
-    monkeypatch.chdir(tmp_path)
+    """C-7: load_config_file() finds repo-root zeropawn.json, not untrusted CWD-relative files."""
+    import python.cli.config as cfg_mod
 
-    # config_path is None, DEFAULT_CONFIG_FILE does not exist in tmp_path/configs/
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    (cwd_dir / "zeropawn.json").write_text(json.dumps({"settings": {"lr": 0.999}}))
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setattr(cfg_mod, "_repo_root", lambda: repo)
+    monkeypatch.setattr(cfg_mod, "get_default_config_file", lambda: repo / "configs" / "config.json")
+
+    # CWD-only zeropawn.json must NOT be loaded
+    assert load_config_file(None) == {}
+
+    # Repo-root zeropawn.json IS loaded when default configs/config.json is absent
+    (repo / "zeropawn.json").write_text(
+        json.dumps({"training.batch_size": 256, "settings": {"lr": 0.005}})
+    )
     data = load_config_file(None)
     assert data.get("lr") == 0.005
 
@@ -381,13 +394,28 @@ def test_zc126_manifest_validation_across_moved_roots(tmp_path):
 # =====================================================================
 def test_zc127_progress_broken_pipe():
     """BrokenPipeError on stdout/stderr does not crash emit_report or emit_error."""
-    with patch("sys.stdout.write", side_effect=BrokenPipeError):
-        # Must not raise BrokenPipeError
-        emit_report("test report progress line")
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    try:
+        with patch("sys.stdout.write", side_effect=BrokenPipeError):
+            # Must not raise BrokenPipeError
+            emit_report("test report progress line")
 
-    with patch("sys.stderr.write", side_effect=BrokenPipeError):
-        # Must not raise BrokenPipeError
-        emit_error("test error diagnostic line")
+        with patch("sys.stderr.write", side_effect=BrokenPipeError):
+            # Must not raise BrokenPipeError
+            emit_error("test error diagnostic line")
+    finally:
+        if sys.stdout is not orig_stdout:
+            try:
+                sys.stdout.close()
+            except Exception:
+                pass
+            sys.stdout = orig_stdout
+        if sys.stderr is not orig_stderr:
+            try:
+                sys.stderr.close()
+            except Exception:
+                pass
+            sys.stderr = orig_stderr
 
 
 # =====================================================================

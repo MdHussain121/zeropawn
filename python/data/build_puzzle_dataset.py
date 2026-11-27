@@ -40,25 +40,34 @@ def build_puzzle_dataset(
     min_rating: int = 1800,
     max_rating: Optional[int] = None,
     max_positions: Optional[int] = None,
-    val_ratio: float = 0.1,
+    val_ratio: float = 0.02,
+    test_ratio: float = 0.01,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Compile tactical puzzles into binary train and val datasets.
+    """Compile tactical puzzles into binary train, val, and test datasets.
 
     Split integrity (audit F-08): assignment is by the deterministic
     ``hash(PuzzleId)`` rule, so every row of a puzzle (including duplicate
     PuzzleId rows) lands in the same split; the real source PuzzleId hash is
     stored in ``game_ids.bin`` (not an ordinal); and the degenerate fallbacks
-    that duplicated an example across train and val are removed — a build that
-    cannot produce both splits fails explicitly.
+    that duplicated an example across splits are removed — a build that
+    cannot produce train and val splits fails explicitly.
     """
-    from python.data.build_dataset import OUTCOME_UNAVAILABLE, hash_game_id
+    from python.data.build_dataset import (
+        DEFAULT_TEST_RATIO,
+        DEFAULT_VAL_RATIO,
+        OUTCOME_UNAVAILABLE,
+        hash_game_id,
+    )
     from python.data.dataset_contract import BuildRecord, detect_git_commit, sha256_file
+
+    del DEFAULT_VAL_RATIO, DEFAULT_TEST_RATIO  # documented canonical defaults (0.02 / 0.01)
 
     csv_path = Path(csv_path)
     output_dir = Path(output_dir)
     train_dir = output_dir / "train"
     val_dir = output_dir / "val"
+    test_dir = output_dir / "test"
     train_dir.mkdir(parents=True, exist_ok=True)
     val_dir.mkdir(parents=True, exist_ok=True)
 
@@ -66,12 +75,17 @@ def build_puzzle_dataset(
         raise FileNotFoundError(f"Puzzle CSV not found at {csv_path}")
 
     val_pct = int(round(val_ratio * 100))
-    if not (0 <= val_pct <= 99):
-        raise ValueError(f"val_ratio {val_ratio} outside [0.0, 0.99]")
+    test_pct = int(round(test_ratio * 100))
+    if val_ratio < 0.0 or test_ratio < 0.0 or not (0 <= val_pct + test_pct <= 99):
+        raise ValueError(
+            f"val_ratio={val_ratio}, test_ratio={test_ratio} outside valid [0.0, 0.99] sum range"
+        )
 
     candidate_train: List[Dict[str, Any]] = []
     candidate_val: List[Dict[str, Any]] = []
+    candidate_test: List[Dict[str, Any]] = []
     rows_seen = 0
+    encode_errors = 0
 
     with open(csv_path, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -135,8 +149,17 @@ def build_puzzle_dataset(
                 continue
 
             puzzle_fen = board.fen()
-            cpp_game = zeropawn_cpp.ChessGame(puzzle_fen)
-            planes = zeropawn_cpp.encode_state(cpp_game)
+            try:
+                cpp_game = zeropawn_cpp.ChessGame(puzzle_fen)
+                planes = zeropawn_cpp.encode_state(cpp_game)
+            except Exception as exc:
+                encode_errors += 1
+                logger.warning(
+                    "Skipping puzzle %s due to C++ encode error: %s",
+                    row[id_col] if len(row) > id_col else "?",
+                    exc,
+                )
+                continue
 
             try:
                 sol_idx = zeropawn_cpp.move_to_index(cpp_game, sol_move_uci)
@@ -189,8 +212,11 @@ def build_puzzle_dataset(
 
             # Deterministic PuzzleId-family candidate split (audit F-08): all rows of a
             # PuzzleId land in the same candidate split; no per-row RNG.
-            if gid % 100 < val_pct:
+            bucket = gid % 100
+            if bucket < val_pct:
                 candidate_val.append(sample)
+            elif bucket < val_pct + test_pct:
+                candidate_test.append(sample)
             else:
                 candidate_train.append(sample)
 
@@ -201,10 +227,13 @@ def build_puzzle_dataset(
     # Enforce zero cross-split leakage and within-split deduplication (audit ZC-058)
     train_samples: List[Dict[str, Any]] = []
     val_samples: List[Dict[str, Any]] = []
+    test_samples: List[Dict[str, Any]] = []
     train_seen_keys: set = set()
     val_seen_keys: set = set()
+    test_seen_keys: set = set()
     dedup_removed_within_train = 0
     dedup_removed_within_val = 0
+    dedup_removed_within_test = 0
     dedup_removed_cross = 0
 
     for s in candidate_train:
@@ -226,26 +255,44 @@ def build_puzzle_dataset(
         val_seen_keys.add(k)
         val_samples.append(s)
 
+    for s in candidate_test:
+        k = s["pos_key"]
+        if k in train_seen_keys or k in val_seen_keys:
+            dedup_removed_cross += 1
+            continue
+        if k in test_seen_keys:
+            dedup_removed_within_test += 1
+            continue
+        test_seen_keys.add(k)
+        test_samples.append(s)
+
     if not train_samples or not val_samples:
         raise RuntimeError(
             "Cannot produce the required split structure: "
-            f"train={len(train_samples)} val={len(val_samples)} puzzles qualified "
-            f"(val_ratio={val_ratio}). Provide more puzzles or a different --val-ratio; "
+            f"train={len(train_samples)} val={len(val_samples)} test={len(test_samples)} "
+            f"puzzles qualified (val_ratio={val_ratio}, test_ratio={test_ratio}). "
+            "Provide more puzzles or different split ratios; "
             "examples are never duplicated across splits."
         )
 
     _write_dataset_split(train_dir, train_samples, "train")
     _write_dataset_split(val_dir, val_samples, "val")
+    if test_samples:
+        test_dir.mkdir(parents=True, exist_ok=True)
+        _write_dataset_split(test_dir, test_samples, "test")
 
     summary = {
         "output_dir": str(output_dir),
-        "total_samples": len(train_samples) + len(val_samples),
+        "total_samples": len(train_samples) + len(val_samples) + len(test_samples),
         "train_samples": len(train_samples),
         "val_samples": len(val_samples),
+        "test_samples": len(test_samples),
         "skipped_rows": rows_seen - count,
+        "encode_errors": encode_errors,
         "dedup_removed_cross": dedup_removed_cross,
         "dedup_removed_within_train": dedup_removed_within_train,
         "dedup_removed_within_val": dedup_removed_within_val,
+        "dedup_removed_within_test": dedup_removed_within_test,
         "min_rating": min_rating,
         # Audit S2-03.1: the builder writes a BuildRecord but no validation
         # receipt, and the training consumers' fail-closed receipt gate
@@ -264,7 +311,11 @@ def build_puzzle_dataset(
         source={"path": str(csv_path), "sha256": sha256_file(csv_path)},
         config={
             "val_ratio": val_ratio,
-            "split_rule": f"hash_game_id('puzzle_'+PuzzleId) % 100 < {val_pct} -> val",
+            "test_ratio": test_ratio,
+            "split_rule": (
+                f"hash_game_id('puzzle_'+PuzzleId) % 100: <{val_pct} -> val, "
+                f"{val_pct}..<{val_pct + test_pct} -> test, else train"
+            ),
             "min_rating": min_rating,
             "max_rating": max_rating,
             "max_positions": max_positions,
@@ -294,38 +345,6 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
     policy_targets_path = split_dir / "policy_targets.bin"
     meta_path = split_dir / "metadata.json"
 
-    planes_mm = np.memmap(
-        planes_path, dtype=np.float32, mode="w+", shape=(num, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
-    )
-    moves_mm = np.memmap(moves_path, dtype=np.int16, mode="w+", shape=(num,))
-    outcomes_mm = np.memmap(outcomes_path, dtype=np.uint8, mode="w+", shape=(num,))
-    game_ids_mm = np.memmap(game_ids_path, dtype=np.uint64, mode="w+", shape=(num,))
-    plies_mm = np.memmap(plies_path, dtype=np.int16, mode="w+", shape=(num,))
-    stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="w+", shape=(num,))
-    val_targets_mm = np.memmap(val_targets_path, dtype=np.float32, mode="w+", shape=(num, 3))
-    policy_targets_mm = np.memmap(
-        policy_targets_path, dtype=np.float32, mode="w+", shape=(num, NUM_ACTIONS)
-    )
-
-    for i, s in enumerate(samples):
-        planes_mm[i] = s["planes"]
-        moves_mm[i] = np.int16(s["move_idx"])
-        outcomes_mm[i] = np.uint8(s["outcome"])
-        game_ids_mm[i] = np.uint64(s["gid"])
-        plies_mm[i] = np.int16(s["ply"])
-        stm_mm[i] = np.uint8(s.get("stm", 1))
-        val_targets_mm[i] = s["value_target"]
-        policy_targets_mm[i] = s["policy_dist"]
-
-    planes_mm.flush()
-    moves_mm.flush()
-    outcomes_mm.flush()
-    game_ids_mm.flush()
-    plies_mm.flush()
-    stm_mm.flush()
-    val_targets_mm.flush()
-    policy_targets_mm.flush()
-
     metadata = {
         "num_samples": num,
         "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
@@ -340,5 +359,81 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
         },
         "game_identity_rule": "hash_game_id('puzzle_'+PuzzleId); source PuzzleId family preserved",
     }
+
+    if num == 0:
+        for p in (
+            planes_path,
+            moves_path,
+            outcomes_path,
+            game_ids_path,
+            plies_path,
+            stm_path,
+            val_targets_path,
+            policy_targets_path,
+        ):
+            with open(p, "wb"):
+                pass
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=2)
+        return
+
+    planes_mm = np.memmap(
+        planes_path, dtype=np.float32, mode="w+", shape=(num, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
+    )
+    moves_mm = np.memmap(moves_path, dtype=np.int16, mode="w+", shape=(num,))
+    outcomes_mm = np.memmap(outcomes_path, dtype=np.uint8, mode="w+", shape=(num,))
+    game_ids_mm = np.memmap(game_ids_path, dtype=np.uint64, mode="w+", shape=(num,))
+    plies_mm = np.memmap(plies_path, dtype=np.int16, mode="w+", shape=(num,))
+    stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="w+", shape=(num,))
+    val_targets_mm = np.memmap(val_targets_path, dtype=np.float32, mode="w+", shape=(num, 3))
+    policy_targets_mm = np.memmap(
+        policy_targets_path, dtype=np.float32, mode="w+", shape=(num, NUM_ACTIONS)
+    )
+
+    try:
+        for i, s in enumerate(samples):
+            planes_mm[i] = s["planes"]
+            moves_mm[i] = np.int16(s["move_idx"])
+            outcomes_mm[i] = np.uint8(s["outcome"])
+            game_ids_mm[i] = np.uint64(s["gid"])
+            plies_mm[i] = np.int16(s["ply"])
+            stm_mm[i] = np.uint8(s.get("stm", 1))
+            val_targets_mm[i] = s["value_target"]
+            policy_targets_mm[i] = s["policy_dist"]
+
+        planes_mm.flush()
+        moves_mm.flush()
+        outcomes_mm.flush()
+        game_ids_mm.flush()
+        plies_mm.flush()
+        stm_mm.flush()
+        val_targets_mm.flush()
+        policy_targets_mm.flush()
+    finally:
+        for mm in (
+            planes_mm,
+            moves_mm,
+            outcomes_mm,
+            game_ids_mm,
+            plies_mm,
+            stm_mm,
+            val_targets_mm,
+            policy_targets_mm,
+        ):
+            try:
+                mm._mmap.close()
+            except (AttributeError, ValueError, OSError):
+                pass
+        del (
+            planes_mm,
+            moves_mm,
+            outcomes_mm,
+            game_ids_mm,
+            plies_mm,
+            stm_mm,
+            val_targets_mm,
+            policy_targets_mm,
+        )
+
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)

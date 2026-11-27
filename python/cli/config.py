@@ -44,20 +44,32 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from rich import box
 from rich.table import Table
 
-from python.cli.common import REPO_ROOT
 from python.cli.ui import COLOR_BORDER
 from python.common.env import get_env
 from python.constants import FAST_SIMS, FULL_SIMS
 from python.common.resource_paths import resolve_data_file
+
+
+def _repo_root() -> Path:
+    """Resolve repository root dynamically so test monkeypatches take effect."""
+    import python.cli.common as _cli_common
+
+    return Path(_cli_common.REPO_ROOT)
+
+
+def get_default_config_file() -> Path:
+    """Resolve the default config file path against the current REPO_ROOT."""
+    return resolve_data_file(
+        _repo_root() / "configs" / "config.json", "_data", "config.json"
+    )
+
 
 # The config file the operator maintains lives in the repository checkout.
 # S6-01: resolution goes through the shared repo-first/package-data fallback
 # (configs/config.json is not shipped today, so this is byte-identical for
 # every current context — but installed wheels now resolve consistently with
 # the registry and presets instead of pointing at site-packages).
-DEFAULT_CONFIG_FILE = resolve_data_file(
-    REPO_ROOT / "configs" / "config.json", "_data", "config.json"
-)
+DEFAULT_CONFIG_FILE = get_default_config_file()
 
 
 def emit_config_warning(message: str) -> None:
@@ -1098,13 +1110,13 @@ def load_config_file(
     cannot be read or parsed is ALWAYS reported loudly on stderr (CFG-02) and
     treated as empty — never fatal.
     """
-    p = Path(config_path) if config_path else DEFAULT_CONFIG_FILE
+    p = Path(config_path) if config_path else get_default_config_file()
     if not p.is_file() and config_path is None:
-        # Check zeropawn.json fallbacks when default configs/config.json is absent
+        # Check zeropawn.json / configs/config.json fallbacks anchored to REPO_ROOT
+        root = _repo_root()
         candidates = [
-            Path("zeropawn.json"),
-            REPO_ROOT / "zeropawn.json",
-            Path("configs/config.json"),
+            root / "zeropawn.json",
+            root / "configs" / "config.json",
         ]
         for cand in candidates:
             if cand.is_file():
@@ -1166,7 +1178,7 @@ def save_config_file(
     settings: Dict[str, Any], config_path: Optional[Union[str, Path]] = None
 ) -> bool:
     """Save configuration dictionary atomically to JSON file with backup."""
-    p = Path(config_path) if config_path else DEFAULT_CONFIG_FILE
+    p = Path(config_path) if config_path else get_default_config_file()
     p.parent.mkdir(parents=True, exist_ok=True)
 
     if p.is_file():
@@ -1233,7 +1245,7 @@ def set_config_option(
     ok = save_config_file(settings, config_path)
     if ok:
         return True, f"Successfully set '{cf.key}' = {coerced}"
-    return False, f"Failed to write configuration to {config_path or DEFAULT_CONFIG_FILE}"
+    return False, f"Failed to write configuration to {config_path or get_default_config_file()}"
 
 
 def reset_config_option(
@@ -1492,6 +1504,25 @@ def propagate_resolved_to_args(
                 setattr(args, attr, effective)
 
 
+def _apply_cli_override(
+    cf: ConfigField,
+    cli_val: Any,
+    effective_val: Any,
+    source: str,
+    is_override: bool,
+) -> Tuple[Any, str, bool]:
+    """Coerce and validate a CLI-tier override, warning and rejecting on failure."""
+    coerced = cf.coerce(cli_val)
+    is_valid, err = cf.validate(coerced)
+    if not is_valid:
+        emit_config_warning(
+            f"Ignoring invalid CLI value for '{cf.key}': {cli_val!r} ({err}) — "
+            f"falling back to lower-tier setting {effective_val!r}."
+        )
+        return effective_val, source, is_override
+    return coerced, "cli", True
+
+
 def resolve_configuration(
     command_name: str = "",
     cli_args: Optional[Union[argparse.Namespace, Dict[str, Any]]] = None,
@@ -1636,9 +1667,9 @@ def resolve_configuration(
             if matched:
                 cli_val = _cli_tier_value(cf, cli_dict)
                 if cli_val is not _NO_CLI_VALUE:
-                    effective_val = cf.coerce(cli_val)
-                    source = "cli"
-                    is_override = True
+                    effective_val, source, is_override = _apply_cli_override(
+                        cf, cli_val, effective_val, source, is_override
+                    )
         elif raw_argv is None and cli_dict:
             # S5-01 / ZC-230: When raw_argv is None, preserve explicit dictionary or
             # Namespace keys passed directly (e.g. in tests or programmatic invocation).
@@ -1651,9 +1682,9 @@ def resolve_configuration(
             if matched:
                 cli_val = _cli_tier_value(cf, cli_dict)
                 if cli_val is not _NO_CLI_VALUE:
-                    effective_val = cf.coerce(cli_val)
-                    source = "cli"
-                    is_override = True
+                    effective_val, source, is_override = _apply_cli_override(
+                        cf, cli_val, effective_val, source, is_override
+                    )
 
         records[canon_key] = ProvenanceRecord(
             key=canon_key,

@@ -252,12 +252,6 @@ std::unique_ptr<MCTS::Node> MCTS::create_node_from_info(
     return node;
 }
 
-std::unique_ptr<MCTS::Node> MCTS::create_node_from_eval(
-    const Game& state, bool is_root, const std::vector<float>& full_policy, float eval_val) {
-    StateEvalInfo info = extract_state_info(state);
-    return create_node_from_info(state, std::move(info), is_root, full_policy, eval_val);
-}
-
 std::unique_ptr<MCTS::Node> MCTS::create_node(const Game& state, bool is_root, const Evaluator& evaluator) {
     StateEvalInfo info = extract_state_info(state);
     if (info.is_terminal) {

@@ -105,14 +105,6 @@ class CommandNode:
     def inherited_arguments(self) -> List[ArgumentMetadata]:
         return [a for a in self.arguments if a.is_inherited]
 
-    @property
-    def finite_choice_arguments(self) -> List[ArgumentMetadata]:
-        return [a for a in self.arguments if a.choices and not a.is_inherited]
-
-    @property
-    def boolean_flags(self) -> List[ArgumentMetadata]:
-        return [a for a in self.arguments if a.is_flag_only and not a.is_inherited]
-
     def get_argument(self, name_or_flag: str) -> Optional[ArgumentMetadata]:
         """Find an argument by its dest name or flag string."""
         clean = name_or_flag.lstrip("-").replace("-", "_")

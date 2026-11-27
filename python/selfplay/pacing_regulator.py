@@ -6,6 +6,7 @@ Prevents RL training from outpacing self-play data generation and starving game 
 from __future__ import annotations
 
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -46,38 +47,42 @@ class PacingRegulator:
         self.stepped_count = 0
         self._is_throttled = False
         self._throttled_at_added = 0
+        self._lock = threading.RLock()
 
     def target_max_step(self, total_added: int) -> int:
         """Compute the maximum allowed RL step for the given position production count."""
-        return pacing_target_step(
-            total_added=total_added,
-            batch_size=self.batch_size,
-            max_reuse_ratio=self.max_reuse_ratio,
-            floor=self.initial_floor,
-        )
+        with self._lock:
+            return pacing_target_step(
+                total_added=total_added,
+                batch_size=self.batch_size,
+                max_reuse_ratio=self.max_reuse_ratio,
+                floor=self.initial_floor,
+            )
 
     def should_step(self, current_step: int, total_added: int) -> bool:
         """Return True if RL trainer is allowed to take a step, False if throttled."""
-        target = self.target_max_step(total_added)
-        allowed = current_step < target
-        if self.cooldown_positions > 0:
-            if self._is_throttled:
-                if allowed and (total_added - self._throttled_at_added) >= self.cooldown_positions:
-                    self._is_throttled = False
-                else:
-                    allowed = False
-            elif not allowed:
-                self._is_throttled = True
-                self._throttled_at_added = total_added
-        if allowed:
-            self.stepped_count += 1
-        else:
-            self.throttled_count += 1
-        return allowed
+        with self._lock:
+            target = self.target_max_step(total_added)
+            allowed = current_step < target
+            if self.cooldown_positions > 0:
+                if self._is_throttled:
+                    if allowed and (total_added - self._throttled_at_added) >= self.cooldown_positions:
+                        self._is_throttled = False
+                    else:
+                        allowed = False
+                elif not allowed:
+                    self._is_throttled = True
+                    self._throttled_at_added = total_added
+            if allowed:
+                self.stepped_count += 1
+            else:
+                self.throttled_count += 1
+            return allowed
 
     def reset_stats(self) -> None:
         """Reset step and throttle counters."""
-        self.throttled_count = 0
-        self.stepped_count = 0
-        self._is_throttled = False
-        self._throttled_at_added = 0
+        with self._lock:
+            self.throttled_count = 0
+            self.stepped_count = 0
+            self._is_throttled = False
+            self._throttled_at_added = 0

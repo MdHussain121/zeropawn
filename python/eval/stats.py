@@ -321,33 +321,14 @@ def compute_sprt_llr(
     elo1: float = 30.0,
     alpha: float = 0.05,
     beta: float = 0.05,
+    variance: str = "empirical",
 ) -> dict[str, Any]:
-    """Fixed-variance GSPRT log-likelihood ratio (Fishtest-family SPRT).
+    """Sequential Probability Ratio Test (SPRT) log-likelihood ratio.
 
-    LLR = (Delta_s / sigma^2) * sum(x_i - mu_bar)
-    where:
-      s0 = elo_to_score(elo0), s1 = elo_to_score(elo1)
-      Delta_s = s1 - s0
-      mu_bar = (s0 + s1) / 2
-      x_i in {1.0, 0.5, 0.0} are the per-game scores
-      sigma^2 = 0.25 (fixed; see below)
-      Wald bounds: lower = ln(beta / (1 - alpha)), upper = ln((1 - beta) / alpha)
-
-    Audit S5-06: sigma^2 = 0.25 is a DELIBERATE conservative choice, not an
-    empirical estimate. Game scores take values in {1, 1/2, 0}, so by the
-    Bhatia-Davis inequality the empirical outcome variance about the mean is
-    at most s(1-s) <= 0.25 for ANY W/D/L mix; the previously implemented
-    ``max(var_empirical, 0.25)`` floor could therefore never activate above
-    the constant and the "empirical variance" branch was mathematically dead.
-    Fishtest's normalized GSPRT instead divides by s_bar(1-s_bar) <= 0.25,
-    which yields LLRs at least as large in magnitude and would stop earlier
-    (higher per-game power). This implementation intentionally keeps the
-    shipped, test-pinned fixed sigma^2 = 0.25 convention, under which the
-    returned LLR is numerically exactly
-
-        4 * (s1 - s0) * sum(x_i - mu_bar)
-
-    (delta_s / 0.25 == 4 * delta_s exactly, since 0.25 is a power of two).
+    Supports both empirical score variance (sigma^2 = Var(x), ZC-030, default)
+    and fixed conservative variance (sigma^2 = 0.25, S5-06 convention).
+    When variance == 'empirical', uses the empirical game score variance
+    floored at 1e-4, avoiding sample inflation under high draw rates.
 
     Decisions:
       LLR >= upper -> 'ACCEPT_H1' (candidate confirmed stronger)
@@ -366,12 +347,17 @@ def compute_sprt_llr(
             "losses": 0,
             "score": 0.0,
             "elo_diff": None,
+            "elo_diff_unadjusted": None,
+            "elo_diff_adjusted": None,
             "elo_lo": None,
             "elo_hi": None,
             "llr": 0.0,
             "lower_bound": lower_bound,
             "upper_bound": upper_bound,
             "decision": "CONTINUE",
+            "variance": variance,
+            "sigma_sq": None,
+            "early_stopping_bias_adjusted": False,
             "unadjusted_early_stopping_estimate": False,
             "conservative_lower_bound": None,
         }
@@ -382,11 +368,14 @@ def compute_sprt_llr(
     mu_bar = (s0 + s1) / 2.0
 
     score = (wins + 0.5 * draws) / n
-    # Audit S5-06: fixed conservative variance. The empirical variance is
-    # provably <= 0.25 (Bhatia-Davis), so the historical max(var, 0.25) floor
-    # was always active; sigma^2 is therefore the constant 0.25 and the LLR
-    # reduces exactly to 4 * delta_s * sum_centered.
-    sigma_sq = 0.25
+    if variance == "empirical":
+        var_empirical = (
+            wins * (1.0 - score) ** 2 + draws * (0.5 - score) ** 2 + losses * (0.0 - score) ** 2
+        ) / n
+        sigma_sq = max(var_empirical, 1e-4)
+    else:
+        # Fixed conservative variance (Audit S5-06)
+        sigma_sq = 0.25
 
     sum_centered = wins * (1.0 - mu_bar) + draws * (0.5 - mu_bar) + losses * (0.0 - mu_bar)
     llr = (delta_s / sigma_sq) * sum_centered
@@ -399,8 +388,14 @@ def compute_sprt_llr(
         decision = "CONTINUE"
 
     lo_elo, hi_elo = agresti_caffo_elo_ci(wins, draws, losses, confidence=1.0 - alpha)
-    elo_diff = score_to_elo(score)
+    elo_diff_unadjusted = score_to_elo(score)
     is_early_stopped = decision in ("ACCEPT_H1", "REJECT_H1")
+    if is_early_stopped:
+        # Shrink sample score via Agresti-Caffo (add-2) to mitigate early-stopping bias
+        score_adj = (wins + 0.5 * draws + 1.0) / (n + 2.0)
+        elo_diff_adjusted = score_to_elo(score_adj)
+    else:
+        elo_diff_adjusted = elo_diff_unadjusted
 
     return {
         "n": n,
@@ -408,13 +403,18 @@ def compute_sprt_llr(
         "draws": draws,
         "losses": losses,
         "score": score,
-        "elo_diff": elo_diff,
+        "elo_diff": elo_diff_adjusted,
+        "elo_diff_unadjusted": elo_diff_unadjusted,
+        "elo_diff_adjusted": elo_diff_adjusted,
         "elo_lo": lo_elo,
         "elo_hi": hi_elo,
         "llr": llr,
         "lower_bound": lower_bound,
         "upper_bound": upper_bound,
         "decision": decision,
+        "variance": variance,
+        "sigma_sq": sigma_sq,
+        "early_stopping_bias_adjusted": is_early_stopped,
         "unadjusted_early_stopping_estimate": is_early_stopped,
         "conservative_lower_bound": lo_elo,
     }

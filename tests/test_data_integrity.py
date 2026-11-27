@@ -72,11 +72,14 @@ def make_split(
     metadata: dict | None = None,
     planes_nan_row: int | None = None,
     value_targets: np.ndarray | None = None,
+    split_marker_col: int | None = None,
 ) -> Path:
     split_dir.mkdir(parents=True, exist_ok=True)
     planes = np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32)
     for i in range(n):
         planes[i, 0, 0, 0] = (i % 11) / 10.0
+        if split_marker_col is not None:
+            planes[i, 0, 1, split_marker_col] = 1.0
     if planes_nan_row is not None:
         planes[planes_nan_row, 0, 0, 0] = np.nan
     planes.tofile(split_dir / "planes.bin")
@@ -615,7 +618,14 @@ def test_trainer_gate_accepts_validated_data(tmp_path):
         "label_semantics": {"role": "policy_tactics", "wdl_supervised": False},
     }
     tr = make_split(tmp_path / "train", 2, outcomes=[255, 255], metadata=meta)
-    va = make_split(tmp_path / "val", 2, outcomes=[255, 255], metadata=meta)
+    va = make_split(
+        tmp_path / "val",
+        2,
+        outcomes=[255, 255],
+        gids=[2000, 2001],
+        metadata=meta,
+        split_marker_col=1,
+    )
     report = validate_split(tr, scan_planes="full", compute_hashes=True)
     report_val = validate_split(va, scan_planes="full", compute_hashes=True)
     write_receipt(tmp_path, {"train": report, "val": report_val}, overall="pass")

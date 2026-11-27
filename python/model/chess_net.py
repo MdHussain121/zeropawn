@@ -12,6 +12,7 @@ Contract Specifications:
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any
 
 import torch
@@ -84,6 +85,7 @@ class ChessNet(nn.Module):
         self.se_reduction = se_reduction
         self.policy_head_type = policy_head_type
         self.value_hidden_dim = value_hidden_dim
+        self._predict_lock = threading.RLock()
 
         # 1. Conv Stem
         self.stem_conv = nn.Conv2d(in_channels, num_filters, kernel_size=3, padding=1, bias=False)
@@ -117,6 +119,17 @@ class ChessNet(nn.Module):
         self.moves_left_bn = nn.BatchNorm2d(8)
         self.moves_left_fc1 = nn.Linear(8 * 8 * 8, 128)
         self.moves_left_fc2 = nn.Linear(128, 1)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Exclude unpicklable _predict_lock during pickle / copy.deepcopy."""
+        state = self.__dict__.copy()
+        state.pop("_predict_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore state and re-create a fresh _predict_lock after unpickling / deepcopy."""
+        self.__dict__.update(state)
+        self._predict_lock = threading.RLock()
 
     def _forward_impl(
         self,
@@ -249,15 +262,17 @@ class ChessNet(nn.Module):
         in eval mode so BatchNorm running statistics are not corrupted
         by evaluation passes.
         """
-        was_training = self.training
-        try:
-            self.eval()
-            with torch.no_grad():
-                _, wdl_logits = self.forward(x)
-                return self.wdl_logits_to_value(wdl_logits)
-        finally:
-            if was_training:
-                self.train()
+        with self._predict_lock:
+            was_training = self.training
+            try:
+                if was_training:
+                    self.eval()
+                with torch.no_grad():
+                    _, wdl_logits = self.forward(x)
+                    return self.wdl_logits_to_value(wdl_logits)
+            finally:
+                if was_training:
+                    self.train()
 
     def load_state_dict_weights(
         self,
@@ -422,6 +437,13 @@ def load_state_dict_weights(
             f"but target model has value_hidden_dim={model.value_hidden_dim}."
         )
 
+    arch_num_actions = state_dict.get("arch_num_actions", state_dict.get("num_actions"))
+    if arch_num_actions is not None and int(arch_num_actions) != model.num_actions:
+        raise ValueError(
+            f"Architecture mismatch: checkpoint metadata specifies num_actions={arch_num_actions}, "
+            f"but target model has num_actions={model.num_actions}."
+        )
+
     # 5. Shape/structure inference validation from weights tensors
     block_indices = [
         int(k.split(".")[1])
@@ -461,6 +483,40 @@ def load_state_dict_weights(
             f"Architecture mismatch: weights use 'linear' policy head, "
             f"but target model has policy_head_type={model.policy_head_type!r}."
         )
+
+    policy_conv2_w = weights.get("policy_conv2.weight")
+    if policy_conv2_w is not None and hasattr(policy_conv2_w, "shape") and len(policy_conv2_w.shape) == 4:
+        inferred_actions = int(policy_conv2_w.shape[0]) * 64
+        if inferred_actions != model.num_actions:
+            raise ValueError(
+                f"Architecture mismatch: weights specify policy_conv2 with {inferred_actions} actions, "
+                f"but target model has num_actions={model.num_actions}."
+            )
+    policy_conv2_b = weights.get("policy_conv2.bias")
+    if policy_conv2_b is not None and hasattr(policy_conv2_b, "shape") and len(policy_conv2_b.shape) == 1:
+        inferred_actions = int(policy_conv2_b.shape[0]) * 64
+        if inferred_actions != model.num_actions:
+            raise ValueError(
+                f"Architecture mismatch: weights specify policy_conv2 bias with {inferred_actions} actions, "
+                f"but target model has num_actions={model.num_actions}."
+            )
+
+    policy_fc_w = weights.get("policy_fc.weight")
+    if policy_fc_w is not None and hasattr(policy_fc_w, "shape") and len(policy_fc_w.shape) == 2:
+        inferred_actions = int(policy_fc_w.shape[0])
+        if inferred_actions != model.num_actions:
+            raise ValueError(
+                f"Architecture mismatch: weights specify policy_fc with {inferred_actions} actions, "
+                f"but target model has num_actions={model.num_actions}."
+            )
+    policy_fc_b = weights.get("policy_fc.bias")
+    if policy_fc_b is not None and hasattr(policy_fc_b, "shape") and len(policy_fc_b.shape) == 1:
+        inferred_actions = int(policy_fc_b.shape[0])
+        if inferred_actions != model.num_actions:
+            raise ValueError(
+                f"Architecture mismatch: weights specify policy_fc bias with {inferred_actions} actions, "
+                f"but target model has num_actions={model.num_actions}."
+            )
 
     value_fc1_w = weights.get("value_fc1.weight")
     if value_fc1_w is not None and hasattr(value_fc1_w, "shape") and len(value_fc1_w.shape) == 2:

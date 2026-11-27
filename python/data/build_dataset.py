@@ -7,8 +7,8 @@ Stores per position:
 - game id hash uint64
 - ply number int16
 
-Splits train/val deterministically by game ID hash (98% / 2%).
-Deduplicates validation positions against training positions and reports stats.
+Splits train/val/test deterministically by game ID hash (97% / 2% / 1%).
+Deduplicates validation and test positions against earlier splits and reports stats.
 """
 
 from __future__ import annotations
@@ -103,6 +103,8 @@ OUTCOME_UNAVAILABLE: int = (
     255  # Sentinel for unlabelled/tactical positions with masked value target
 )
 VALID_OUTCOMES: tuple[int, ...] = (0, 1, 2, OUTCOME_UNAVAILABLE)
+DEFAULT_VAL_RATIO: float = 0.02
+DEFAULT_TEST_RATIO: float = 0.01
 
 
 class PositionData:
@@ -442,11 +444,11 @@ def build_binary_dataset(
     chunk_size: int = 5_000,
     force: bool = False,
 ) -> tuple[int, int, int]:
-    """Parse PGN, split 98/2 by game hash, deduplicate val positions, and save.
+    """Parse PGN, split 97/2/1 by game hash, deduplicate val/test positions, and save.
 
     Uses a streaming bounded-chunk pipeline to keep memory strictly bounded
     regardless of input PGN size. Writes partial files (.part) and atomically
-    promotes them only after verification.
+    promotes them only after all splits are written.
     """
     import shutil
 
@@ -616,42 +618,6 @@ def build_binary_dataset(
                 )
                 train_chunk.clear()
 
-        # Atomically rename train part files to final .bin files
-        for key, part_p in train_part_paths.items():
-            final_p = train_dir / f"{key}.bin"
-            if part_p.exists():
-                part_p.replace(final_p)
-
-        # Write train metadata.json
-        train_metadata = {
-            "split": "train",
-            "num_samples": n_train,
-            "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
-            "dtype_planes": "float32",
-            "dtype_moves": "int16",
-            "dtype_outcomes": "uint8",
-            "dtype_game_ids": "uint64",
-            "dtype_plies": "int16",
-            "dtype_stm": "uint8 (1 = white to move, 0 = black)",
-            "schema_version": SCHEMA_VERSION,
-            "role": "games_wdl",
-            "label_semantics": {
-                "role": "games_wdl",
-                "outcome_encoding": "mover perspective: 0=win, 1=draw, 2=loss, 255=masked",
-                "wdl_supervised": True,
-            },
-            "split_rule": (
-                "hash_game_id(game_id) % 100: <2 -> val, 2..<3 -> test (independent "
-                "held-out set, audit SLQ-09), else train"
-            ),
-            "game_identity_rule": (
-                "sha256 game identity: Site URL last segment when present, else "
-                "Date_White_Black + sha256(mainline UCI) digest (audit F-03)"
-            ),
-        }
-        with open(train_dir / "metadata.json", "w", encoding="utf-8") as f:
-            json.dump(train_metadata, f, indent=2)
-
         # Deduplicate validation positions against training positions by the
         # exact serialized state identity, AND within-val deduplicate (DI-29).
         final_val_positions: list[PositionData] = []
@@ -689,15 +655,10 @@ def build_binary_dataset(
         n_test_final = len(final_test_positions)
         test_removed_count = test_removed_cross + test_removed_within
 
-        def _write_candidate_split(
+        def _write_candidate_split_parts(
             split_dir: Path,
-            split_name: str,
             positions: list[PositionData],
-            candidate_count: int,
-            dedup_removed: int,
-            dedup_removed_cross: int = 0,
-            dedup_removed_within: int = 0,
-        ) -> None:
+        ) -> dict[str, Path]:
             part_paths = _part_paths(split_dir)
             with (
                 open(part_paths["planes"], "wb") as fp,
@@ -720,14 +681,20 @@ def build_binary_dataset(
                         f_masks=fk,
                         f_stm=fs,
                     )
-            for key, part_p in part_paths.items():
-                final_p = split_dir / f"{key}.bin"
-                if part_p.exists():
-                    part_p.replace(final_p)
+            return part_paths
 
-            metadata = {
+        def _write_split_metadata(
+            split_dir: Path,
+            split_name: str,
+            num_samples: int,
+            candidate_count: int | None = None,
+            dedup_removed: int | None = None,
+            dedup_removed_cross: int = 0,
+            dedup_removed_within: int = 0,
+        ) -> None:
+            metadata: dict[str, Any] = {
                 "split": split_name,
-                "num_samples": len(positions),
+                "num_samples": num_samples,
                 "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
                 "dtype_planes": "float32",
                 "dtype_moves": "int16",
@@ -750,33 +717,49 @@ def build_binary_dataset(
                     "sha256 game identity: Site URL last segment when present, else "
                     "Date_White_Black + sha256(mainline UCI) digest (audit F-03)"
                 ),
-                "candidate_positions": candidate_count,
-                "dedup_removed_positions": dedup_removed,
-                "dedup_removed_cross": dedup_removed_cross,
-                "dedup_removed_within": dedup_removed_within,
-                "dedup_rule": (
+            }
+            if candidate_count is not None:
+                metadata["candidate_positions"] = candidate_count
+                metadata["dedup_removed_positions"] = dedup_removed
+                metadata["dedup_removed_cross"] = dedup_removed_cross
+                metadata["dedup_removed_within"] = dedup_removed_within
+                metadata["dedup_rule"] = (
                     "positions whose exact serialized-state identity (MD5 of encoded "
                     "planes) occurs in an earlier split or earlier within the split are dropped (DI-29/DI-32)"
-                ),
-            }
+                )
             with open(split_dir / "metadata.json", "w", encoding="utf-8") as f:
                 json.dump(metadata, f, indent=2)
 
-        _write_candidate_split(
+        val_part_paths = _write_candidate_split_parts(val_dir, final_val_positions)
+        test_part_paths = _write_candidate_split_parts(test_dir, final_test_positions)
+
+        # Stage all splits' .part files before atomically promoting any split to .bin
+        for split_dir, part_paths in (
+            (train_dir, train_part_paths),
+            (val_dir, val_part_paths),
+            (test_dir, test_part_paths),
+        ):
+            for key, part_p in part_paths.items():
+                final_p = split_dir / f"{key}.bin"
+                if part_p.exists():
+                    part_p.replace(final_p)
+
+        _write_split_metadata(train_dir, "train", n_train)
+        _write_split_metadata(
             val_dir,
             "val",
-            final_val_positions,
-            len(candidate_val_positions),
-            removed_count,
+            n_val_final,
+            candidate_count=len(candidate_val_positions),
+            dedup_removed=removed_count,
             dedup_removed_cross=val_removed_cross,
             dedup_removed_within=val_removed_within,
         )
-        _write_candidate_split(
+        _write_split_metadata(
             test_dir,
             "test",
-            final_test_positions,
-            len(candidate_test_positions),
-            test_removed_count,
+            n_test_final,
+            candidate_count=len(candidate_test_positions),
+            dedup_removed=test_removed_count,
             dedup_removed_cross=test_removed_cross,
             dedup_removed_within=test_removed_within,
         )

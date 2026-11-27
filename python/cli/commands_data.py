@@ -295,6 +295,15 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "--inputs", "-i", nargs="+", required=True, help="Input dataset directories to concatenate"
     )
     p_mrg.add_argument("--output", "-o", required=True, help="Output destination dataset directory")
+    p_mrg.add_argument(
+        "--force",
+        "--yes",
+        "-y",
+        dest="force",
+        action="store_true",
+        default=False,
+        help="Overwrite output directory if it already exists and is non-empty.",
+    )
     p_mrg.set_defaults(func=run_data_merge)
 
     # 14. Split Dataset
@@ -1288,6 +1297,17 @@ def run_data_merge(args: argparse.Namespace) -> int:
     if not out_dir.is_absolute():
         out_dir = REPO_ROOT / args.output
 
+    force = bool(getattr(args, "force", False) or getattr(args, "yes", False))
+    if out_dir.exists() and not out_dir.is_dir():
+        console.print(f"[bold red]Output target exists and is not a directory: {out_dir}[/bold red]")
+        return 1
+    if out_dir.exists() and any(out_dir.iterdir()) and not force:
+        console.print(
+            f"[bold red]Refusing to overwrite existing non-empty directory {out_dir}.[/bold red] "
+            "Re-run with [yellow]--force[/yellow] (or [yellow]--yes[/yellow]) to replace it."
+        )
+        return 1
+
     input_dirs = [Path(p) if Path(p).is_absolute() else (REPO_ROOT / p) for p in args.inputs]
     for p in input_dirs:
         if not p.is_dir():
@@ -1296,6 +1316,7 @@ def run_data_merge(args: argparse.Namespace) -> int:
 
     console.print(f"[bold cyan]Merging {len(input_dirs)} datasets into {out_dir}...[/bold cyan]")
     from python.cli.commands_finetune import merge_datasets
+    from python.data.dataset_contract import DatasetContractError
 
     selection = []
     for d in input_dirs:
@@ -1320,7 +1341,11 @@ def run_data_merge(args: argparse.Namespace) -> int:
             }
         )
 
-    merge_datasets(selection, out_dir)
+    try:
+        merge_datasets(selection, out_dir, force=force)
+    except (DatasetContractError, FileNotFoundError, FileExistsError, ValueError) as exc:
+        console.print(f"[bold red]Dataset merge failed: {exc}[/bold red]")
+        return 1
     console.print(f"[bold green]Successfully merged datasets into {out_dir}![/bold green]")
     return 0
 

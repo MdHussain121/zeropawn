@@ -143,11 +143,12 @@ def test_synthetic_end_to_end_pipeline(tmp_path):
             '[Event "Test 2"]\n[White "Player3"]\n[Black "Player4"]\n[Result "0-1"]\n\n'
             "1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Nf3 Be7 5. Bg5 O-O 6. e3 Nbd7 7. Rc1 c6 8. Bd3 dxc4 9. Bxc4 Nd5 10. Bxe7 Qxe7 0-1\n\n"
             '[Event "Test 3"]\n[White "Player5"]\n[Black "Player6"]\n[Result "1/2-1/2"]\n\n'
-            "1. Nf3 Nf6 2. g3 g6 3. Bg2 Bg7 4. O-O O-O 5. d3 d6 6. e3 e5 7. Nc3 Nc6 8. h3 h6 9. Be3 Be6 10. Qd2 Qd7 1/2-1/2\n"
+            "1. Nf3 Nf6 2. g3 g6 3. Bg2 Bg7 4. O-O O-O 5. d3 d6 6. e4 e5 7. Nc3 Nc6 8. h3 h6 9. Be3 Be6 10. Qd2 Qd7 1/2-1/2\n"
         )
 
     # 2. Convert to binary dataset via the production helpers, placing games
-    #    deterministically so train/val are both non-empty.
+    #    deterministically so train/val are both non-empty and share no states
+    #    (skip ply-0 starting position which is identical across all games).
     train_positions = []
     val_positions = []
     game_no = 0
@@ -158,9 +159,9 @@ def test_synthetic_end_to_end_pipeline(tmp_path):
                 break
             gid, split, pos_list = process_pgn_game(game)
             if game_no == 0:
-                train_positions.extend(pos_list)
+                train_positions.extend(pos_list[1:])
             else:
-                val_positions.extend(pos_list)
+                val_positions.extend(pos_list[1:])
             game_no += 1
 
     assert train_positions and val_positions

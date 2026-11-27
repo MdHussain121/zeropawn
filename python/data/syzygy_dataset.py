@@ -463,13 +463,21 @@ class SyzygySupervisionGenerator:
         output_dir: Union[str, Path],
         positions: Optional[List[chess.Board]] = None,
         synthetic_count: int = 500,
-        val_ratio: float = 0.1,
+        val_ratio: float = 0.02,
+        test_ratio: float = 0.01,
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Build binary memmap dataset with Syzygy supervision."""
+        if val_ratio < 0.0 or test_ratio < 0.0 or (val_ratio + test_ratio) >= 1.0:
+            raise ValueError(
+                f"Invalid split ratios val_ratio={val_ratio}, test_ratio={test_ratio}; "
+                "must be >= 0.0 and sum to < 1.0"
+            )
+
         output_dir = Path(output_dir)
         train_dir = output_dir / "train"
         val_dir = output_dir / "val"
+        test_dir = output_dir / "test"
         train_dir.mkdir(parents=True, exist_ok=True)
         val_dir.mkdir(parents=True, exist_ok=True)
 
@@ -485,20 +493,31 @@ class SyzygySupervisionGenerator:
         if not samples:
             raise RuntimeError("No valid Syzygy training samples could be generated.")
 
-        # Split train and validation
+        # Split train, validation, and test
         rng = random.Random(seed)
         rng.shuffle(samples)
-        num_val = max(1, int(len(samples) * val_ratio))
+        num_val = max(1, int(len(samples) * val_ratio)) if val_ratio > 0.0 and len(samples) > 1 else 0
+        remaining = len(samples) - num_val
+        num_test = (
+            max(1, int(len(samples) * test_ratio))
+            if test_ratio > 0.0 and remaining > 1
+            else 0
+        )
         val_samples = samples[:num_val]
-        train_samples = samples[num_val:]
+        test_samples = samples[num_val : num_val + num_test]
+        train_samples = samples[num_val + num_test :]
 
         self._write_split(train_dir, train_samples, "train")
         self._write_split(val_dir, val_samples, "val")
+        if test_samples:
+            test_dir.mkdir(parents=True, exist_ok=True)
+            self._write_split(test_dir, test_samples, "test")
 
         summary = {
             "total_samples": len(samples),
             "train_samples": len(train_samples),
             "val_samples": len(val_samples),
+            "test_samples": len(test_samples),
             "output_dir": str(output_dir),
             "wins": sum(1 for s in samples if s.outcome_class == 0),
             "cursed_wins": sum(1 for s in samples if s.outcome_class == 1),
@@ -513,7 +532,8 @@ class SyzygySupervisionGenerator:
             from python.data.dataset_validation import file_identity
 
             outputs: Dict[str, Any] = {}
-            for split_name in ("train", "val"):
+            split_names = ("train", "val", "test") if test_samples else ("train", "val")
+            for split_name in split_names:
                 s_dir = output_dir / split_name
                 outputs[split_name] = {}
                 for f_name in (
@@ -540,6 +560,7 @@ class SyzygySupervisionGenerator:
                 },
                 config={
                     "val_ratio": val_ratio,
+                    "test_ratio": test_ratio,
                     "seed": seed,
                     "synthetic_count": synthetic_count,
                 },
@@ -553,7 +574,8 @@ class SyzygySupervisionGenerator:
             )
             rec.write(output_dir)
         except Exception as e:
-            logger.debug("Could not write build_record.json: %s", e)
+            logger.error("Failed to write build_record.json for Syzygy dataset: %s", e)
+            raise
 
         logger.info("Built endgame Syzygy dataset: %s", summary)
         return summary
@@ -571,7 +593,38 @@ class SyzygySupervisionGenerator:
         plies_path = split_dir / "plies.bin"
         val_targets_path = split_dir / "value_targets.bin"
         policy_targets_path = split_dir / "policy_targets.bin"
+        stm_path = split_dir / "stm.bin"
         meta_path = split_dir / "metadata.json"
+
+        if num == 0:
+            for p in (
+                planes_path,
+                moves_path,
+                outcomes_path,
+                game_ids_path,
+                plies_path,
+                val_targets_path,
+                policy_targets_path,
+                stm_path,
+            ):
+                with open(p, "wb"):
+                    pass
+            metadata = {
+                "num_samples": 0,
+                "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
+                "split": split_name,
+                "kind": "syzygy_endgame",
+                "schema_version": SCHEMA_VERSION,
+                "has_dtz": False,
+                "label_semantics": {
+                    "role": "endgame_syzygy",
+                    "value_targets": "3-class FIDE rule-50 (0=W, 1=D [incl. cursed/blessed], 2=L)",
+                    "outcomes": "5-class raw syzygy (0=W, 1=CW, 2=D, 3=BL, 4=L)",
+                },
+            }
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(metadata, f, indent=2)
+            return
 
         planes_mm = np.memmap(
             planes_path,
@@ -595,35 +648,58 @@ class SyzygySupervisionGenerator:
             dtz_targets_path = split_dir / "dtz_targets.bin"
             dtz_mm = np.memmap(dtz_targets_path, dtype=np.float32, mode="w+", shape=(num,))
 
-        stm_path = split_dir / "stm.bin"
         stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="w+", shape=(num,))
 
-        for i, s in enumerate(samples):
-            planes_mm[i] = s.planes
-            moves_mm[i] = np.int16(s.best_move_idx)
-            outcomes_mm[i] = np.uint8(s.outcome_class)
-            game_ids_mm[i] = np.uint64(s.game_id)
-            plies_mm[i] = np.int16(s.ply)
-            val_targets_mm[i] = s.wdl_target
-            policy_targets_mm[i] = (
-                s.optimal_policy_target
-                if s.optimal_policy_target is not None
-                else np.zeros(NUM_ACTIONS, dtype=np.float32)
-            )
-            stm_mm[i] = np.uint8(1 if s.fen.split(' ')[1] == 'w' else 0)
-            if dtz_mm is not None:
-                dtz_mm[i] = np.float32(s.dtz_target) if s.dtz_target is not None else np.nan
-
-        planes_mm.flush()
-        moves_mm.flush()
-        outcomes_mm.flush()
-        game_ids_mm.flush()
-        plies_mm.flush()
-        val_targets_mm.flush()
-        policy_targets_mm.flush()
-        stm_mm.flush()
+        memmaps = [
+            planes_mm,
+            moves_mm,
+            outcomes_mm,
+            game_ids_mm,
+            plies_mm,
+            val_targets_mm,
+            policy_targets_mm,
+            stm_mm,
+        ]
         if dtz_mm is not None:
-            dtz_mm.flush()
+            memmaps.append(dtz_mm)
+
+        try:
+            for i, s in enumerate(samples):
+                planes_mm[i] = s.planes
+                moves_mm[i] = np.int16(s.best_move_idx)
+                outcomes_mm[i] = np.uint8(s.outcome_class)
+                game_ids_mm[i] = np.uint64(s.game_id)
+                plies_mm[i] = np.int16(s.ply)
+                val_targets_mm[i] = s.wdl_target
+                policy_targets_mm[i] = (
+                    s.optimal_policy_target
+                    if s.optimal_policy_target is not None
+                    else np.zeros(NUM_ACTIONS, dtype=np.float32)
+                )
+                stm_mm[i] = np.uint8(1 if s.fen.split(' ')[1] == 'w' else 0)
+                if dtz_mm is not None:
+                    dtz_mm[i] = np.float32(s.dtz_target) if s.dtz_target is not None else np.nan
+
+            for mm in memmaps:
+                mm.flush()
+        finally:
+            for mm in memmaps:
+                try:
+                    mm._mmap.close()
+                except (AttributeError, ValueError, OSError):
+                    pass
+            memmaps.clear()
+            del (
+                planes_mm,
+                moves_mm,
+                outcomes_mm,
+                game_ids_mm,
+                plies_mm,
+                val_targets_mm,
+                policy_targets_mm,
+                stm_mm,
+                dtz_mm,
+            )
 
         metadata = {
             "num_samples": num,

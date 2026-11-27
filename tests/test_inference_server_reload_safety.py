@@ -93,6 +93,7 @@ def _predict(server, batch: int = 4):
 
 
 def test_only_one_weights_lock_is_ever_allocated(tmp_path, monkeypatch):
+    import inspect
     import python.selfplay.inference_server as ismod
 
     created = []
@@ -100,7 +101,9 @@ def test_only_one_weights_lock_is_ever_allocated(tmp_path, monkeypatch):
 
     def counting_rlock():
         lock = real_rlock()
-        created.append(lock)
+        caller_file = inspect.stack()[1].filename
+        if caller_file.endswith("inference_server.py"):
+            created.append(lock)
         return lock
 
     monkeypatch.setattr(ismod.threading, "RLock", counting_rlock)

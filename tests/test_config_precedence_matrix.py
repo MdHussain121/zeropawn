@@ -28,6 +28,7 @@ training component; an MCTS batch size ONLY its search component).
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -648,7 +649,8 @@ class TestLatentCollisionRegressions:
         seen = _capture_handler(monkeypatch, "python.cli.commands_train", "run_supervised_training")
         rc, _ = _run_main(monkeypatch, ["supervised"])
         assert rc == 0
-        assert seen["args"].workers == 2
+        expected_workers = 0 if sys.platform == "win32" else 2
+        assert seen["args"].workers == expected_workers
 
     def test_eval_workers_env_still_reaches_match(self, clean_env, tmp_path, monkeypatch):
         """Positive control: eval.workers still reaches its own workflow."""

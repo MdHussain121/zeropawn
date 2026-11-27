@@ -206,8 +206,11 @@ def classify_game_record(record: dict) -> str:
         return "capped"
     if res not in _GENUINE_RESULT_STRINGS:
         return "uncounted"
-    if outcome_class == "capped" or term_reason == "max_plies_cap":
-        # e.g. cap_policy="draw" produced a "1/2-1/2" board string for a cap.
+    if outcome_class in ("capped", "inconclusive") or term_reason in (
+        "max_plies_cap",
+        "fifty_move_countdown",
+    ):
+        # e.g. cap_policy="draw" produced a "1/2-1/2" board string for a cap/countdown.
         return "capped"
     if res == "1/2-1/2":
         return "genuine_draw"
@@ -976,9 +979,9 @@ class MatchRunner:
                 )
             elif game.half_move_clock() >= 60:
                 return _finish(
-                    "1/2-1/2",
+                    "inconclusive",
                     reason="fifty_move_countdown",
-                    outcome_class="genuine_draw",
+                    outcome_class="inconclusive",
                 )
 
             # NOTE: ChessGame.side_to_move() returns bool (True = White to move).
@@ -1361,11 +1364,11 @@ class MatchRunner:
         effective_games = engine_wins + engine_draws + engine_losses
 
         completed_total = len(games)
-        denominator = completed_total if interrupted else total_games
         primary_score = (
             (engine_wins + 0.5 * engine_draws) / effective_games if effective_games > 0 else 0.0
         )
-        draw_rate = engine_draws / effective_games if effective_games > 0 else 0.0
+        draw_rate = engine_draws / completed_total if completed_total > 0 else 0.0
+        effective_draw_rate = engine_draws / effective_games if effective_games > 0 else 0.0
         capped_rate = capped_games / completed_total if completed_total > 0 else 0.0
 
         primary_elo_res = elo_confidence_interval(
@@ -1437,8 +1440,13 @@ class MatchRunner:
 
         pgn_saved: Optional[str] = str(pgn_path) if (pgn_path is not None and games) else None
 
+        elo_ci_lower = primary_elo_res["lo"]
+        elo_ci_upper = primary_elo_res["hi"]
+        promotion_eligible = elo_ci_lower is not None and elo_ci_lower > 0.0
+
         return {
-            "total_games": denominator if interrupted else total_games,
+            "total_games": completed_total,
+            "requested_games": total_games,
             "completed_games": completed_total,
             "effective_games": effective_games,
             "engine_wins": engine_wins,
@@ -1450,13 +1458,17 @@ class MatchRunner:
             "engine_score": primary_score,
             "primary_score": primary_score,
             "draw_rate": draw_rate,
+            "effective_draw_rate": effective_draw_rate,
             "capped_rate": capped_rate,
             "primary_elo": primary_elo_res,
             "elo_diff": primary_elo_res["elo_diff"],
-            "elo_lo": primary_elo_res["lo"],
-            "elo_hi": primary_elo_res["hi"],
-            "elo_ci": (primary_elo_res["lo"], primary_elo_res["hi"]),
-            "elo_ci_95": (primary_elo_res["lo"], primary_elo_res["hi"]),
+            "elo_lo": elo_ci_lower,
+            "elo_hi": elo_ci_upper,
+            "elo_ci_lower": elo_ci_lower,
+            "elo_ci_upper": elo_ci_upper,
+            "elo_ci": (elo_ci_lower, elo_ci_upper),
+            "elo_ci_95": (elo_ci_lower, elo_ci_upper),
+            "promotion_eligible": promotion_eligible,
             "search_mode": self.search_mode,
             "seed": self.seed,
             "stockfish_elo": self.stockfish_elo,

@@ -95,7 +95,7 @@ def test_sprt_llr_closed_form_fixed_sigma():
             (1, 1, 1),
             (13, 0, 87),
         ]:
-            r = compute_sprt_llr(w, d, l, elo0=elo0, elo1=elo1)
+            r = compute_sprt_llr(w, d, l, elo0=elo0, elo1=elo1, variance="fixed")
             sum_centered = w * (1.0 - mu_bar) + d * (0.5 - mu_bar) + l * (0.0 - mu_bar)
             expected = 4.0 * (s1 - s0) * sum_centered
             assert abs(r["llr"] - expected) <= 1e-9, (elo0, elo1, w, d, l, r["llr"], expected)
@@ -106,8 +106,8 @@ def test_sprt_llr_fixed_variance_ignores_outcome_spread():
     score (sum(x_i - mu_bar) = n * (score - mu_bar)), NOT on the W/D/L spread —
     a (25, 50, 25) split and a (50, 0, 50) split (same score, same n) produce
     identical LLRs."""
-    a = compute_sprt_llr(25, 50, 25, elo0=0.0, elo1=30.0)
-    b = compute_sprt_llr(50, 0, 50, elo0=0.0, elo1=30.0)
+    a = compute_sprt_llr(25, 50, 25, elo0=0.0, elo1=30.0, variance="fixed")
+    b = compute_sprt_llr(50, 0, 50, elo0=0.0, elo1=30.0, variance="fixed")
     assert a["score"] == b["score"] == 0.5
     assert abs(a["llr"] - b["llr"]) <= 1e-9
 
