@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from python.cli.common import REPO_ROOT, resolve_device
+from python.constants import NUM_PLANES
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer
 from python.train.train_rl import RLTrainer
@@ -42,6 +43,7 @@ import numpy as np
 
 assert (not torch.cuda.is_available()) or (torch.cuda.device_count() == 0), "CUDA devices must not be visible when CUDA_VISIBLE_DEVICES=''"
 
+from python.constants import NUM_PLANES
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer
 from python.train.train_rl import RLTrainer
@@ -52,7 +54,7 @@ model.eval()
 
 # 2. Inference on CPU
 server = InferenceServer(model=model, device="cpu")
-planes = np.zeros((1, 19, 8, 8), dtype=np.float32)
+planes = np.zeros((1, NUM_PLANES, 8, 8), dtype=np.float32)
 planes[:, 0, :, :] = 1.0
 pol, wdl, ver = server.predict_batch(planes)
 assert pol.shape == (1, 4672)
@@ -101,7 +103,7 @@ def test_mode_b_gpu_train_gpu_infer():
     server = InferenceServer(model=model, device="cuda")
     trainer = RLTrainer(model=model, replay_buffer=mock.MagicMock(), device="cuda", base_lr=1e-3)
 
-    planes = np.zeros((2, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((2, NUM_PLANES, 8, 8), dtype=np.float32)
     planes[:, 0, :, :] = 1.0
     pol, wdl, ver = server.predict_batch(planes)
     assert pol.shape == (2, 4672)
@@ -129,7 +131,7 @@ def test_mode_c_cpu_search_gpu_infer():
 
     # Simulate CPU-based search threads generating positions
     for _ in range(5):
-        planes = np.zeros((1, 19, 8, 8), dtype=np.float32)
+        planes = np.zeros((1, NUM_PLANES, 8, 8), dtype=np.float32)
         pol, wdl, ver = server.predict_batch(planes)
         assert isinstance(pol, np.ndarray)
         assert isinstance(wdl, np.ndarray)
@@ -148,7 +150,7 @@ def test_mode_d_cpu_train_gpu_infer_cross_device():
 
     # Step trainer on CPU
     batch_dict = {
-        "planes": torch.zeros(2, 19, 8, 8, device="cpu"),
+        "planes": torch.zeros(2, NUM_PLANES, 8, 8, device="cpu"),
         "visits": torch.zeros(2, 4672, device="cpu"),
         "outcomes": torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], device="cpu"),
         "is_full_search": torch.tensor([True, True], device="cpu", dtype=torch.bool),
@@ -163,7 +165,7 @@ def test_mode_d_cpu_train_gpu_infer_cross_device():
     assert v_new == 1
 
     # Inference on GPU with updated weights
-    planes = np.zeros((1, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((1, NUM_PLANES, 8, 8), dtype=np.float32)
     pol, wdl, ver = server.predict_batch(planes)
     assert pol.shape == (1, 4672)
     assert ver == 1
@@ -184,7 +186,7 @@ def test_mode_e_gpu_train_cpu_infer_cross_device():
 
     # Step trainer on GPU
     batch_dict = {
-        "planes": torch.zeros(2, 19, 8, 8, device="cuda"),
+        "planes": torch.zeros(2, NUM_PLANES, 8, 8, device="cuda"),
         "visits": torch.zeros(2, 4672, device="cuda"),
         "outcomes": torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], device="cuda"),
         "is_full_search": torch.tensor([True, True], device="cuda", dtype=torch.bool),
@@ -199,7 +201,7 @@ def test_mode_e_gpu_train_cpu_infer_cross_device():
     assert v_new == 1
 
     # Inference on CPU with updated weights
-    planes = np.zeros((1, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((1, NUM_PLANES, 8, 8), dtype=np.float32)
     pol, wdl, ver = server.predict_batch(planes)
     assert pol.shape == (1, 4672)
     assert ver == 1

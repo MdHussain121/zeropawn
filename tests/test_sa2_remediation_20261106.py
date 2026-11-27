@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 
 from python.cli.commands_data import run_build_dataset
+from python.constants import NUM_PLANES, SCHEMA_VERSION
 from python.data.dataset_contract import (
     MASK_PACKED_BYTES,
     RECEIPT_NAME,
@@ -53,7 +54,7 @@ def make_split_with_masks(split_dir: Path, n: int, masks: np.ndarray | None) -> 
     exercised.
     """
     split_dir.mkdir(parents=True, exist_ok=True)
-    np.zeros((n, 19, 8, 8), dtype=np.float32).tofile(split_dir / "planes.bin")
+    np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32).tofile(split_dir / "planes.bin")
     np.asarray([10] * n, dtype=np.int16).tofile(split_dir / "moves.bin")
     np.asarray([0, 1, 2, 0] * (n // 4), dtype=np.uint8).tofile(split_dir / "outcomes.bin")
     np.asarray([1000 + i for i in range(n)], dtype=np.uint64).tofile(split_dir / "game_ids.bin")
@@ -64,7 +65,8 @@ def make_split_with_masks(split_dir: Path, n: int, masks: np.ndarray | None) -> 
     meta = {
         "split": split_dir.name,
         "num_samples": n,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": [NUM_PLANES, 8, 8],
+        "schema_version": SCHEMA_VERSION,
         "role": "games_wdl",
         "kind": "games",
         "dtype_masks": "uint8-bitpacked-4672",

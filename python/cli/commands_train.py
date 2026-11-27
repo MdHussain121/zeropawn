@@ -572,6 +572,58 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Stockfish evaluation nodes per move during periodic benchmarks (default: 1000)",
     )
     parser.add_argument(
+        "--stockfish-elo",
+        type=int,
+        default=1500,
+        help="UCI_Elo cap for Stockfish eval opponent (default: 1500; use --stockfish-full-strength to disable)",
+    )
+    parser.add_argument(
+        "--stockfish-full-strength",
+        action="store_true",
+        default=False,
+        help="Explicitly disable the UCI_Elo limit (legacy full-strength opponent).",
+    )
+    parser.add_argument(
+        "--eval-sims",
+        type=int,
+        default=None,
+        help="MCTS simulations per move during match evaluation (default: 400)",
+    )
+    parser.add_argument(
+        "--promotion-sprt-max-games",
+        type=int,
+        default=0,
+        help=(
+            "Bounded SPRT games required before promotion (0 = threshold gate only). "
+            "When >0, promotion additionally requires an ACCEPT_H1 decision vs "
+            "best_eval.pt (or the warm start) at H0=0/H1=+30."
+        ),
+    )
+    parser.add_argument(
+        "--allow-unverified-promotion",
+        action="store_true",
+        default=False,
+        help="Allow provisional promotion when SPRT is disabled (not statistically validated).",
+    )
+    parser.add_argument(
+        "--base-lr",
+        type=float,
+        default=0.0005,
+        help="RL base learning rate (default: 0.0005)",
+    )
+    parser.add_argument(
+        "--min-lr",
+        type=float,
+        default=1e-5,
+        help="RL minimum learning rate (default: 1e-5)",
+    )
+    parser.add_argument(
+        "--tactical-mix",
+        type=float,
+        default=0.12,
+        help="Fraction of every batch reserved for tactical samples (default: 0.12)",
+    )
+    parser.add_argument(
         "--policy-target-temp",
         type=float,
         default=0.5,
@@ -1663,6 +1715,20 @@ def run_training(args: argparse.Namespace) -> int:
                 openings_path=openings_path,
                 stockfish_path=sf_path,
                 stockfish_nodes=getattr(args, "stockfish_nodes", 1000),
+                stockfish_elo=(
+                    None
+                    if getattr(args, "stockfish_full_strength", False)
+                    else getattr(args, "stockfish_elo", 1500)
+                ),
+                eval_sims=getattr(args, "eval_sims", None),
+                promotion_sprt_max_games=getattr(args, "promotion_sprt_max_games", 0),
+                allow_unverified_promotion=bool(
+                    getattr(args, "allow_unverified_promotion", False)
+                ),
+                base_lr=getattr(args, "base_lr", 0.0005),
+                min_lr=getattr(args, "min_lr", 1e-5),
+                tactical_mix=getattr(args, "tactical_mix", 0.12),
+                max_steps=getattr(args, "max_steps", None),
                 is_verify_mode=True,
                 skip_baseline_eval=getattr(args, "skip_baseline_eval", False),
                 tablebase_path=tablebase_path,
@@ -1716,6 +1782,20 @@ def run_training(args: argparse.Namespace) -> int:
                 openings_path=openings_path,
                 stockfish_path=sf_path,
                 stockfish_nodes=getattr(args, "stockfish_nodes", 1000),
+                stockfish_elo=(
+                    None
+                    if getattr(args, "stockfish_full_strength", False)
+                    else getattr(args, "stockfish_elo", 1500)
+                ),
+                eval_sims=getattr(args, "eval_sims", None),
+                promotion_sprt_max_games=getattr(args, "promotion_sprt_max_games", 0),
+                allow_unverified_promotion=bool(
+                    getattr(args, "allow_unverified_promotion", False)
+                ),
+                base_lr=getattr(args, "base_lr", 0.0005),
+                min_lr=getattr(args, "min_lr", 1e-5),
+                tactical_mix=getattr(args, "tactical_mix", 0.12),
+                max_steps=getattr(args, "max_steps", None),
                 is_verify_mode=False,
                 skip_baseline_eval=getattr(args, "skip_baseline_eval", False),
                 tablebase_path=tablebase_path,

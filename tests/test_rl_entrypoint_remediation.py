@@ -33,6 +33,7 @@ import torch
 
 import python  # noqa: F401
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.metrics import MetricsTracker
 from python.selfplay.replay_buffer import ReplayBuffer
@@ -68,10 +69,10 @@ def _one_hot(slot: int, num_actions: int = 4672) -> np.ndarray:
     return v
 
 
-def _record(n: int, game_id: int = 1, version: int = 1) -> SavedPosition:
+def _record(n: int, game_id: int = 1, version: int = 0) -> SavedPosition:
     v = np.zeros(4672, dtype=np.float32)
     v[n % 4672] = 1.0
-    planes = np.zeros((19, 8, 8), dtype=np.float32)
+    planes = np.zeros(PLANES_SHAPE, dtype=np.float32)
     planes[0, 0, 0] = float(n % 2)
     return SavedPosition(
         planes=planes,
@@ -121,7 +122,7 @@ def _write_ckpt(
             "param_groups": [{"lr": 0.01, "params": [0]}],
         }
     elif optimizer == "empty":
-        opt = {"state": {}, "param_groups": [{"lr": 0.01, "momentum": 0.9, "params": [0]}]}
+        opt = {"state": {}, "param_groups": [{"lr": 0.01, "params": [0]}]}
     else:
         opt = None
     # No num_blocks/num_filters header: the architecture gate in
@@ -661,7 +662,7 @@ def test_synthetic_end_to_end_pipeline(tmp_path):
     # 1. Two synthetic "games" produce mover-relative records.
     raw = [
         {
-            "planes": np.zeros((19, 8, 8), dtype=np.float32),
+            "planes": np.zeros(PLANES_SHAPE, dtype=np.float32),
             "visits": _one_hot(i),
             "is_white": i % 2 == 0,
             "is_full_search": True,
@@ -688,7 +689,7 @@ def test_synthetic_end_to_end_pipeline(tmp_path):
 
     # 3. Sampling + collation keep planes/visits/outcome/game_id aligned.
     batch, mix = restored.sample_batch_tensors(batch_size=8, step=0, device="cpu")
-    assert batch["planes"].shape == (8, 19, 8, 8)
+    assert batch["planes"].shape == (8, NUM_PLANES, 8, 8)
     assert batch["game_ids"].shape == (8,)
     assert set(int(g) for g in batch["game_ids"]) <= {1, 2}
     for row_outcome in batch["outcomes"].tolist():

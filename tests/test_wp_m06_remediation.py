@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 import torch
 
-from python.constants import NUM_ACTIONS, NUM_PLANES
+from python.constants import NUM_ACTIONS, NUM_PLANES, PLANES_SHAPE
 from python.selfplay.metrics import MetricsTracker
 from python.selfplay.replay_buffer import (
     GpuResidentReplayCache,
@@ -314,7 +314,7 @@ def test_zc198_pipelined_evaluate_planes_batch_resets_stale_arrival_time() -> No
 
     try:
         # Submit exactly 4 planes (1 complete batch)
-        dummy_planes = np.zeros((4, 19 * 64), dtype=np.float32)
+        dummy_planes = np.zeros((4, NUM_PLANES * 64), dtype=np.float32)
         policies, values = aggregator.evaluate_planes_batch(dummy_planes)
         assert policies.shape == (4, NUM_ACTIONS)
         assert values.shape == (4,)
@@ -333,12 +333,12 @@ def test_zc198_pipelined_evaluate_planes_batch_resets_stale_arrival_time() -> No
             # 4 items with t0
             for _ in range(4):
                 aggregator.pending.append(
-                    (np.zeros((19, 8, 8)), [None, None, None], threading.Event(), t0)
+                    (np.zeros(PLANES_SHAPE), [None, None, None], threading.Event(), t0)
                 )
             # 2 deferred items with t1
             for _ in range(2):
                 aggregator.pending.append(
-                    (np.zeros((19, 8, 8)), [None, None, None], threading.Event(), t1)
+                    (np.zeros(PLANES_SHAPE), [None, None, None], threading.Event(), t1)
                 )
             aggregator.first_arrival_time = t0
 
@@ -413,12 +413,12 @@ def test_zc200_deferred_requests_preserve_arrival_time() -> None:
             for i in range(4):
                 evt = threading.Event()
                 box = [None, None, None]
-                aggregator.pending.append((np.zeros((19, 8, 8)), box, evt, t_arr_1))
+                aggregator.pending.append((np.zeros(PLANES_SHAPE), box, evt, t_arr_1))
 
             # 1 deferred item that arrives later
             deferred_evt = threading.Event()
             deferred_box = [None, None, None]
-            aggregator.pending.append((np.zeros((19, 8, 8)), deferred_box, deferred_evt, t_arr_2))
+            aggregator.pending.append((np.zeros(PLANES_SHAPE), deferred_box, deferred_evt, t_arr_2))
 
             aggregator.first_arrival_time = t_arr_1
 

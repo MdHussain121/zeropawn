@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.model.checkpoint_registry import (
     compute_sha256,
     verify_checkpoint_identity,
@@ -45,7 +46,7 @@ def _positions(n: int, start: int = 0):
         visits[i % 4672] = 1.0
         out.append(
             SavedPosition(
-                planes=np.random.rand(19, 8, 8).astype(np.float32),
+                planes=np.random.rand(*PLANES_SHAPE).astype(np.float32),
                 visits=visits,
                 outcome=i % 3,
                 is_full_search=True,

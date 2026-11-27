@@ -143,7 +143,7 @@ def test_run_manifest_records_provenance_and_output_hashes(tmp_path: Path):
     assert manifest["status"] == "completed"
     # Resume identity: the exact baseline bytes this run started from.
     assert manifest["resume_checkpoint"]["sha256"] == compute_sha256(baseline)
-    assert manifest["resume_checkpoint"]["path"] == str(baseline.resolve())
+    assert Path(manifest["resume_checkpoint"]["path"]).resolve() == baseline.resolve()
     # Dataset identity bound via the validation receipt digest.
     assert manifest["dataset_identity"]["train"]["certified"] is True
     assert manifest["dataset_identity"]["train"]["receipt_files_digest"] is not None
@@ -199,7 +199,7 @@ def test_interrupted_run_leaves_running_manifest_and_resumes(tmp_path: Path, mon
     assert res["final_step"] > 0
     continued = read_run_manifest(out2)
     assert continued is not None
-    assert continued["resume_checkpoint"]["path"] == str((out / "best_opening_model.pt").resolve())
+    assert Path(continued["resume_checkpoint"]["path"]).resolve() == (out / "best_opening_model.pt").resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +557,7 @@ def test_default_resume_resolves_designated_baseline_fail_closed(tmp_path: Path)
     manifest = read_run_manifest(out)
     assert manifest["resume_checkpoint"]["registry_entry_id"] == "ckpt-t-designated"
     assert manifest["resume_checkpoint"]["registry_status"] == "verified"
-    assert manifest["resume_checkpoint"]["path"] == str(artifact.resolve())
+    assert Path(manifest["resume_checkpoint"]["path"]).resolve() == artifact.resolve()
 
     # Without any eligible designated artifact, the default refuses (fail-closed).
     _write_registry(tmp_path, [])

@@ -1,26 +1,27 @@
 import pytest
 import torch
-from python.model.chess_net import ChessNet
+from python.constants import NUM_PLANES
+from python.model.chess_net import ChessNet, SEBlock
 
 
 def test_chess_net_parameter_count():
-    model_10 = ChessNet(in_channels=19, num_filters=128, num_blocks=10, num_actions=4672)
+    model_10 = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=10, num_actions=4672)
     params_10 = model_10.count_parameters()
     print(f"Total parameters (10 blocks): {params_10:,}")
-    assert 5_000_000 <= params_10 <= 10_000_000, f"Param count {params_10} outside [5M, 10M]"
+    assert 3_000_000 <= params_10 <= 10_000_000, f"Param count {params_10} outside [3M, 10M]"
 
-    model_12 = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672)
+    model_12 = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672)
     params_12 = model_12.count_parameters()
     print(f"Total parameters (12 blocks): {params_12:,}")
-    assert 5_000_000 <= params_12 <= 10_000_000, f"Param count {params_12} outside [5M, 10M]"
+    assert 3_000_000 <= params_12 <= 10_000_000, f"Param count {params_12} outside [3M, 10M]"
 
 
 def test_chess_net_output_shapes():
-    model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672)
     model.eval()
 
     batch_size = 4
-    x = torch.randn(batch_size, 19, 8, 8)
+    x = torch.randn(batch_size, NUM_PLANES, 8, 8)
     with torch.no_grad():
         policy, wdl = model(x)
 
@@ -41,11 +42,13 @@ def test_chess_net_peak_vram_batch_256_bfloat16():
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
 
-    model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672)
     model = model.to(device=device, memory_format=torch.channels_last)
 
     batch_size = 256
-    x = torch.randn(batch_size, 19, 8, 8, device=device).to(memory_format=torch.channels_last)
+    x = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device).to(
+        memory_format=torch.channels_last
+    )
 
     # Perform forward + backward pass under bfloat16 autocast to measure peak training VRAM
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
@@ -76,10 +79,14 @@ def test_checkpoint_architecture_and_autodetection(tmp_path):
     from python.selfplay.inference_server import InferenceServer
 
     default_model = ChessNet()
+    assert default_model.in_channels == NUM_PLANES == 32
     assert default_model.num_blocks == 12
     assert default_model.num_filters == 128
-    assert default_model.count_parameters() == 8_624_931
-    assert sum(p.numel() for p in default_model.state_dict().values()) == 8_631_454
+    assert default_model.se_reduction == 8
+    assert default_model.policy_head_type == "conv73"
+    assert default_model.value_hidden_dim == 256
+    assert default_model.count_parameters() == 4_386_525
+    assert sum(p.numel() for p in default_model.state_dict().values()) == 4_393_289
 
     server = InferenceServer()
 
@@ -115,16 +122,16 @@ def test_checkpoint_architecture_and_autodetection(tmp_path):
         assert min(block_indices) == 0 and max(block_indices) == 11
 
         stem_weight = sd["stem_conv.weight"]
-        assert stem_weight.shape == (128, 19, 3, 3)
+        assert stem_weight.shape == (128, 32, 3, 3)
 
         total_sd_elements = sum(v.numel() for v in sd.values() if isinstance(v, torch.Tensor))
-        assert total_sd_elements == 8_631_454
+        assert total_sd_elements == 4_393_289
 
         auto_model = server._create_model_from_checkpoint(ckpt_path)
         assert auto_model.num_blocks == default_model.num_blocks == 12
         assert auto_model.num_filters == default_model.num_filters == 128
-        assert auto_model.count_parameters() == default_model.count_parameters() == 8_624_931
-        assert sum(p.numel() for p in auto_model.state_dict().values()) == 8_631_454
+        assert auto_model.count_parameters() == default_model.count_parameters() == 4_386_525
+        assert sum(p.numel() for p in auto_model.state_dict().values()) == 4_393_289
 
 
 def test_predict_value_preserves_train_mode_and_bn_stats():
@@ -133,13 +140,13 @@ def test_predict_value_preserves_train_mode_and_bn_stats():
     model.train()
 
     # Pre-populate running statistics
-    x_init = torch.randn(4, 19, 8, 8)
+    x_init = torch.randn(4, NUM_PLANES, 8, 8)
     _ = model(x_init)
     running_mean_before = model.stem_bn.running_mean.clone()
     running_var_before = model.stem_bn.running_var.clone()
 
     # Single-sample prediction while model is in training mode
-    x_test = torch.randn(1, 19, 8, 8)
+    x_test = torch.randn(1, NUM_PLANES, 8, 8)
     search_val = model.predict_value(x_test)
 
     # Invariants
@@ -211,7 +218,7 @@ def test_forward_fp16_policy_mask_no_nan():
     model.eval()
 
     batch_size = 2
-    x = torch.randn(batch_size, 19, 8, 8, dtype=torch.float16)
+    x = torch.randn(batch_size, NUM_PLANES, 8, 8, dtype=torch.float16)
 
     # Create legal move mask where first 5 actions are legal, others illegal
     legal_mask = torch.zeros(batch_size, 4672, dtype=torch.bool)
@@ -260,9 +267,9 @@ def test_validate_arch_in_channels():
     from python.model.chess_net import _validate_arch, load_state_dict_weights
     from python.train.train_supervised import _validate_arch as _validate_arch_sl
 
-    model = ChessNet(in_channels=19, num_blocks=4, num_filters=64)
+    model = ChessNet(in_channels=NUM_PLANES, num_blocks=4, num_filters=64)
     assert hasattr(model, "in_channels"), "ChessNet must expose in_channels attribute"
-    assert model.in_channels == 19
+    assert model.in_channels == 32
 
     sd = model.state_dict()
 
@@ -273,7 +280,7 @@ def test_validate_arch_in_channels():
         "num_filters": 64,
         "in_channels": 3,
     }
-    with pytest.raises(ValueError, match="Architecture mismatch.*in_channels=3.*19"):
+    with pytest.raises(ValueError, match="Architecture mismatch.*in_channels=3.*32"):
         load_state_dict_weights(model, ckpt_mismatch)
 
     with pytest.raises(ValueError, match="in_channels"):
@@ -282,11 +289,11 @@ def test_validate_arch_in_channels():
     with pytest.raises(RuntimeError, match="in_channels"):
         _validate_arch_sl(ckpt_mismatch, model, 4, 64, "dummy_path")
 
-    # 2. Weights stem_conv.weight in_channels mismatch (e.g. 3 channels instead of 19)
+    # 2. Weights stem_conv.weight in_channels mismatch (e.g. 3 channels instead of 32)
     sd_wrong_stem = {k: v.clone() for k, v in sd.items()}
     sd_wrong_stem["stem_conv.weight"] = torch.randn(64, 3, 3, 3)
 
-    with pytest.raises(ValueError, match="Architecture mismatch.*3 input channels.*19"):
+    with pytest.raises(ValueError, match="Architecture mismatch.*3 input channels.*32"):
         load_state_dict_weights(model, sd_wrong_stem)
 
     with pytest.raises(ValueError, match="input channels"):
@@ -315,3 +322,96 @@ def test_log_softmax_fp32_underflow():
     log_probs = log_softmax_fp32(logits_with_mask)
     assert log_probs.dtype == torch.float32
     assert torch.isfinite(log_probs[:, :32]).all(), "Unmasked log probabilities must be finite"
+
+
+def test_forward_with_aux_shapes_and_mask():
+    """forward_with_aux returns (policy_logits, wdl_logits, moves_left) and respects legal_mask."""
+    model = ChessNet(in_channels=NUM_PLANES, num_blocks=2, num_filters=32)
+    model.eval()
+
+    batch_size = 3
+    x = torch.randn(batch_size, NUM_PLANES, 8, 8)
+    legal_mask = torch.zeros(batch_size, 4672, dtype=torch.bool)
+    legal_mask[:, :10] = True
+
+    with torch.no_grad():
+        policy_aux, wdl_aux, moves_left = model.forward_with_aux(x, legal_mask=legal_mask)
+        policy_std, wdl_std = model.forward(x, legal_mask=legal_mask)
+
+    assert policy_aux.shape == (batch_size, 4672)
+    assert wdl_aux.shape == (batch_size, 3)
+    assert moves_left.shape == (batch_size, 1)
+    assert torch.allclose(policy_aux, policy_std)
+    assert torch.allclose(wdl_aux, wdl_std)
+    assert (policy_aux[:, 10:] <= -1e8).all()
+
+
+def test_conv73_se_block_and_arch_config():
+    """Verify conv73 policy head, SEBlock toggle, linear fallback, and get_arch_config/validation."""
+    from python.model.chess_net import load_state_dict_weights
+
+    model_conv73 = ChessNet(
+        in_channels=NUM_PLANES,
+        num_blocks=2,
+        num_filters=32,
+        se_reduction=8,
+        policy_head_type="conv73",
+        value_hidden_dim=256,
+    )
+    assert isinstance(model_conv73.blocks[0].se, SEBlock)
+    assert model_conv73.policy_conv2.weight.shape == (73, 32, 1, 1)
+    assert model_conv73.value_fc1.out_features == 256
+    assert model_conv73.get_arch_config() == {
+        "in_channels": NUM_PLANES,
+        "num_filters": 32,
+        "num_blocks": 2,
+        "num_actions": 4672,
+        "se_reduction": 8,
+        "policy_head_type": "conv73",
+        "value_hidden_dim": 256,
+    }
+
+    # Verify spatial mapping: (B, 73, 8, 8) -> permute(0, 2, 3, 1) -> from_sq * 73 + plane
+    with torch.no_grad():
+        model_conv73.eval()
+        x = torch.randn(1, NUM_PLANES, 8, 8)
+        out = torch.relu(model_conv73.stem_bn(model_conv73.stem_conv(x)))
+        for block in model_conv73.blocks:
+            out = block(out)
+        p_map = model_conv73.policy_conv2(
+            torch.relu(model_conv73.policy_bn1(model_conv73.policy_conv1(out)))
+        )
+        policy_logits, _ = model_conv73(x)
+        # Square (r=2, c=3) -> from_sq = 19, plane = 5 -> index = 19 * 73 + 5
+        assert torch.isclose(policy_logits[0, 19 * 73 + 5], p_map[0, 5, 2, 3])
+
+    # Backward-compatible linear policy head & disabled SE
+    model_linear = ChessNet(
+        in_channels=NUM_PLANES,
+        num_blocks=2,
+        num_filters=32,
+        se_reduction=0,
+        policy_head_type="linear",
+        value_hidden_dim=128,
+    )
+    assert model_linear.blocks[0].se is None
+    p_lin, v_lin, ml_lin = model_linear.forward_with_aux(x)
+    assert p_lin.shape == (1, 4672)
+    assert v_lin.shape == (1, 3)
+    assert ml_lin.shape == (1, 1)
+
+    # Architecture mismatch checks via load_state_dict_weights
+    with pytest.raises(ValueError, match="policy_head_type|conv73"):
+        load_state_dict_weights(model_linear, model_conv73.state_dict())
+
+    with pytest.raises(ValueError, match="se_reduction"):
+        load_state_dict_weights(
+            model_conv73,
+            {**model_conv73.get_arch_config(), "se_reduction": 4, "model": model_conv73.state_dict()},
+        )
+
+    with pytest.raises(ValueError, match="value_hidden_dim"):
+        load_state_dict_weights(
+            model_conv73,
+            {**model_conv73.get_arch_config(), "value_hidden_dim": 128, "model": model_conv73.state_dict()},
+        )

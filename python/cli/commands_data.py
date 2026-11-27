@@ -251,6 +251,12 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Fail-closed train/val leakage check (group IDs + encoded states).",
     )
     p_leak.add_argument(
+        "--dir",
+        type=str,
+        default=None,
+        help="Dataset parent directory containing train, val, and optional test splits.",
+    )
+    p_leak.add_argument(
         "--train-dir", type=str, default="data/dataset_training/train", help="Train split directory"
     )
     p_leak.add_argument(
@@ -1185,21 +1191,31 @@ def run_data_check_leakage(args: argparse.Namespace) -> int:
     """
     from python.data.dataset_validation import CheckStatus, check_split_integrity
 
-    train_dir = Path(args.train_dir)
-    val_dir = Path(args.val_dir)
-    if not train_dir.is_dir():
-        train_dir = REPO_ROOT / args.train_dir
-    if not val_dir.is_dir():
-        val_dir = REPO_ROOT / args.val_dir
-    test_dir: Optional[Path] = None
-    test_arg = getattr(args, "test_dir", None)
-    if test_arg:
-        test_dir = Path(test_arg)
-        if not test_dir.is_dir():
-            test_dir = REPO_ROOT / test_arg
-        if not test_dir.is_dir():
-            console.print(f"[bold red]Test directory not found: {test_dir}[/bold red]")
-            return 2
+    dir_arg = getattr(args, "dir", None)
+    if dir_arg:
+        base_dir = Path(dir_arg)
+        if not base_dir.is_dir():
+            base_dir = REPO_ROOT / dir_arg
+        train_dir = base_dir / "train"
+        val_dir = base_dir / "val"
+        test_dir_cand = base_dir / "test"
+        test_dir = test_dir_cand if test_dir_cand.is_dir() else None
+    else:
+        train_dir = Path(args.train_dir)
+        val_dir = Path(args.val_dir)
+        if not train_dir.is_dir():
+            train_dir = REPO_ROOT / args.train_dir
+        if not val_dir.is_dir():
+            val_dir = REPO_ROOT / args.val_dir
+        test_dir = None
+        test_arg = getattr(args, "test_dir", None)
+        if test_arg:
+            test_dir = Path(test_arg)
+            if not test_dir.is_dir():
+                test_dir = REPO_ROOT / test_arg
+            if not test_dir.is_dir():
+                console.print(f"[bold red]Test directory not found: {test_dir}[/bold red]")
+                return 2
 
     if not train_dir.is_dir() or not val_dir.is_dir():
         console.print(

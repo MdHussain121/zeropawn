@@ -31,6 +31,7 @@ from python.model.checkpoint_schema import (
     CheckpointSchemaError,
     validate_checkpoint_schema,
 )
+from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.train.train_supervised import (
     _atomic_torch_save,
@@ -47,7 +48,7 @@ def test_zc092_validation_loss_evaluates_unsmoothed():
     model.eval()
 
     # Create a batch of 2 samples
-    planes = torch.zeros((2, 19, 8, 8), dtype=torch.float32)
+    planes = torch.zeros((2, *PLANES_SHAPE), dtype=torch.float32)
     moves = torch.tensor([10, 20], dtype=torch.long)
     value_targets = torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32)
     plies = torch.tensor([15, 15], dtype=torch.long)

@@ -79,13 +79,14 @@ def test_slq07_fresh_start_reaches_trainer_setup(tmp_path, monkeypatch):
             self.capacity = k.get("capacity", 0)
             self.meta = {}
 
+    from python.constants import NUM_PLANES
     from python.model.chess_net import ChessNet
 
     class _StubServer:
         def __init__(self, *a, **k):
             # A real ChessNet on CPU: the orchestrator copies the server's
             # state_dict into the trainer's model during construction.
-            self.model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672)
+            self.model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672)
             self.model_version = 0
 
     class _StubClient:

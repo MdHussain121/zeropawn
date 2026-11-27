@@ -89,7 +89,7 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
         });
 
     // Encoders
-    m.def("encode_state", &py_encode_state, py::arg("game"), "Encode board state to 19x8x8 numpy array");
+    m.def("encode_state", &py_encode_state, py::arg("game"), "Encode board state to 32x8x8 numpy array");
     m.def("move_to_index", &zeropawn::move_to_index, py::arg("game"), py::arg("uci"), "Encode move to 0..4671 index");
     m.def("index_to_move", &zeropawn::index_to_move, py::arg("game"), py::arg("index"), "Decode index to UCI move");
 
@@ -229,8 +229,12 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                         }
                         std::vector<float> policy;
                         const auto* g = states[i];
-                        if (py::isinstance<py::array_t<float>>(tuple[0])) {
-                            auto arr = tuple[0].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+                        if (py::isinstance<py::array>(tuple[0])) {
+                            auto raw_arr = tuple[0].cast<py::array>();
+                            if (!raw_arr.dtype().is(py::dtype::of<float>())) {
+                                throw py::type_error("Expected float32 numpy array");
+                            }
+                            auto arr = raw_arr.cast<py::array_t<float, py::array::c_style>>();
                             auto info = arr.request();
                             if (info.ndim != 1 || static_cast<int>(info.shape[0]) != g->num_actions()) {
                                 throw std::runtime_error("evaluator policy size must equal game.num_actions()");
@@ -342,8 +346,18 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                         throw std::runtime_error("batch_evaluator must return (policy_array, value_array)");
                     }
 
-                    auto py_policy = tuple[0].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
-                    auto py_vals = tuple[1].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+                    auto require_float32_array = [](py::handle obj) -> py::array_t<float> {
+                        if (!py::isinstance<py::array>(obj)) {
+                            throw py::type_error("Expected float32 numpy array");
+                        }
+                        auto arr = obj.cast<py::array>();
+                        if (!arr.dtype().is(py::dtype::of<float>())) {
+                            throw py::type_error("Expected float32 numpy array");
+                        }
+                        return arr.cast<py::array_t<float>>();
+                    };
+                    auto py_policy = require_float32_array(tuple[0]);
+                    auto py_vals = require_float32_array(tuple[1]);
 
                     // Exact shape validation (remediation F-12 for element counts,
                     // strengthened for audit L-1 and ZC-003): the original implementation

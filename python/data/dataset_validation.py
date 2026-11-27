@@ -914,13 +914,6 @@ def verify_receipt(
             if int(metadata.get("num_samples", 0)) == 0:
                 is_empty_split = True
 
-    # DEBUG
-    try:
-        with open("C:/Users/moham/Music/chess/debug.log", "a") as f:
-            f.write(f"DEBUG: verify_receipt: dataset_dir={dataset_dir}, files={list(files.keys())[:5]}, is_empty_split={is_empty_split}\n")
-    except Exception:
-        pass
-
     if first_rel and (candidate_root / first_rel).is_file():
         base = candidate_root
     elif (

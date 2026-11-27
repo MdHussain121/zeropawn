@@ -122,25 +122,27 @@ def load_overlap_keys(paths: Sequence[Path]) -> tuple[set[str], set[str]]:
 
 
 def _plane_key(planes) -> bytes:
-    """Digest of the color-invariant position identity from a 19x8x8 plane set.
+    """Digest of the color-invariant position identity from a plane set.
 
-    Planes 0-16 (own pieces, opponent pieces, castling, en-passant) fully
-    determine the checker's position identity up to color: the encoding is
-    side-to-move oriented, so two positions identical except for which side
-    moves hash the same. This is deliberately conservative for a CONTAMINATION
-    check. Planes 17 (halfmove clock) and 18 (repetition flag) are excluded:
-    they do not change the position's identity and are not recoverable from an
-    evaluation FEN alone.
+    Hashes current-position own/opponent pieces, castling rights, and
+    en-passant square (excluding history, halfmove clock, and repetition
+    planes, which are not recoverable from an evaluation FEN alone).
     """
     import hashlib as _hl
 
     h = _hl.blake2b(digest_size=16)
-    h.update(np.ascontiguousarray(planes[:17], dtype=np.float32).tobytes())
+    if planes.shape[0] >= 32:
+        h.update(np.ascontiguousarray(planes[:12], dtype=np.float32).tobytes())
+        h.update(np.ascontiguousarray(planes[24:29], dtype=np.float32).tobytes())
+    else:
+        h.update(np.ascontiguousarray(planes[:17], dtype=np.float32).tobytes())
     return h.digest()
 
 
 def load_shard_keys(shard_dirs: Sequence[Path]) -> set[bytes]:
     """Position-key digests for every row of binary training shards."""
+    from python.constants import NUM_PLANES
+
     keys: set[bytes] = set()
     for d in shard_dirs:
         planes_path = d / "planes.bin"
@@ -149,13 +151,17 @@ def load_shard_keys(shard_dirs: Sequence[Path]) -> set[bytes]:
             print(f"WARNING: no planes.bin in {d}; skipped", file=sys.stderr)
             continue
         n = None
+        shard_planes = NUM_PLANES
         if meta_path.is_file():
             try:
-                n = int(json.loads(meta_path.read_text(encoding="utf-8"))["num_samples"])
-            except (ValueError, KeyError, json.JSONDecodeError):
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                n = int(meta["num_samples"])
+                if "planes_shape" in meta and len(meta["planes_shape"]) == 3:
+                    shard_planes = int(meta["planes_shape"][0])
+            except (ValueError, KeyError, json.JSONDecodeError, TypeError):
                 n = None
         size = planes_path.stat().st_size
-        row_bytes = 19 * 8 * 8 * 4
+        row_bytes = shard_planes * 8 * 8 * 4
         inferred = size // row_bytes
         if n is None:
             n = inferred
@@ -166,7 +172,7 @@ def load_shard_keys(shard_dirs: Sequence[Path]) -> set[bytes]:
                 file=sys.stderr,
             )
             n = min(n, inferred)
-        mm = np.memmap(planes_path, dtype=np.float32, mode="r", shape=(n, 19, 8, 8))
+        mm = np.memmap(planes_path, dtype=np.float32, mode="r", shape=(n, shard_planes, 8, 8))
         chunk = 4096
         for start in range(0, n, chunk):
             block = np.asarray(mm[start : start + chunk])

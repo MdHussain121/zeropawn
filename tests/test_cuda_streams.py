@@ -5,6 +5,7 @@ from unittest import mock
 import pytest
 import torch
 
+from python.constants import NUM_PLANES
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer
 from python.train.train_rl import RLTrainer
@@ -49,7 +50,7 @@ def test_cuda_stream_event_synchronization_during_push():
 
     # Perform a train step on train_stream
     batch_dict = {
-        "planes": torch.zeros(2, 19, 8, 8, device="cuda"),
+        "planes": torch.zeros(2, NUM_PLANES, 8, 8, device="cuda"),
         "visits": torch.zeros(2, 4672, device="cuda"),
         "outcomes": torch.tensor([[0], [2]], device="cuda", dtype=torch.long),
         "is_full_search": torch.tensor([True, True], device="cuda", dtype=torch.bool),
@@ -65,6 +66,6 @@ def test_cuda_stream_event_synchronization_during_push():
     assert server.model_version == initial_version + 1
 
     # Verify inference on updated weights works seamlessly
-    planes = torch.zeros(1, 19, 8, 8, device="cuda")
+    planes = torch.zeros(1, NUM_PLANES, 8, 8, device="cuda")
     pol, wdl, ver = server.predict_batch(planes)
     assert ver == initial_version + 1

@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE, save_dataset_split
 from python.data.dataset import (
     MASK_PACKED_BYTES,
@@ -46,7 +47,7 @@ def _make_positions(n: int, outcomes=None, plies=None, tactical=False):
     rng = np.random.default_rng(7)
     positions = []
     for i in range(n):
-        planes = rng.random((19, 8, 8), dtype=np.float32)
+        planes = rng.random(PLANES_SHAPE, dtype=np.float32)
         outcome = OUTCOME_UNAVAILABLE if outcomes is None else int(outcomes[i])
         ply = 0 if plies is None else int(plies[i])
         positions.append(
@@ -238,14 +239,14 @@ def test_slq06_gpu_tactics_path_passes_labels_through(tmp_path):
 
 def _tiny_model():
     torch.manual_seed(11)
-    return ChessNet(in_channels=19, num_filters=16, num_blocks=1, num_actions=4672)
+    return ChessNet(in_channels=NUM_PLANES, num_filters=16, num_blocks=1, num_actions=4672)
 
 
 def test_value_head_receives_nonzero_gradient_on_valid_wdl():
     model = _tiny_model()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     batch = {
-        "planes": torch.randn(4, 19, 8, 8),
+        "planes": torch.randn(4, NUM_PLANES, 8, 8),
         "move": torch.tensor([10, 20, 30, 40]),
         "value_target": torch.eye(3)[[0, 1, 2, 0]],
         "ply": torch.tensor([10, 11, 12, 13]),
@@ -261,7 +262,7 @@ def test_value_head_gradient_exactly_zero_when_all_masked():
     model = _tiny_model()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     batch = {
-        "planes": torch.randn(4, 19, 8, 8),
+        "planes": torch.randn(4, NUM_PLANES, 8, 8),
         "move": torch.tensor([10, 20, 30, 40]),
         "value_target": torch.zeros(4, 3),
         "ply": torch.tensor([0, 1, 2, 3]),
@@ -277,9 +278,9 @@ def test_value_head_gradient_exactly_zero_when_all_masked():
 def test_value_head_gradient_direction_follows_labels():
     """Training toward win labels must increase P(win) and decrease P(loss)."""
     torch.manual_seed(5)
-    model = ChessNet(in_channels=19, num_filters=8, num_blocks=1, num_actions=4672)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=8, num_blocks=1, num_actions=4672)
     optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4)
-    planes = torch.randn(8, 19, 8, 8)
+    planes = torch.randn(8, NUM_PLANES, 8, 8)
     batch = {
         "planes": planes,
         "move": torch.randint(0, 4672, (8,)),
@@ -366,7 +367,7 @@ def test_slq16_nonfinite_batch_clears_gradients():
     model = _tiny_model()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     good = {
-        "planes": torch.randn(2, 19, 8, 8),
+        "planes": torch.randn(2, NUM_PLANES, 8, 8),
         "move": torch.tensor([10, 20]),
         "value_target": torch.eye(3)[[0, 1]],
         "ply": torch.tensor([10, 11]),

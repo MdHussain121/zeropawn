@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import torch
 
-from python.constants import NUM_ACTIONS
+from python.constants import NUM_ACTIONS, NUM_PLANES, PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE, hash_game_id
 from python.data.build_opening_dataset import build_opening_dataset
 from python.data.build_puzzle_dataset import build_puzzle_dataset
@@ -136,7 +136,7 @@ def test_zc059_checkmate_puzzle_retains_outcome(tmp_path: Path):
     d.mkdir()
     n = 2
 
-    planes = np.zeros((n, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32)
     moves = np.zeros(n, dtype=np.int16)
     # Row 0: checkmate win (outcome=0); Row 1: unlabelled (outcome=255)
     outcomes = np.array([0, OUTCOME_UNAVAILABLE], dtype=np.uint8)
@@ -154,7 +154,7 @@ def test_zc059_checkmate_puzzle_retains_outcome(tmp_path: Path):
     meta = {
         "num_samples": n,
         "is_tactics": True,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": list(PLANES_SHAPE),
     }
     with open(d / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(meta, f)
@@ -182,7 +182,7 @@ def test_zc060_value_targets_without_outcomes_bin(tmp_path: Path):
     d.mkdir()
     n = 4
 
-    planes = np.zeros((n, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32)
     moves = np.zeros(n, dtype=np.int16)
     plies = np.zeros(n, dtype=np.int16)
     vt = np.zeros((n, 3), dtype=np.float32)
@@ -195,7 +195,7 @@ def test_zc060_value_targets_without_outcomes_bin(tmp_path: Path):
 
     meta = {
         "num_samples": n,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": list(PLANES_SHAPE),
         "is_tactical": True,
     }
     with open(d / "metadata.json", "w", encoding="utf-8") as f:
@@ -218,7 +218,7 @@ def test_zc061_vram_headroom_requirement(tmp_path: Path):
     d = tmp_path / "ds_vram"
     d.mkdir()
     n = 10
-    planes = np.zeros((n, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32)
     moves = np.zeros(n, dtype=np.int16)
     plies = np.zeros(n, dtype=np.int16)
     outcomes = np.zeros(n, dtype=np.uint8)
@@ -228,7 +228,7 @@ def test_zc061_vram_headroom_requirement(tmp_path: Path):
     plies.tofile(d / "plies.bin")
     outcomes.tofile(d / "outcomes.bin")
 
-    meta = {"num_samples": n, "planes_shape": [19, 8, 8]}
+    meta = {"num_samples": n, "planes_shape": list(PLANES_SHAPE)}
     with open(d / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(meta, f)
 

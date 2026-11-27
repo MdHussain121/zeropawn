@@ -10,6 +10,7 @@ import pytest
 import torch
 import numpy as np
 
+from python.constants import PLANES_SHAPE
 from python.eval.match_runner import eval_config_hash
 from python.eval.baselines import _file_sha256
 from python.data.dataset import BinaryChessDataset, SourceAwareCombinedDataset
@@ -67,7 +68,7 @@ def test_opening_policy_step_masks_early_plies():
     B = 4
     # All plies < 10
     batch_early = {
-        "planes": torch.randn(B, 19, 8, 8),
+        "planes": torch.randn(B, *PLANES_SHAPE),
         "move": torch.randint(0, 4672, (B,)),
         "outcome": torch.randint(0, 3, (B,)),
         "value_target": torch.tensor([[0.3, 0.4, 0.3]] * B, dtype=torch.float32),
@@ -86,7 +87,7 @@ def test_opening_policy_step_masks_early_plies():
 
     # Plies >= 10
     batch_late = {
-        "planes": torch.randn(B, 19, 8, 8),
+        "planes": torch.randn(B, *PLANES_SHAPE),
         "move": torch.randint(0, 4672, (B,)),
         "outcome": torch.randint(0, 3, (B,)),
         "value_target": torch.tensor([[1.0, 0.0, 0.0]] * B, dtype=torch.float32),
@@ -111,7 +112,7 @@ def test_value_targets_consistency_check(tmp_path: Path):
     N = 10
 
     # Create planes, moves, outcomes, game_ids, plies
-    (split_dir / "planes.bin").write_bytes(np.zeros((N, 19, 8, 8), dtype=np.float32).tobytes())
+    (split_dir / "planes.bin").write_bytes(np.zeros((N, *PLANES_SHAPE), dtype=np.float32).tobytes())
     (split_dir / "moves.bin").write_bytes(np.zeros(N, dtype=np.int16).tobytes())
     (split_dir / "outcomes.bin").write_bytes(
         np.zeros(N, dtype=np.uint8).tobytes()
@@ -122,7 +123,7 @@ def test_value_targets_consistency_check(tmp_path: Path):
     # Create metadata
     meta = {
         "num_samples": N,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": list(PLANES_SHAPE),
         "split": "train",
         "kind": "games_wdl",
     }

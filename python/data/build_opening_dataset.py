@@ -265,7 +265,7 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
         from python.data.dataset_contract import CURRENT_SCHEMA_VERSION
         metadata = {
             "num_samples": 0,
-            "planes_shape": [19, 8, 8],
+            "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
             "split": split_name,
             "kind": "openings",
             "schema_version": CURRENT_SCHEMA_VERSION,
@@ -354,7 +354,7 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
     from python.data.dataset_contract import CURRENT_SCHEMA_VERSION
     metadata = {
         "num_samples": num,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
         "split": split_name,
         "kind": "openings",
         "schema_version": CURRENT_SCHEMA_VERSION,

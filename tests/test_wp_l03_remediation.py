@@ -97,22 +97,23 @@ def test_zc278_estimate_sample_bytes_includes_versions_and_game_ids():
     )
 
     # Detailed breakdown:
-    # planes (float32): 19 * 8 * 8 * 4 = 4,864 bytes
-    # visits (float32): 4672 * 4 = 18,688 bytes
+    # planes (float32): NUM_PLANES * 8 * 8 * 4 bytes
+    # visits (float32): NUM_ACTIONS * 4 bytes
     # outcomes (int64): 8 bytes
     # full_search (bool): 1 byte
     # versions (int32): 4 bytes
     # game_ids (int64): 8 bytes
     # is_endgame (bool): 1 byte
-    # Expected total: 4864 + 18688 + 8 + 1 + 4 + 8 + 1 = 23,574 bytes
-    expected = 4864 + 18688 + 8 + 1 + 4 + 8 + 1
+    planes_bytes = NUM_PLANES * 8 * 8 * 4
+    visits_bytes = NUM_ACTIONS * 4
+    expected = planes_bytes + visits_bytes + 8 + 1 + 4 + 8 + 1
     assert sample_bytes == expected
-    assert sample_bytes == 23574
 
-    # Crucially, verify it is strictly larger than the legacy 23,561 bytes
-    # which ignored versions (4) and game_ids (8)
-    assert sample_bytes > 23561
-    assert sample_bytes - 23561 == 13  # 4 (versions) + 8 (game_ids) + 1 (is_endgame)
+    # Crucially, verify it is strictly larger than the legacy byte count
+    # which ignored versions (4), game_ids (8), and is_endgame (1)
+    legacy_bytes = expected - 13
+    assert sample_bytes > legacy_bytes
+    assert sample_bytes - legacy_bytes == 13  # 4 (versions) + 8 (game_ids) + 1 (is_endgame)
 
 
 def test_zc278_estimate_sample_bytes_custom_dimensions():
@@ -129,14 +130,15 @@ def test_zc278_estimate_sample_bytes_custom_dimensions():
 
 
 def test_zc278_vram_clamping_uses_updated_sample_size(tmp_path: Path):
-    """Verify ReplayBuffer.enable_gpu_cache uses the full sample_bytes (23,574) for budgeting."""
+    """Verify ReplayBuffer.enable_gpu_cache uses the full sample_bytes for budgeting."""
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf_zc278", capacity=50_000, create_new=True)
 
-    # Simulate free VRAM: 2.0 GB headroom + exactly 5,000 samples at 23,574 bytes
+    # Simulate free VRAM: 2.0 GB headroom + exactly 5,000 samples
+    expected_sample_bytes = (NUM_PLANES * 8 * 8 * 4) + (NUM_ACTIONS * 4) + 8 + 1 + 4 + 8 + 1
     sample_bytes = GpuResidentReplayCache.estimate_sample_bytes(
         buf.in_channels, buf.height, buf.width, buf.num_actions
     )
-    assert sample_bytes == 23574
+    assert sample_bytes == expected_sample_bytes
     mock_free_vram = int(2.0 * 1024**3) + (sample_bytes * 5000)
     mock_total_vram = int(16.0 * 1024**3)
 

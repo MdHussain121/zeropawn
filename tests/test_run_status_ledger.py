@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.model.checkpoint_schema import (
     RUN_STATE_CANCELLED,
     RUN_STATE_COMPLETED,
@@ -48,7 +49,7 @@ def _fill_buffer(buf: ReplayBuffer, n: int = 24) -> None:
         visits[i % 4672] = 1.0
         positions.append(
             SavedPosition(
-                planes=np.random.rand(19, 8, 8).astype(np.float32),
+                planes=np.random.rand(*PLANES_SHAPE).astype(np.float32),
                 visits=visits,
                 outcome=i % 3,
                 is_full_search=True,
@@ -334,7 +335,7 @@ class _StubDataset:
         value_target = torch.zeros(3, dtype=torch.float32)
         value_target[idx % 3] = 1.0
         return {
-            "planes": torch.randn(19, 8, 8, dtype=torch.float32),
+            "planes": torch.randn(*PLANES_SHAPE, dtype=torch.float32),
             "move": torch.tensor(idx % 4672, dtype=torch.long),
             "value_target": value_target,
             "ply": torch.tensor(10 + (idx % 5), dtype=torch.long),

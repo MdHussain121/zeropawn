@@ -631,3 +631,82 @@ def test_match_runner_eval_callback_array_contract():
     for policy_item, _ in list_based:
         assert isinstance(policy_item, np.ndarray)
         assert policy_item.dtype == np.float32
+
+
+def test_run_match_paired_analysis_with_capped_and_incomplete_games(tmp_path, monkeypatch):
+    """Opening pairs with capped or incomplete games (regardless of whether the capped
+    game occurs first or second in the pair) must be discarded cleanly without raising
+    TypeError: 'NoneType' object does not support item assignment or iterating None."""
+    import python.eval.match_runner as mr
+
+    class FakeContext:
+        def __init__(self, *args, **kwargs):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(mr, "MatchWorkerContext", FakeContext)
+
+    openings_file = tmp_path / "openings.epd"
+    fens = [f"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 {i + 1}" for i in range(4)]
+    openings_file.write_text("\n".join(fens) + "\n", encoding="utf-8")
+
+    model = ChessNet(num_blocks=1, num_filters=8)
+    runner = MatchRunner(
+        model=model,
+        device="cpu",
+        stockfish_path="nonexistent_stockfish.exe",
+        stockfish_nodes=1,
+        mcts_sims=1,
+        openings_path=str(openings_file),
+        num_workers=1,
+        search_mode="serial",
+    )
+
+    # Outcomes for openings:
+    # Opening 0: White normal ("1-0"), Black capped ("1/2-1/2", outcome_class="capped")
+    # Opening 1: White capped ("1/2-1/2", outcome_class="capped"), Black normal ("0-1") -> triggers None[black] bug
+    # Opening 2: White normal ("1-0"), Black normal ("1/2-1/2") -> valid pair
+    # Opening 3: White incomplete ("*"), Black normal ("1-0") -> triggers None[black] bug
+    def fake_play(
+        opening_fen,
+        engine_is_white,
+        ctx,
+        max_plies=150,
+        game_seed=None,
+        move_log=None,
+        info_log=None,
+    ):
+        idx = fens.index(opening_fen)
+        if move_log is not None:
+            move_log.extend(["e2e4", "e7e5"])
+        if idx == 0:
+            return "1-0" if engine_is_white else "1/2-1/2"
+        elif idx == 1:
+            return "1/2-1/2" if engine_is_white else "0-1"
+        elif idx == 2:
+            return "1-0" if engine_is_white else "1/2-1/2"
+        else:
+            return "*" if engine_is_white else "1-0"
+
+    monkeypatch.setattr(runner, "_play_game_worker", fake_play)
+
+    # Monkeypatch classify_game_record to set outcome_class="capped" for the capped draws
+    orig_classify = mr.classify_game_record
+
+    def patched_classify(rec):
+        cls = orig_classify(rec)
+        if rec.get("opening_idx") in (0, 1) and rec.get("result") == "1/2-1/2":
+            rec["outcome_class"] = "capped"
+            return "capped"
+        return cls
+
+    monkeypatch.setattr(mr, "classify_game_record", patched_classify)
+
+    res = runner.run_match(num_openings=4)
+    assert res is not None
+    # Only opening 2 is a complete, uncapped pair
+    assert res["pairing_analysis"]["pair_count"] == 1
+    assert res["pairing_analysis"]["score"] == 0.75  # White win (1.0) + Black draw (0.5) -> (1.0 + 0.5)/2 = 0.75
+

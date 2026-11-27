@@ -1,11 +1,11 @@
-"""Dual-head Residual Network for ZeroPawn.
+"""Multi-head Residual Network for ZeroPawn.
 
 Contract Specifications:
-- Input: 8x8x19 planes from side-to-move's perspective
-- Network: conv stem + 12 residual blocks, 128 filters
-- Policy head: 4672 outputs (8x8x73 AlphaZero encoding)
-- Value head: 3 outputs (WDL: Win, Draw, Loss softmax)
-- Parameters: 5M to 10M
+- Input: 8x8x32 planes from side-to-move's perspective (T=2 history)
+- Network: conv stem + 12 SE-residual blocks, 128 filters
+- Policy head: 4672 outputs (8x8x73 AlphaZero encoding via conv73 or linear head)
+- Value head: 3 outputs (WDL: Win, Draw, Loss softmax), 256-dim hidden layer
+- Auxiliary head: moves-left scalar prediction
 - Autocast: bfloat16 compatible, channels-last memory format
 """
 
@@ -21,26 +21,46 @@ import torch.nn.functional as F
 from python.constants import NUM_ACTIONS, NUM_PLANES
 
 
-class ResBlock(nn.Module):
-    """Basic 2-convolution residual block with Batch Normalization."""
+class SEBlock(nn.Module):
+    """Squeeze-and-Excitation channel attention block."""
 
-    def __init__(self, channels: int = 128) -> None:
+    def __init__(self, channels: int, reduction: int = 8) -> None:
+        super().__init__()
+        hidden = max(1, channels // reduction)
+        self.fc1 = nn.Linear(channels, hidden)
+        self.fc2 = nn.Linear(hidden, channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        squeeze = x.mean(dim=(2, 3))
+        scale = torch.sigmoid(self.fc2(F.relu(self.fc1(squeeze), inplace=True)))
+        return x * scale.unsqueeze(-1).unsqueeze(-1)
+
+
+class ResBlock(nn.Module):
+    """Basic 2-convolution residual block with Batch Normalization and optional SE."""
+
+    def __init__(self, channels: int = 128, se_reduction: int = 8) -> None:
         super().__init__()
         self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(channels)
         self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
         self.bn2 = nn.BatchNorm2d(channels)
+        self.se: SEBlock | None = (
+            SEBlock(channels, reduction=se_reduction) if se_reduction > 0 else None
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         res = x
         out = F.relu(self.bn1(self.conv1(x)), inplace=True)
         out = self.bn2(self.conv2(out))
+        if self.se is not None:
+            out = self.se(out)
         out = F.relu(out + res, inplace=True)
         return out
 
 
 class ChessNet(nn.Module):
-    """Dual-head ResNet matching the Project Contract specification."""
+    """Multi-head SE-ResNet matching the ZeroPawn architecture specification."""
 
     def __init__(
         self,
@@ -48,46 +68,62 @@ class ChessNet(nn.Module):
         num_filters: int = 128,
         num_blocks: int = 12,
         num_actions: int = NUM_ACTIONS,
+        se_reduction: int = 8,
+        policy_head_type: str = "conv73",
+        value_hidden_dim: int = 256,
     ) -> None:
         super().__init__()
+        if policy_head_type not in ("conv73", "linear"):
+            raise ValueError(
+                f"Unsupported policy_head_type: {policy_head_type!r}. Expected 'conv73' or 'linear'."
+            )
         self.num_actions = num_actions
         self.num_filters = num_filters
         self.num_blocks = num_blocks
         self.in_channels = in_channels
+        self.se_reduction = se_reduction
+        self.policy_head_type = policy_head_type
+        self.value_hidden_dim = value_hidden_dim
 
         # 1. Conv Stem
         self.stem_conv = nn.Conv2d(in_channels, num_filters, kernel_size=3, padding=1, bias=False)
         self.stem_bn = nn.BatchNorm2d(num_filters)
 
-        # 2. Residual Backbone (12 blocks)
-        self.blocks = nn.ModuleList([ResBlock(num_filters) for _ in range(num_blocks)])
+        # 2. Residual Backbone
+        self.blocks = nn.ModuleList(
+            [ResBlock(num_filters, se_reduction=se_reduction) for _ in range(num_blocks)]
+        )
 
-        # 3. Policy Head (conv 1x1 to 16 channels, then linear to 4672 actions)
-        self.policy_conv = nn.Conv2d(num_filters, 16, kernel_size=1, bias=False)
-        self.policy_bn = nn.BatchNorm2d(16)
-        self.policy_fc = nn.Linear(16 * 8 * 8, num_actions)
+        # 3. Policy Head (conv73 8x8x73 spatial head or legacy linear head)
+        if policy_head_type == "conv73":
+            self.policy_conv1 = nn.Conv2d(
+                num_filters, num_filters, kernel_size=3, padding=1, bias=False
+            )
+            self.policy_bn1 = nn.BatchNorm2d(num_filters)
+            self.policy_conv2 = nn.Conv2d(num_filters, 73, kernel_size=1, bias=True)
+        else:
+            self.policy_conv = nn.Conv2d(num_filters, 16, kernel_size=1, bias=False)
+            self.policy_bn = nn.BatchNorm2d(16)
+            self.policy_fc = nn.Linear(16 * 8 * 8, num_actions)
 
-        # 4. Value Head (WDL: 3 outputs for Win, Draw, Loss)
+        # 4. IMP-5 Value Head (WDL: 3 outputs for Win, Draw, Loss)
         self.value_conv = nn.Conv2d(num_filters, 32, kernel_size=1, bias=False)
         self.value_bn = nn.BatchNorm2d(32)
-        self.value_fc1 = nn.Linear(32 * 8 * 8, 128)
-        self.value_fc2 = nn.Linear(128, 3)
+        self.value_fc1 = nn.Linear(32 * 8 * 8, value_hidden_dim)
+        self.value_fc2 = nn.Linear(value_hidden_dim, 3)
 
-    def forward(
+        # 5. Moves-Left Auxiliary Head
+        self.moves_left_conv = nn.Conv2d(num_filters, 8, kernel_size=1, bias=False)
+        self.moves_left_bn = nn.BatchNorm2d(8)
+        self.moves_left_fc1 = nn.Linear(8 * 8 * 8, 128)
+        self.moves_left_fc2 = nn.Linear(128, 1)
+
+    def _forward_impl(
         self,
         x: torch.Tensor,
         legal_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass.
-
-        Args:
-            x: Input tensor of shape (B, 19, 8, 8)
-            legal_mask: Optional boolean tensor of shape (B, 4672) where True = legal.
-
-        Returns:
-            policy_logits: (B, 4672)
-            wdl_logits: (B, 3)
-        """
+        include_aux: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         # Conv stem
         out = F.relu(self.stem_bn(self.stem_conv(x)), inplace=True)
 
@@ -96,9 +132,14 @@ class ChessNet(nn.Module):
             out = block(out)
 
         # Policy head
-        p = F.relu(self.policy_bn(self.policy_conv(out)), inplace=True)
-        p = p.flatten(1)
-        policy_logits = self.policy_fc(p)
+        if self.policy_head_type == "conv73":
+            p = F.relu(self.policy_bn1(self.policy_conv1(out)), inplace=True)
+            p = self.policy_conv2(p)
+            policy_logits = p.permute(0, 2, 3, 1).contiguous().reshape(x.size(0), -1)
+        else:
+            p = F.relu(self.policy_bn(self.policy_conv(out)), inplace=True)
+            p = p.flatten(1)
+            policy_logits = self.policy_fc(p)
 
         if legal_mask is not None:
             # Mask illegal moves with large negative value before softmax
@@ -118,7 +159,68 @@ class ChessNet(nn.Module):
         v = F.relu(self.value_fc1(v), inplace=True)
         wdl_logits = self.value_fc2(v)
 
+        moves_left: torch.Tensor | None = None
+        if include_aux:
+            ml = F.relu(self.moves_left_bn(self.moves_left_conv(out)), inplace=True)
+            ml = ml.flatten(1)
+            ml = F.relu(self.moves_left_fc1(ml), inplace=True)
+            moves_left = self.moves_left_fc2(ml)
+
+        return policy_logits, wdl_logits, moves_left
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass returning policy and WDL value logits.
+
+        Args:
+            x: Input tensor of shape (B, in_channels, 8, 8)
+            legal_mask: Optional boolean tensor of shape (B, 4672) where True = legal.
+
+        Returns:
+            policy_logits: (B, 4672)
+            wdl_logits: (B, 3)
+        """
+        policy_logits, wdl_logits, _ = self._forward_impl(
+            x, legal_mask=legal_mask, include_aux=False
+        )
         return policy_logits, wdl_logits
+
+    def forward_with_aux(
+        self,
+        x: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Forward pass returning policy, WDL value logits, and moves-left prediction.
+
+        Args:
+            x: Input tensor of shape (B, in_channels, 8, 8)
+            legal_mask: Optional boolean tensor of shape (B, 4672) where True = legal.
+
+        Returns:
+            policy_logits: (B, 4672)
+            wdl_logits: (B, 3)
+            moves_left: (B, 1)
+        """
+        policy_logits, wdl_logits, moves_left = self._forward_impl(
+            x, legal_mask=legal_mask, include_aux=True
+        )
+        assert moves_left is not None
+        return policy_logits, wdl_logits, moves_left
+
+    def get_arch_config(self) -> dict[str, Any]:
+        """Return architecture configuration metadata for checkpoint serialization."""
+        return {
+            "in_channels": self.in_channels,
+            "num_filters": self.num_filters,
+            "num_blocks": self.num_blocks,
+            "num_actions": self.num_actions,
+            "se_reduction": self.se_reduction,
+            "policy_head_type": self.policy_head_type,
+            "value_hidden_dim": self.value_hidden_dim,
+        }
 
     def count_parameters(self) -> int:
         """Count trainable parameters."""
@@ -221,6 +323,30 @@ def _validate_arch(
                     f"{stem_w.shape[0]} filters != expected {num_filters}."
                 )
 
+    expected_se = getattr(model, "se_reduction", None)
+    ckpt_se = checkpoint.get("se_reduction", checkpoint.get("arch_se_reduction"))
+    if ckpt_se is not None and expected_se is not None and int(ckpt_se) != int(expected_se):
+        raise ValueError(
+            f"Architecture mismatch loading '{path}': checkpoint se_reduction={ckpt_se} "
+            f"!= expected se_reduction={expected_se}."
+        )
+
+    expected_policy = getattr(model, "policy_head_type", None)
+    ckpt_policy = checkpoint.get("policy_head_type", checkpoint.get("arch_policy_head_type"))
+    if ckpt_policy is not None and expected_policy is not None and str(ckpt_policy) != str(expected_policy):
+        raise ValueError(
+            f"Architecture mismatch loading '{path}': checkpoint policy_head_type={ckpt_policy!r} "
+            f"!= expected policy_head_type={expected_policy!r}."
+        )
+
+    expected_val_dim = getattr(model, "value_hidden_dim", None)
+    ckpt_val_dim = checkpoint.get("value_hidden_dim", checkpoint.get("arch_value_hidden_dim"))
+    if ckpt_val_dim is not None and expected_val_dim is not None and int(ckpt_val_dim) != int(expected_val_dim):
+        raise ValueError(
+            f"Architecture mismatch loading '{path}': checkpoint value_hidden_dim={ckpt_val_dim} "
+            f"!= expected value_hidden_dim={expected_val_dim}."
+        )
+
 
 def load_state_dict_weights(
     model: ChessNet,
@@ -230,8 +356,8 @@ def load_state_dict_weights(
     """Load weights into a ChessNet instance with architecture validation.
 
     Validates that the source state_dict or checkpoint metadata (arch_blocks,
-    arch_filters, num_blocks, num_filters, in_channels) matches the target model's actual
-    filter width, residual block depth, and input channel count before loading.
+    arch_filters, num_blocks, num_filters, in_channels, se_reduction,
+    policy_head_type, value_hidden_dim) matches the target model before loading.
     Raises ValueError with descriptive architectural diagnostics on mismatch rather than
     unhandled shape errors.
 
@@ -274,7 +400,29 @@ def load_state_dict_weights(
             f"but target model has num_filters={model.num_filters}."
         )
 
-    # 4. Shape/structure inference validation from weights tensors
+    # 4. Metadata checks: se_reduction, policy_head_type, value_hidden_dim
+    arch_se = state_dict.get("arch_se_reduction", state_dict.get("se_reduction"))
+    if arch_se is not None and int(arch_se) != model.se_reduction:
+        raise ValueError(
+            f"Architecture mismatch: checkpoint metadata specifies se_reduction={arch_se}, "
+            f"but target model has se_reduction={model.se_reduction}."
+        )
+
+    arch_policy = state_dict.get("arch_policy_head_type", state_dict.get("policy_head_type"))
+    if arch_policy is not None and str(arch_policy) != model.policy_head_type:
+        raise ValueError(
+            f"Architecture mismatch: checkpoint metadata specifies policy_head_type={arch_policy!r}, "
+            f"but target model has policy_head_type={model.policy_head_type!r}."
+        )
+
+    arch_val_dim = state_dict.get("arch_value_hidden_dim", state_dict.get("value_hidden_dim"))
+    if arch_val_dim is not None and int(arch_val_dim) != model.value_hidden_dim:
+        raise ValueError(
+            f"Architecture mismatch: checkpoint metadata specifies value_hidden_dim={arch_val_dim}, "
+            f"but target model has value_hidden_dim={model.value_hidden_dim}."
+        )
+
+    # 5. Shape/structure inference validation from weights tensors
     block_indices = [
         int(k.split(".")[1])
         for k in weights.keys()
@@ -302,5 +450,37 @@ def load_state_dict_weights(
                 f"Architecture mismatch: weights specify stem_conv with {inferred_in_channels} input channels, "
                 f"but target model has in_channels={model.in_channels}."
             )
+
+    if "policy_conv2.weight" in weights and model.policy_head_type != "conv73":
+        raise ValueError(
+            f"Architecture mismatch: weights use 'conv73' policy head, "
+            f"but target model has policy_head_type={model.policy_head_type!r}."
+        )
+    if "policy_fc.weight" in weights and model.policy_head_type != "linear":
+        raise ValueError(
+            f"Architecture mismatch: weights use 'linear' policy head, "
+            f"but target model has policy_head_type={model.policy_head_type!r}."
+        )
+
+    value_fc1_w = weights.get("value_fc1.weight")
+    if value_fc1_w is not None and hasattr(value_fc1_w, "shape") and len(value_fc1_w.shape) == 2:
+        inferred_val_dim = int(value_fc1_w.shape[0])
+        if inferred_val_dim != model.value_hidden_dim:
+            raise ValueError(
+                f"Architecture mismatch: weights specify value_hidden_dim={inferred_val_dim}, "
+                f"but target model has value_hidden_dim={model.value_hidden_dim}."
+            )
+
+    se_fc1_w = weights.get("blocks.0.se.fc1.weight")
+    if se_fc1_w is not None and model.se_reduction <= 0:
+        raise ValueError(
+            "Architecture mismatch: weights contain SE blocks, "
+            f"but target model has se_reduction={model.se_reduction}."
+        )
+    if "blocks.0.conv1.weight" in weights and se_fc1_w is None and model.se_reduction > 0:
+        raise ValueError(
+            "Architecture mismatch: weights do not contain SE blocks, "
+            f"but target model has se_reduction={model.se_reduction}."
+        )
 
     model.load_state_dict(weights, strict=strict)

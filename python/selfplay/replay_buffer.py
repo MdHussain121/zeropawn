@@ -537,6 +537,11 @@ class GpuResidentReplayCache:
         """
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
+        # Generate random floats on CPU using the dedicated generator and transfer
+        # to self.device *outside* self._lock so no PCIe transfer happens under lock.
+        rand_u = torch.rand(
+            (batch_size,), generator=self.generator, dtype=torch.float64
+        ).to(self.device)
         with self._lock:
             if self.size == 0:
                 raise ValueError("GPU cache is empty.")
@@ -547,18 +552,14 @@ class GpuResidentReplayCache:
             valid_count = int(valid_mask.sum().item())
             if valid_count >= batch_size:
                 valid_indices = torch.nonzero(valid_mask, as_tuple=True)[0]
-                rand_sub = torch.randint(
-                    0, len(valid_indices), (batch_size,), generator=self.generator
-                ).to(self.device)
+                rand_sub = (rand_u * len(valid_indices)).long().clamp_(max=len(valid_indices) - 1)
                 indices = valid_indices[rand_sub]
             else:
                 # Not enough known-fresh rows (e.g. a cache restored without
                 # version info): fall back to sampling everything, but never
                 # pretend unknown rows were fresh.
                 self.staleness_fallback_count += 1
-                indices = torch.randint(
-                    0, self.size, (batch_size,), generator=self.generator
-                ).to(self.device)
+                indices = (rand_u * self.size).long().clamp_(max=self.size - 1)
             out = {
                 "planes": self.gpu_planes[indices].clone(),
                 "visits": self.gpu_visits[indices].clone(),
@@ -667,11 +668,16 @@ class TacticalPositionPool:
 def load_tactical_positions_from_csv(
     csv_path: Union[str, Path],
     max_positions: Optional[int] = None,
+    offset: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Load and encode tactical positions from a CSV file.
 
     Validates legality of opponent setup moves and solution moves; skips
     positions with illegal moves and logs the count.
+
+    When ``offset > 0``, skips the first ``offset`` data rows before reading
+    and wraps around to the beginning of the file if needed to collect up to
+    ``max_positions`` rows.
     """
     path = Path(csv_path)
     if not path.is_file():
@@ -686,28 +692,15 @@ def load_tactical_positions_from_csv(
     moves_list: List[int] = []
     outcomes_list: List[int] = []
     illegal_count = 0
+    offset = max(0, int(offset))
 
-    with open(path, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        header = next(reader, None)
-        if header is None:
-            logger.warning("Tactical CSV at %s is empty", path)
-            return (
-                np.zeros((0, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32),
-                np.zeros((0,), dtype=np.int64),
-                np.zeros((0,), dtype=np.int64),
-            )
-
-        fen_idx = 1
-        moves_idx = 2
-        for idx, col in enumerate(header):
-            col_lower = col.strip().lower()
-            if col_lower in ("fen", "board_fen"):
-                fen_idx = idx
-            elif col_lower in ("moves", "move", "solution", "solution_move"):
-                moves_idx = idx
-
-        for row in reader:
+    def _process_rows(row_iter: Any, row_limit: Optional[int] = None) -> None:
+        nonlocal illegal_count
+        seen = 0
+        for row in row_iter:
+            if row_limit is not None and seen >= row_limit:
+                break
+            seen += 1
             if not row or len(row) <= max(fen_idx, moves_idx):
                 continue
 
@@ -764,6 +757,39 @@ def load_tactical_positions_from_csv(
             if max_positions is not None and len(moves_list) >= max_positions:
                 break
 
+    with open(path, "r", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader, None)
+        if header is None:
+            logger.warning("Tactical CSV at %s is empty", path)
+            return (
+                np.zeros((0, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32),
+                np.zeros((0,), dtype=np.int64),
+                np.zeros((0,), dtype=np.int64),
+            )
+
+        fen_idx = 1
+        moves_idx = 2
+        for idx, col in enumerate(header):
+            col_lower = col.strip().lower()
+            if col_lower in ("fen", "board_fen"):
+                fen_idx = idx
+            elif col_lower in ("moves", "move", "solution", "solution_move"):
+                moves_idx = idx
+
+        if offset > 0:
+            for _ in range(offset):
+                if next(reader, None) is None:
+                    break
+
+        _process_rows(reader)
+
+    if offset > 0 and (max_positions is None or len(moves_list) < max_positions):
+        with open(path, "r", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            next(reader, None)  # skip header
+            _process_rows(reader, row_limit=offset)
+
     if illegal_count > 0:
         logger.warning(
             "Skipped %d tactical positions with illegal or unmappable solution moves from %s",
@@ -814,6 +840,7 @@ class ReplayBuffer:
         cache_rng_seed: Optional[int] = None,
         generator: Optional[torch.Generator] = None,
         seed: Optional[int] = None,
+        anchor_refresh_interval: int = 0,
     ) -> None:
         self.buffer_dir = Path(buffer_dir)
         self.buffer_dir.mkdir(parents=True, exist_ok=True)
@@ -878,6 +905,9 @@ class ReplayBuffer:
         self._cache_rng: Optional[np.random.Generator] = (
             np.random.default_rng(int(cache_rng_seed)) if cache_rng_seed is not None else None
         )
+        self.anchor_refresh_interval = max(0, int(anchor_refresh_interval))
+        self._sample_calls_since_anchor_refresh = 0
+        self._tactical_csv_offset = 0
         self.last_selfplay_source: Optional[str] = None
         # Records rejected by insertion validation (telemetry; a nonzero value
         # means a producer bug was caught before it could enter the buffer).
@@ -2078,8 +2108,10 @@ class ReplayBuffer:
 
             if target_dev is not None and target_dev.type == "cuda" and torch.cuda.is_available():
                 # Direct placement in GPU VRAM - zero host RAM used!
-                self._human_gpu_planes = torch.from_numpy(planes_np).to(
-                    target_dev, non_blocking=True
+                self._human_gpu_planes = (
+                    torch.from_numpy(planes_np)
+                    .to(target_dev, non_blocking=True)
+                    .to(memory_format=torch.channels_last)
                 )
                 self._human_gpu_moves = torch.from_numpy(moves_np).to(target_dev, non_blocking=True)
                 self._human_gpu_outcomes = torch.from_numpy(outcomes_np).to(
@@ -2197,6 +2229,7 @@ class ReplayBuffer:
 
             self.tactical_pool = TacticalPositionPool(planes, moves, outcomes, source_path=p)
             self.tactical_pool_size = len(self.tactical_pool)
+            self._tactical_csv_offset = len(moves)
             logger.info("Loaded %d tactical anchor positions from %s", self.tactical_pool_size, p)
             self._load_tactical_cache(cache_size=cache_size, device=device)
             self._save_meta(force=True)
@@ -2267,8 +2300,10 @@ class ReplayBuffer:
                 )
 
             if target_dev is not None and target_dev.type == "cuda" and torch.cuda.is_available():
-                self._tactical_gpu_planes = torch.from_numpy(planes_np).to(
-                    target_dev, non_blocking=True
+                self._tactical_gpu_planes = (
+                    torch.from_numpy(planes_np)
+                    .to(target_dev, non_blocking=True)
+                    .to(memory_format=torch.channels_last)
                 )
                 self._tactical_gpu_moves = torch.from_numpy(moves_np).to(
                     target_dev, non_blocking=True
@@ -2313,27 +2348,60 @@ class ReplayBuffer:
             logger.warning(f"Failed to preload tactical cache ({e}); tactical mix disabled.")
             self._tactical_cache_size = 0
 
-    def refresh_tactical_cache(self, cache_size: Optional[int] = None) -> None:
-        """Reload the tactical cache from the tactical CSV (currently UNSCHEDULED).
-
-        Audit S2-06: like :meth:`refresh_human_cache`, this method has NO
-        production caller — no orchestrator/trainer schedule refreshes — so
-        production runs train on a FROZEN, seeded tactical sample for the
-        run's entire lifetime (drawn once at construction from the persistent
-        ``_cache_rng`` seeded per RL-25).
-
-        Wiring a refresh cadence is a deliberate semantic change: it needs a
-        scheduler, run-provenance/ledger recording of the cadence, and a
-        checkpointed refresh point so resumed runs reproduce the same cache
-        content (RL-25 reproducibility). Until then the frozen-sample
-        behavior is the documented contract.
-        """
+    def refresh_tactical_cache(
+        self,
+        cache_size: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> None:
+        """Reload the tactical cache, advancing across the full tactical CSV when available."""
         target_size = (
             cache_size
             if cache_size is not None
             else max(getattr(self, "_tactical_cache_size", 20_000), self.tactical_cache_size)
         )
+        src_path = getattr(self.tactical_pool, "source_path", None) if self.tactical_pool is not None else None
+        if src_path is not None and Path(src_path).is_file():
+            read_offset = self._tactical_csv_offset if offset is None else max(0, int(offset))
+            planes, moves, outcomes = load_tactical_positions_from_csv(
+                src_path, max_positions=target_size, offset=read_offset
+            )
+            if len(moves) > 0:
+                self.tactical_pool = TacticalPositionPool(
+                    planes, moves, outcomes, source_path=Path(src_path)
+                )
+                self.tactical_pool_size = len(self.tactical_pool)
+                if len(moves) < target_size:
+                    self._tactical_csv_offset = 0
+                else:
+                    self._tactical_csv_offset = read_offset + len(moves)
         self._load_tactical_cache(cache_size=target_size, device=self._tactical_cache_device)
+
+    def maybe_refresh_anchor_caches(
+        self,
+        step: Optional[int] = None,
+        interval: Optional[int] = None,
+    ) -> bool:
+        """Periodically refresh human and tactical anchor caches.
+
+        Returns True if a refresh was triggered, False otherwise.
+        """
+        cadence = self.anchor_refresh_interval if interval is None else max(0, int(interval))
+        if cadence <= 0:
+            return False
+        if step is not None:
+            if step <= 0 or (step % cadence) != 0:
+                return False
+        else:
+            self._sample_calls_since_anchor_refresh += 1
+            if self._sample_calls_since_anchor_refresh < cadence:
+                return False
+            self._sample_calls_since_anchor_refresh = 0
+
+        if getattr(self, "human_dataset", None) is not None:
+            self.refresh_human_cache()
+        if getattr(self, "tactical_pool", None) is not None:
+            self.refresh_tactical_cache()
+        return True
 
     def add_position(self, pos: SavedPosition) -> None:
         """Insert a single position into the ring buffer.
@@ -2366,19 +2434,19 @@ class ReplayBuffer:
             self.write_head = (self.write_head + 1) % self.capacity
             self.size = min(self.capacity, self.size + 1)
             self.total_added += 1
+
+            if self.gpu_cache is not None:
+                self.gpu_cache.add_positions(
+                    planes=np.expand_dims(pos.planes, 0),
+                    visits=np.expand_dims(pos.visits, 0),
+                    outcomes=np.array([pos.outcome], dtype=np.int64),
+                    full_search=np.array([pos.is_full_search], dtype=np.bool_),
+                    versions=np.array([pos.model_version], dtype=np.int32),
+                    game_ids=np.array([pos.game_id], dtype=np.int64),
+                )
         # Audit F-17 remediation: use throttled meta-save to avoid paying 1.6 ms
         # fsync per single position. Forced flush remains on batched inserts and close().
         self._save_meta(force=False)
-
-        if self.gpu_cache is not None:
-            self.gpu_cache.add_positions(
-                planes=np.expand_dims(pos.planes, 0),
-                visits=np.expand_dims(pos.visits, 0),
-                outcomes=np.array([pos.outcome], dtype=np.int64),
-                full_search=np.array([pos.is_full_search], dtype=np.bool_),
-                versions=np.array([pos.model_version], dtype=np.int32),
-                game_ids=np.array([pos.game_id], dtype=np.int64),
-            )
 
     def add_positions(self, positions: List[SavedPosition]) -> None:
         """Insert a batch of positions into the ring buffer (tail-take if n > capacity).
@@ -2502,17 +2570,17 @@ class ReplayBuffer:
             # Honest accounting (SR-11): records truncated away by an oversized
             # flush were still produced by self-play and must be counted.
             self.total_added += n_offered
-        self._save_meta(force=True)
 
-        if self.gpu_cache is not None:
-            self.gpu_cache.add_positions(
-                planes=planes_arr,
-                visits=visits_arr,
-                outcomes=outcomes_arr,
-                full_search=full_search_arr,
-                versions=versions_arr,
-                game_ids=game_ids_arr,
-            )
+            if self.gpu_cache is not None:
+                self.gpu_cache.add_positions(
+                    planes=planes_arr,
+                    visits=visits_arr,
+                    outcomes=outcomes_arr,
+                    full_search=full_search_arr,
+                    versions=versions_arr,
+                    game_ids=game_ids_arr,
+                )
+        self._save_meta(force=True)
 
     def get_target_human_mix(self, step: int) -> float:
         """Compute human data mix fraction at current training step via taper schedule."""
@@ -2837,6 +2905,8 @@ class ReplayBuffer:
         """
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
+        if self.anchor_refresh_interval > 0:
+            self.maybe_refresh_anchor_caches()
         dev = torch.device(
             device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
         )
@@ -2973,8 +3043,10 @@ class ReplayBuffer:
                         ring_full = np.array(self.full_search[ring_sp_indices], dtype=np.bool_)
                         ring_game_ids = np.array(self.game_ids[ring_sp_indices], dtype=np.int64)
 
+                    if cache_indices.size > 0:
+                        sp_cache_batch = self.gpu_cache.get_by_indices(cache_indices)
+
                 if cache_indices.size > 0:
-                    sp_cache_batch = self.gpu_cache.get_by_indices(cache_indices)
                     batch_planes.append(sp_cache_batch["planes"])
                     batch_visits.append(sp_cache_batch["visits"])
                     batch_outcomes.append(sp_cache_batch["outcomes"])

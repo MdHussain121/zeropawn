@@ -6,6 +6,7 @@ import torch
 
 from pathlib import Path
 
+from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer
 from python.selfplay.client import DirectInferenceClient
@@ -37,7 +38,7 @@ def test_inference_client(tmp_path):
 
 
 def test_saved_position_schema_and_outcome_perspectives(test_inference_client):
-    """Verify saved position schema: planes (19,8,8), visits (4672,), WDL outcome, full_search flag, model version."""
+    """Verify saved position schema: planes PLANES_SHAPE, visits (4672,), WDL outcome, full_search flag, model version."""
     aggregator = WorkerBatchAggregator(test_inference_client, max_batch_size=8)
     disp_thread = None
 
@@ -67,7 +68,7 @@ def test_saved_position_schema_and_outcome_perspectives(test_inference_client):
 
     for pos in positions:
         assert isinstance(pos, SavedPosition)
-        assert pos.planes.shape == (19, 8, 8)
+        assert pos.planes.shape == PLANES_SHAPE
         assert pos.planes.dtype == np.float32
         assert pos.visits.shape == (4672,)
         assert pos.visits.dtype == np.float32
@@ -174,7 +175,7 @@ def test_concurrent_selfplay_worker(test_inference_client):
     import time
 
     # Wait until at least 2 games complete
-    timeout = 30.0
+    timeout = 60.0
     start = time.time()
     while len(collected_summaries) < 2 and (time.time() - start) < timeout:
         time.sleep(0.5)

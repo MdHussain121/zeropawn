@@ -16,13 +16,21 @@ def decode_planes_to_fen(
     is_white_to_move: bool,
     ply: int = 0,
 ) -> str:
-    """Decode an (8x8x19) or (19x8x8) state array into a standard FEN string."""
+    """Decode an (8x8x19/32) or (19/32x8x8) state array into a standard FEN string."""
     if planes.ndim != 3:
         raise ValueError(f"Expected 3D planes array, got shape {planes.shape}")
 
-    # Ensure channels-first (19, 8, 8)
-    if planes.shape[-1] == 19 and planes.shape[0] == 8:
+    # Ensure channels-first (C, 8, 8) for both 19-plane legacy and 32-plane layouts
+    if planes.shape[0] == 8 and planes.shape[1] == 8 and planes.shape[2] in (19, 32):
         planes = np.transpose(planes, (2, 0, 1))
+
+    n_planes = planes.shape[0]
+    if n_planes not in (19, 32) or planes.shape[1:] != (8, 8):
+        raise ValueError(
+            f"Expected (19|32, 8, 8) or (8, 8, 19|32) planes array, got shape {planes.shape}"
+        )
+
+    castling_base, ep_plane, halfmove_plane = (12, 16, 17) if n_planes == 19 else (24, 28, 29)
 
     piece_names = ["P", "N", "B", "R", "Q", "K"]
     board = [["." for _ in range(8)] for _ in range(8)]
@@ -76,28 +84,28 @@ def decode_planes_to_fen(
     # Castling rights
     castling = ""
     if is_white_to_move:
-        if planes[12, 0, 0] > 0.5:
+        if planes[castling_base + 0, 0, 0] > 0.5:
             castling += "K"
-        if planes[13, 0, 0] > 0.5:
+        if planes[castling_base + 1, 0, 0] > 0.5:
             castling += "Q"
-        if planes[14, 0, 0] > 0.5:
+        if planes[castling_base + 2, 0, 0] > 0.5:
             castling += "k"
-        if planes[15, 0, 0] > 0.5:
+        if planes[castling_base + 3, 0, 0] > 0.5:
             castling += "q"
     else:
-        if planes[14, 0, 0] > 0.5:
+        if planes[castling_base + 2, 0, 0] > 0.5:
             castling += "K"
-        if planes[15, 0, 0] > 0.5:
+        if planes[castling_base + 3, 0, 0] > 0.5:
             castling += "Q"
-        if planes[12, 0, 0] > 0.5:
+        if planes[castling_base + 0, 0, 0] > 0.5:
             castling += "k"
-        if planes[13, 0, 0] > 0.5:
+        if planes[castling_base + 1, 0, 0] > 0.5:
             castling += "q"
     if not castling:
         castling = "-"
 
     # En passant square
-    ep_r, ep_c = np.where(planes[16] > 0.5)
+    ep_r, ep_c = np.where(planes[ep_plane] > 0.5)
     if len(ep_r) > 0:
         r, c = int(ep_r[0]), int(ep_c[0])
         file_char = chr(ord("a") + c)
@@ -107,7 +115,7 @@ def decode_planes_to_fen(
         ep_str = "-"
 
     # Halfmove clock
-    halfmove = int(round(float(planes[17, 0, 0]) * 100.0))
+    halfmove = int(round(float(planes[halfmove_plane, 0, 0]) * 100.0))
     fullmove = (ply // 2) + 1
 
     return f"{placement} {color_str} {castling} {ep_str} {halfmove} {fullmove}"

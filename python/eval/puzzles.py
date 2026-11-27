@@ -9,6 +9,7 @@ Contract:
 
 from __future__ import annotations
 
+import copy
 import csv
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -112,10 +113,18 @@ class PuzzleEvaluator:
                 "zeropawn_cpp extension module is not installed or compiled. "
                 "Compile it first using 'python cli.py build compile' or 'cmake --build build'."
             )
-        self.model = model
         self.device = device
+        try:
+            first_param = next(model.parameters())
+            model_device = str(first_param.device)
+        except (StopIteration, AttributeError, TypeError):
+            model_device = None
+        if model_device is not None and not model_device.startswith(str(self.device)):
+            self.model = copy.deepcopy(model).to(self.device)
+        else:
+            self.model = model
+            self.model.to(self.device)
         self.model.eval()
-        self.model.to(self.device)
         self.puzzles = puzzles if puzzles is not None else load_puzzles(puzzle_csv_path)
         self.search_mode = check_search_mode(search_mode)
         from python.hardware.profile import resolve_batch_size

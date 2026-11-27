@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import random
@@ -27,6 +28,7 @@ from python.common.artifacts import (
     ProductionWriteTicket,
     artifact_lock,
     assert_safe_artifact_destination,
+    is_production_artifact,
     resolve_artifact_path,
 )
 from python.model.checkpoint_schema import (
@@ -316,6 +318,7 @@ class RLTrainer:
         gpu_cache_capacity: Optional[int] = None,
         policy_target_temp: float = 0.5,
         entropy_bonus: float = 0.001,
+        entropy_bonus_end: Optional[float] = None,
         artifact_ticket: Optional[ProductionWriteTicket] = None,
         label: str = "rl-trainer",
         normalize_policy_by_batch: bool = False,
@@ -338,7 +341,10 @@ class RLTrainer:
             self.device = torch.device(device)
         self.device_type: str = self.device.type
 
-        self.model = model.to(self.device)
+        if self.device.type == "cuda":
+            self.model = model.to(self.device, memory_format=torch.channels_last)
+        else:
+            self.model = model.to(self.device)
         self.replay_buffer = replay_buffer
         self.batch_size = batch_size
         self.push_freq = push_freq
@@ -358,6 +364,14 @@ class RLTrainer:
         self.sync_weights_path = resolve_artifact_path(sync_weights_path)
         self.sync_weights_path.parent.mkdir(parents=True, exist_ok=True)
         self.artifact_ticket = artifact_ticket
+        if self.artifact_ticket is None and is_production_artifact(self.checkpoint_dir):
+            num_blocks = int(getattr(self.model, "num_blocks", 0))
+            num_filters = int(getattr(self.model, "num_filters", 0))
+            if num_blocks >= 12 and num_filters >= 128:
+                self.artifact_ticket = ProductionWriteTicket.issue_for_launcher(
+                    "train_rl:production_model",
+                    reason=f"production scale ({num_blocks}x{num_filters}) RL training checkpoint_dir={self.checkpoint_dir}",
+                )
 
         self.reload_queue = reload_queue
         self.direct_server = direct_server
@@ -395,6 +409,9 @@ class RLTrainer:
                 "sharpening); only override deliberately."
             )
         self.entropy_bonus = float(entropy_bonus)
+        self.entropy_bonus_end: Optional[float] = (
+            float(entropy_bonus_end) if entropy_bonus_end is not None else None
+        )
         self.normalize_policy_by_batch = bool(normalize_policy_by_batch)
 
         # Optimizer: SGD with momentum 0.9 and weight decay 1e-4
@@ -479,6 +496,7 @@ class RLTrainer:
                 "push_freq": int(push_freq),
                 "policy_target_temp": float(policy_target_temp),
                 "entropy_bonus": float(entropy_bonus),
+                "entropy_bonus_end": self.entropy_bonus_end,
             },
         )
         self.provenance: Dict[str, Any] = {}
@@ -785,7 +803,7 @@ class RLTrainer:
                 self._assert_buffer_pairing(
                     snapshot,
                     path_str,
-                    allow_override=allow_buffer_mismatch or reset_buffer,
+                    allow_override=allow_buffer_mismatch or reset_buffer or warm_start,
                 )
             else:
                 self._restore_buffer_state(
@@ -1584,6 +1602,7 @@ class RLTrainer:
             "num_filters": arch[1],
             "policy_target_temp": self.policy_target_temp,
             "entropy_bonus": self.entropy_bonus,
+            "entropy_bonus_end": self.entropy_bonus_end,
             "base_lr": self.base_lr,
             "min_lr": self.min_lr,
             "momentum": self.momentum,
@@ -1747,9 +1766,25 @@ class RLTrainer:
         self._last_sampling_stats = self._sampling_stats_from_batch(batch_dict)
 
         if self.train_stream is not None:
+            caller_stream = (
+                torch.cuda.current_stream(self.device)
+                if self.device.type == "cuda"
+                else None
+            )
             with torch.cuda.stream(self.train_stream):
+                if caller_stream is not None:
+                    self.train_stream.wait_stream(caller_stream)
                 return self._train_step_impl(batch_dict)
         return self._train_step_impl(batch_dict)
+
+    def _current_entropy_bonus(self, step: int) -> float:
+        """Return the entropy bonus at ``step`` (cosine-annealed if ``entropy_bonus_end`` is set)."""
+        if self.entropy_bonus_end is None:
+            return self.entropy_bonus
+        total = max(1, self.total_steps)
+        progress = min(1.0, max(0.0, float(step) / float(total)))
+        cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return self.entropy_bonus_end + (self.entropy_bonus - self.entropy_bonus_end) * cosine_decay
 
     def _skipped_step_metrics(
         self,
@@ -1765,6 +1800,7 @@ class RLTrainer:
         The reported ``step`` is the counter of the last successful update — a
         skipped batch is not optimizer progress and must not advance it.
         """
+        n_full_int = int(full_mask.sum().item())
         return {
             "step": self.step_num,
             "policy_loss": float(policy_loss.item()),
@@ -1773,8 +1809,9 @@ class RLTrainer:
             "lr": float(lr),
             "policy_entropy": float("nan"),
             "target_entropy": float("nan"),
-            "n_full": int(full_mask.sum().item()),
+            "n_full": n_full_int,
             "n_total": int(is_full.numel()),
+            "full_search_fraction": float(n_full_int) / max(1, int(is_full.shape[0])),
             "skipped_batch": True,
             "skip_reason": reason,
             "skipped_step_count": self.skipped_step_count,
@@ -1784,16 +1821,22 @@ class RLTrainer:
         }
 
     def _train_step_impl(self, batch_dict: dict[str, Any]) -> dict[str, Any]:
-        planes = batch_dict["planes"].to(self.device, non_blocking=True)
+        if self.device.type == "cuda":
+            planes = batch_dict["planes"].to(
+                self.device, memory_format=torch.channels_last, non_blocking=True
+            )
+        else:
+            planes = batch_dict["planes"].to(self.device, non_blocking=True)
         visits = batch_dict["visits"].to(self.device, non_blocking=True)
         outcomes = batch_dict["outcomes"].to(self.device, non_blocking=True)
         is_full = batch_dict["is_full_search"].to(self.device, non_blocking=True)
 
-        # LR is a pure function of the checkpointed trainer step (not of the shared
-        # scheduler's internal advance counter); the explicit-step call also keeps
-        # the shared counter in sync so scheduler state stays consistent across save/resume.
-        self.scheduler.step(self.step_num)
-        lr = self.scheduler.get_lr(self.step_num)
+        # LR is a pure function of the 1-based step being executed (step_num + 1);
+        # the explicit-step call also keeps the shared counter in sync so scheduler
+        # state stays consistent across save/resume.
+        step_for_lr = self.step_num + 1
+        self.scheduler.step(step_for_lr)
+        lr = self.scheduler.get_lr(step_for_lr)
         for pg in self.optimizer.param_groups:
             pg["lr"] = lr
 
@@ -1826,17 +1869,15 @@ class RLTrainer:
                 tau = self.policy_target_temp
                 sharpened = full_visits.clamp_min(0) ** (1.0 / tau)
                 target = sharpened / sharpened.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-                # ZC-201: Policy loss normalized by batch size B instead of N_full to avoid stochastic gradient scaling
-                batch_size = max(1, int(is_full.shape[0]))
-                policy_loss = -(target * log_probs).sum() / batch_size
             else:
                 # temp=1.0 keeps the historical raw-visit target (no normalization) per RL-29.
                 target = full_visits
-                if getattr(self, "normalize_policy_by_batch", False):
-                    batch_size = max(1, int(is_full.shape[0]))
-                    policy_loss = -(target * log_probs).sum() / batch_size
-                else:
-                    policy_loss = -(target * log_probs).sum(dim=-1).mean()
+
+            if getattr(self, "normalize_policy_by_batch", False):
+                batch_size = max(1, int(is_full.shape[0]))
+                policy_loss = -(target * log_probs).sum() / batch_size
+            else:
+                policy_loss = -(target * log_probs).sum(dim=-1).mean()
 
             # Entropy regularizer over LEGAL moves (ZC-020).
             # If batch carries an explicit legal_mask, use it; otherwise derive from visits.
@@ -1878,7 +1919,8 @@ class RLTrainer:
             else:
                 wdl_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
 
-        total_loss = policy_loss + 0.5 * wdl_loss - self.entropy_bonus * entropy_reg
+        current_entropy_bonus = self._current_entropy_bonus(step_for_lr)
+        total_loss = policy_loss + 0.5 * wdl_loss - current_entropy_bonus * entropy_reg
 
         # Guard against NaNs/Infs so a bad batch cannot corrupt the live model.
         if not torch.isfinite(total_loss):
@@ -1961,18 +2003,21 @@ class RLTrainer:
         # games they came from. Human/tactical rows carry game id 0 and are
         # excluded from the distinct-game count. Cheap (one small unique()).
         sampled = self._last_sampling_stats
+        n_full_int = int(m[5])
         return {
             "step": self.step_num,
             "policy_loss": float(m[1]),
             "wdl_loss": float(m[2]),
             "total_loss": float(m[0]),
             "lr": float(lr),
+            "grad_norm": float(grad_norm),
             "policy_entropy": float(m[3]),
             "target_entropy": float(m[4]),
-            "n_full": int(m[5]),
+            "n_full": n_full_int,
             "n_total": n_total,
+            "full_search_fraction": float(n_full_int) / max(1, int(is_full.shape[0])),
             "skipped_batch": False,
-            "consecutive_failures": 0,
+            "consecutive_failures": self.consecutive_failures,
             **self._last_sample_mixes,
             **sampled,
         }

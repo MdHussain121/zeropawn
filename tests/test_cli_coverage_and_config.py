@@ -28,6 +28,7 @@ from python.cli.main import build_parser, main
 from python.cli.operations import OPERATIONS_REGISTRY, OPERATIONS_CATALOG
 from python.cli.presets import BUILTIN_PRESETS, get_preset_by_id
 from python.common.env import get_env, set_env
+from python.constants import NUM_PLANES
 from python.train.train_supervised import train_step, train_supervised
 
 
@@ -148,7 +149,7 @@ def test_gradient_accumulation_and_micro_batching():
 
     device = torch.device("cpu")
     batch = {
-        "planes": torch.zeros(8, 19, 8, 8, dtype=torch.float32),
+        "planes": torch.zeros(8, NUM_PLANES, 8, 8, dtype=torch.float32),
         "move": torch.zeros(8, dtype=torch.long),
         "value_target": torch.zeros(8, 3, dtype=torch.float32),
         "ply": torch.zeros(8, dtype=torch.float32),

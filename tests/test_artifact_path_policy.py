@@ -357,3 +357,95 @@ def test_cleanup_sweeps_only_released_lock_sentinels(tmp_path):
     assert sweep_stale_lock_files(artifact) == 1
     assert not owner_file.exists()
     assert lock_file.exists()
+
+
+def test_env_var_production_write_authorization(tmp_path, monkeypatch):
+    """ZEROPAWN_ALLOW_PRODUCTION_WRITE or ZEROPAWN_PRODUCTION_TICKET allows write."""
+    prod = _fake_production_root(tmp_path, monkeypatch)
+    target = prod / "checkpoints_supervised_run" / "best_model.pt"
+    # Unset env var -> fails
+    monkeypatch.delenv("ZEROPAWN_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.delenv("ZEROPAWN_PRODUCTION_TICKET", raising=False)
+    with pytest.raises(ProtectedArtifactWriteError):
+        assert_safe_artifact_destination(target)
+
+    # Set env var -> authorized
+    monkeypatch.setenv("ZEROPAWN_ALLOW_PRODUCTION_WRITE", "1")
+    assert assert_safe_artifact_destination(target) == target
+
+
+def test_rl_trainer_production_model_auto_authorizes_production_destination(
+    tmp_path, monkeypatch
+):
+    """12x128 production model in RLTrainer auto-authorizes writes into production tree."""
+    prod = _fake_production_root(tmp_path, monkeypatch)
+    from python.selfplay.replay_buffer import ReplayBuffer
+    from python.train.train_rl import RLTrainer
+
+    prod_dir = prod / "checkpoints_rl_8hr"
+    buf = ReplayBuffer(buffer_dir=tmp_path / "buf_prod", capacity=64, create_new=True)
+    trainer = RLTrainer(
+        model=ChessNet(num_blocks=12, num_filters=128),
+        replay_buffer=buf,
+        device="cpu",
+        batch_size=8,
+        checkpoint_dir=prod_dir,
+        sync_weights_path=prod_dir / "live_weights.pt",
+    )
+    # Both save_checkpoint and push_weights should succeed without ProtectedArtifactWriteError
+    ckpt_path = trainer.save_checkpoint(prod_dir / "live_weights.pt")
+    assert Path(ckpt_path).exists()
+    trainer.push_weights()
+    assert (prod_dir / "live_weights.pt").exists()
+
+
+def test_train_supervised_auto_authorizes_production_destination(tmp_path, monkeypatch):
+    """train_supervised with checkpoint_dir in production root auto-authorizes saving."""
+    prod = _fake_production_root(tmp_path, monkeypatch)
+    from types import SimpleNamespace
+    import numpy as np
+    from python.constants import PLANES_SHAPE
+    from python.data.build_dataset import save_dataset_split
+    from python.train.train_supervised import train_supervised
+
+    def make_rows(n):
+        return [
+            SimpleNamespace(
+                planes=np.zeros(PLANES_SHAPE, dtype=np.float32),
+                move_idx=0,
+                outcome=0,
+                game_id=i,
+                ply=1,
+                pos_hash=0,
+                legal_mask=np.packbits(np.ones(4672, dtype=bool)),
+                stm=0,
+            )
+            for i in range(n)
+        ]
+
+    ds_dir = tmp_path / "synth"
+    save_dataset_split(ds_dir / "train", make_rows(4), "train")
+    save_dataset_split(ds_dir / "val", make_rows(4), "val")
+
+    prod_ckpt = prod / "checkpoints_supervised_run"
+    metrics = train_supervised(
+        train_dir=ds_dir / "train",
+        val_dir=ds_dir / "val",
+        batch_size=4,
+        micro_batch_size=2,
+        gradient_accumulation_steps=2,
+        base_lr=0.001,
+        warmup_steps=1,
+        epochs=1,
+        max_steps=1,
+        checkpoint_dir=prod_ckpt,
+        num_blocks=2,
+        num_filters=32,
+        num_workers=0,
+        gpu_resident=False,
+        allow_uncertified_data=True,
+        verify_identity="stat",
+    )
+    assert (prod_ckpt / "best_model.pt").is_file()
+
+

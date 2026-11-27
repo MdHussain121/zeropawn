@@ -43,6 +43,7 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         aliases=["color-inversion"],
         help="Test value head sign and perspective across canonical positions.",
     )
+    p_val.add_argument("--checkpoint", "-c", type=str, default=None, help="Model checkpoint path")
     p_val.set_defaults(func=run_diagnose_value_signs)
 
     # 6. Env
@@ -119,9 +120,12 @@ def run_diagnose_guardrails(args: argparse.Namespace) -> int:
 
 
 def run_diagnose_value_signs(args: argparse.Namespace) -> int:
+    cmd_args = []
+    if getattr(args, "checkpoint", None):
+        cmd_args.extend(["--checkpoint", str(args.checkpoint)])
     return execute_script_with_monitoring(
         script_rel_path="scripts/test_value_signs.py",
-        args=[],
+        args=cmd_args,
         op_name="diagnose value-signs",
         description="Value head sign perspective test",
     )

@@ -18,6 +18,7 @@ Optimizations:
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import hashlib
 import logging
 from pathlib import Path
@@ -688,10 +689,18 @@ class MatchRunner:
         cap_policy: str = "exclude",
         opponent_use_book: Optional[bool] = None,
     ) -> None:
-        self.model = model
         self.device = device
+        try:
+            first_param = next(model.parameters())
+            model_device = str(first_param.device)
+        except (StopIteration, AttributeError, TypeError):
+            model_device = None
+        if model_device is not None and not model_device.startswith(str(self.device)):
+            self.model = copy.deepcopy(model).to(self.device)
+        else:
+            self.model = model
+            self.model.to(self.device)
         self.model.eval()
-        self.model.to(self.device)
         self.search_mode = check_search_mode(search_mode)
         if isinstance(batch_size, str) and batch_size.lower() == "auto":
             from python.hardware.profile import resolve_batch_size
@@ -714,6 +723,12 @@ class MatchRunner:
         self._lock = threading.Lock()
 
         # Opening book support with provenance (Audit F-05)
+        if str(openings_path).lower().endswith(".epd") and use_book:
+            logger.warning(
+                "Opening book is DISABLED when using EPD opening suite '%s'.",
+                openings_path,
+            )
+            use_book = False
         self.use_book = use_book
         self.opponent_use_book = use_book if opponent_use_book is None else bool(opponent_use_book)
         self.book_path = str(book_path) if book_path else None
@@ -961,9 +976,9 @@ class MatchRunner:
                 )
             elif game.half_move_clock() >= 60:
                 return _finish(
-                    "inconclusive",
+                    "1/2-1/2",
                     reason="fifty_move_countdown",
-                    outcome_class="capped",
+                    outcome_class="genuine_draw",
                 )
 
             # NOTE: ChessGame.side_to_move() returns bool (True = White to move).
@@ -1359,10 +1374,13 @@ class MatchRunner:
 
         # Cluster-adjusted paired analysis across complete opening pairs (Audit F-16)
         pairs_dict: dict[int, dict[str, float]] = {}
+        discarded_pairs: set[int] = set()
         for g in games:
-            idx = g["opening_idx"]
-            res = g["result"]
-            eng_white = g["engine_is_white"]
+            idx = g.get("opening_idx")
+            if idx is None or idx in discarded_pairs:
+                continue
+            res = g.get("result")
+            eng_white = g.get("engine_is_white")
             if res == "1-0":
                 s = 1.0 if eng_white else 0.0
             elif res == "0-1":
@@ -1377,12 +1395,13 @@ class MatchRunner:
                 pairs_dict[idx]["white" if eng_white else "black"] = s
             else:
                 # Pair contains capped or incomplete game; discard the whole pair
-                if idx in pairs_dict:
-                    del pairs_dict[idx]
-                pairs_dict[idx] = None
+                discarded_pairs.add(idx)
+                pairs_dict.pop(idx, None)
 
         valid_pairs = [
-            (p["white"], p["black"]) for p in pairs_dict.values() if "white" in p and "black" in p
+            (p["white"], p["black"])
+            for idx, p in pairs_dict.items()
+            if idx not in discarded_pairs and p is not None and "white" in p and "black" in p
         ]
         pairing_res = paired_score_and_ci(valid_pairs, confidence=0.95)
 

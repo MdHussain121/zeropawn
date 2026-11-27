@@ -233,6 +233,7 @@ def _bare_runner(cap_policy: str = "exclude") -> SprtMatchRunner:
     runner.candidate_model = None
     runner.base_model = None
     runner.openings = [START_FEN]
+    runner.openings_path = run_sprt_module.DEFAULT_OPENINGS_PATH
     return runner
 
 

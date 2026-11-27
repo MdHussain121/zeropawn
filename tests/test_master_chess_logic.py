@@ -342,11 +342,10 @@ def test_uci_protocol_position_moves_and_illegal_cutoff():
     assert engine.game.full_move_number() == 2
 
     # 2. Position sequence containing an illegal move
-    # e2e4 is legal, INVALID is illegal, e7e5 should be aborted
-    engine.handle_line("position startpos moves e2e4 INVALID e7e5")
-    # After e2e4, turn is Black (side_to_move() is False)
-    assert engine.game.side_to_move() is False
-    assert engine.game.get_fen().split()[1] == "b"
+    # Atomic rejection: INVALID aborts the whole position command and preserves startpos (White to move)
+    assert engine.handle_line("position startpos moves e2e4 INVALID e7e5") is True
+    assert engine.game.side_to_move() is True
+    assert engine.game.get_fen().split()[1] == "w"
 
     # 3. Newgame clears search state
     assert engine.handle_line("ucinewgame") is True

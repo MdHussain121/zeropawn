@@ -17,15 +17,32 @@ import pytest
 import torch
 import torch.nn as nn
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.train.train_supervised import train_step
 
 
 def create_deterministic_model() -> ChessNet:
     torch.manual_seed(123)
-    model = ChessNet(in_channels=19, num_filters=32, num_blocks=2, num_actions=4672)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=32, num_blocks=2, num_actions=4672)
     model.eval()  # Set eval mode to isolate loss accumulation math from BatchNorm sample statistics
     return model
+
+
+def _assert_gradients_match(
+    model_single: ChessNet, model_accum: ChessNet, check_no_nan: bool = False
+) -> None:
+    """Assert gradients match for all parameters that participate in forward()."""
+    for (name1, p1), (_, p2) in zip(
+        model_single.named_parameters(), model_accum.named_parameters()
+    ):
+        if name1.startswith("moves_left"):
+            assert p1.grad is None and p2.grad is None
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"Missing grad for {name1}"
+        if check_no_nan:
+            assert not torch.isnan(p2.grad).any(), f"NaN grad in {name1}"
+        torch.testing.assert_close(p1.grad, p2.grad, rtol=1e-5, atol=1e-6)
 
 
 def test_gradient_accumulation_uniform_equivalence():
@@ -35,7 +52,7 @@ def test_gradient_accumulation_uniform_equivalence():
     # Generate deterministic batch of 8
     torch.manual_seed(42)
     full_batch = {
-        "planes": torch.randn(8, 19, 8, 8),
+        "planes": torch.randn(8, *PLANES_SHAPE),
         "move": torch.randint(0, 4672, (8,)),
         "value_target": torch.tensor(
             [
@@ -98,11 +115,7 @@ def test_gradient_accumulation_uniform_equivalence():
     )
 
     # Gradients must match exactly
-    for (name1, p1), (name2, p2) in zip(
-        model_single.named_parameters(), model_accum.named_parameters()
-    ):
-        assert p1.grad is not None and p2.grad is not None
-        torch.testing.assert_close(p1.grad, p2.grad, rtol=1e-5, atol=1e-6)
+    _assert_gradients_match(model_single, model_accum)
 
 
 def test_gradient_accumulation_uneven_valid_counts():
@@ -115,7 +128,7 @@ def test_gradient_accumulation_uneven_valid_counts():
     # Samples 4-7 (micro2): plies [12, 20, 25, 30] -> all 4 are valid (4 valid)
     # Total valid = 5
     full_batch = {
-        "planes": torch.randn(8, 19, 8, 8),
+        "planes": torch.randn(8, *PLANES_SHAPE),
         "move": torch.randint(0, 4672, (8,)),
         "value_target": torch.ones(8, 3) / 3.0,
         "ply": torch.tensor([5, 6, 8, 15, 12, 20, 25, 30]),
@@ -166,11 +179,7 @@ def test_gradient_accumulation_uneven_valid_counts():
         v_total=5,
     )
 
-    for (name1, p1), (name2, p2) in zip(
-        model_single.named_parameters(), model_accum.named_parameters()
-    ):
-        assert p1.grad is not None and p2.grad is not None
-        torch.testing.assert_close(p1.grad, p2.grad, rtol=1e-5, atol=1e-6)
+    _assert_gradients_match(model_single, model_accum)
 
 
 def test_gradient_accumulation_zero_valid_micro_batch():
@@ -187,7 +196,7 @@ def test_gradient_accumulation_zero_valid_micro_batch():
     val_targets[4:] = 1.0 / 3.0
 
     full_batch = {
-        "planes": torch.randn(8, 19, 8, 8),
+        "planes": torch.randn(8, *PLANES_SHAPE),
         "move": torch.randint(0, 4672, (8,)),
         "value_target": val_targets,
         "ply": torch.tensor([0, 0, 0, 0, 20, 20, 20, 20]),
@@ -241,9 +250,4 @@ def test_gradient_accumulation_zero_valid_micro_batch():
     )
     assert wdl2 > 0.0
 
-    for (name1, p1), (name2, p2) in zip(
-        model_single.named_parameters(), model_accum.named_parameters()
-    ):
-        assert p1.grad is not None and p2.grad is not None
-        assert not torch.isnan(p2.grad).any()
-        torch.testing.assert_close(p1.grad, p2.grad, rtol=1e-5, atol=1e-6)
+    _assert_gradients_match(model_single, model_accum, check_no_nan=True)

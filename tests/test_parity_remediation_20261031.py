@@ -46,10 +46,20 @@ def uniform_batch_planes(batch_planes):
 def _run_in_subprocess(code: str) -> subprocess.CompletedProcess:
     """Run a probe in a fresh interpreter importing the same pyd."""
     pyd_dir = Path(zeropawn_cpp.__file__).parent
+    repo_root = Path(__file__).resolve().parent.parent
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(pyd_dir) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        str(repo_root) + os.pathsep + str(pyd_dir) + os.pathsep + env.get("PYTHONPATH", "")
+    )
+    preamble = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "import python\n"
+        f"if hasattr(os, 'add_dll_directory') and os.path.isdir({str(pyd_dir)!r}):\n"
+        f"    os.add_dll_directory({str(pyd_dir)!r})\n"
+    )
     return subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", preamble + code],
         capture_output=True,
         text=True,
         timeout=300,

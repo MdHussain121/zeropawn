@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import python  # noqa: F401
+from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer
 from python.selfplay.replay_buffer import ReplayBuffer
@@ -38,7 +39,7 @@ def _positions(n: int) -> list[SavedPosition]:
     rng = np.random.default_rng(11)
     out = []
     for i in range(n):
-        planes = (rng.random((19, 8, 8)) < 0.5).astype(np.float32)
+        planes = (rng.random(PLANES_SHAPE) < 0.5).astype(np.float32)
         visits = np.zeros(4672, dtype=np.float32)
         # A peaked multi-move distribution (closer to real MCTS targets than
         # a pure one-hot), normalized exactly like the C++ root aggregation.

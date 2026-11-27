@@ -30,6 +30,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from python.constants import PLANES_SHAPE
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -89,7 +91,7 @@ class EncodeSpy:
         self.snapshots.append(
             {
                 "history_len": game.history_len(),
-                "plane18": float(planes[18].max()),
+                "plane18": float(planes[30].max()),
                 "is_rep": bool(game.is_repetition(1)),
             }
         )
@@ -162,11 +164,11 @@ def test_factory_encodes_the_passed_game_directly_white_repetition():
     # not a FEN reconstruction (which has history_len 0).
     assert encoded_game is game
     assert encoded_game.history_len() == 4
-    assert planes[18].max() == 1.0, "plane 18 (one-fold repetition) must be set"
+    assert planes[30].max() == 1.0, "plane 30 (one-fold repetition) must be set"
     assert np.array_equal(planes, zeropawn_cpp.encode_state(game))
     # Sanity: the FEN reconstruction the old code used would have zeroed it.
     rebuilt = zeropawn_cpp.ChessGame(game.get_fen())
-    assert zeropawn_cpp.encode_state(rebuilt)[18].max() == 0.0
+    assert zeropawn_cpp.encode_state(rebuilt)[30].max() == 0.0
 
 
 def test_factory_encodes_the_passed_game_directly_black_repetition():
@@ -179,7 +181,7 @@ def test_factory_encodes_the_passed_game_directly_black_repetition():
 
     encoded_game, planes = spy.calls[0]
     assert encoded_game is game
-    assert planes[18].max() == 1.0
+    assert planes[30].max() == 1.0
 
 
 def test_factory_preserves_ordinary_positions():
@@ -191,8 +193,8 @@ def test_factory_preserves_ordinary_positions():
 
     encoded_game, planes = spy.calls[0]
     assert encoded_game is game
-    assert planes.shape == (19, 8, 8)
-    assert planes[18].max() == 0.0
+    assert planes.shape == PLANES_SHAPE
+    assert planes[30].max() == 0.0
     assert np.array_equal(planes, zeropawn_cpp.encode_state(game))
     # Full-size, normalized policy over the canonical action space.
     assert len(policy) == 4672

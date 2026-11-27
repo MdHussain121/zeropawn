@@ -17,6 +17,7 @@ import chess
 import chess.pgn
 
 import zeropawn_cpp
+from python.constants import NUM_PLANES
 from python.model.chess_net import ChessNet
 from python.data.fen_utils import decode_planes_to_fen
 from python.data.build_dataset import process_pgn_game, PositionData
@@ -52,11 +53,11 @@ SAMPLE_TEST_GAMES = """
 def test_sanity_overfit_single_batch():
     """Sanity test (a): Model can overfit a single batch to near-zero loss and 100% top-1."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672).to(device)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
 
     batch_size = 16
-    x = torch.randn(batch_size, 19, 8, 8, device=device)
+    x = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
     moves = torch.randint(0, 4672, (batch_size,), device=device)
     wdl = torch.randn(batch_size, 3, device=device).softmax(dim=-1)
 
@@ -85,12 +86,12 @@ def test_sanity_overfit_single_batch():
 def test_sanity_shuffled_labels_near_chance():
     """Sanity test (b): Training on shuffled labels gives near-chance accuracy."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672).to(device)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
     # Generate random training positions and random target moves
     batch_size = 64
-    x = torch.randn(batch_size, 19, 8, 8, device=device)
+    x = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
     shuffled_moves = torch.randint(0, 4672, (batch_size,), device=device)
 
     # Run a few gradient steps on shuffled labels
@@ -103,7 +104,7 @@ def test_sanity_shuffled_labels_near_chance():
         optimizer.step()
 
     # Evaluate on held-out random test batch
-    x_test = torch.randn(batch_size, 19, 8, 8, device=device)
+    x_test = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
     test_targets = torch.randint(0, 4672, (batch_size,), device=device)
 
     model.eval()

@@ -20,6 +20,7 @@ Contract & Change Protocol:
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import json
 import logging
@@ -914,6 +915,7 @@ class Phase4Orchestrator:
             position_sink=sink,
             seed=self.seed,
             pipelined=self.pipelined,
+            max_wait_ms=max_wait_ms,
         )
         self.disable_resign_prob = 0.15
 
@@ -1845,9 +1847,21 @@ class Phase4Orchestrator:
         logger.info(
             f"[EVAL CYCLE] Evaluating {len(self.puzzles) if not max_puzzles else max_puzzles} puzzles..."
         )
+        # Avoid mutating self.trainer.model in-place when train_device != infer_device.
+        eval_model = self.trainer.model
+        if str(self.train_device) != str(self.device):
+            eval_model = copy.deepcopy(self.trainer.model).to(self.device)
+            eval_model.eval()
+        eval_search_mode = (
+            "batched" if hasattr(zeropawn_cpp.MCTS, "search_batched") else "serial"
+        )
         puzzles_to_run = select_puzzle_subset(self.puzzles, max_puzzles)
         evaluator = PuzzleEvaluator(
-            model=self.trainer.model, device=self.device, puzzles=puzzles_to_run
+            model=eval_model,
+            device=self.device,
+            puzzles=puzzles_to_run,
+            search_mode=eval_search_mode,
+            batch_size=16,
         )
         puzzle_res = evaluator.evaluate_policy(batch_size=128)
         solve_rate = puzzle_res["solve_rate"]
@@ -1911,7 +1925,7 @@ class Phase4Orchestrator:
             f"({self.stockfish_nodes} nodes{elo_note})..."
         )
         match_runner = MatchRunner(
-            model=self.trainer.model,
+            model=eval_model,
             device=self.device,
             stockfish_path=self.stockfish_path,
             stockfish_nodes=self.stockfish_nodes,
@@ -1920,7 +1934,10 @@ class Phase4Orchestrator:
             c_puct=2.0,
             openings_path=self.openings_path,
             num_workers=8,
-            search_mode="serial",
+            search_mode=eval_search_mode,
+            batch_size=16,
+            use_book=not str(self.openings_path).lower().endswith(".epd"),
+            enable_value_adjudication=True,
             # Audit RL-27: eval games are seeded from the run's --seed when
             # one is given (previously the match always used the MatchRunner
             # default regardless of the run seed), and the eval-history row

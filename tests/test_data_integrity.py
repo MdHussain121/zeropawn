@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from python.constants import NUM_PLANES, SCHEMA_VERSION
 from python.data.build_dataset import build_binary_dataset, process_pgn_game
 from python.data.dataset_contract import (
     OUTCOME_UNAVAILABLE,
@@ -73,7 +74,7 @@ def make_split(
     value_targets: np.ndarray | None = None,
 ) -> Path:
     split_dir.mkdir(parents=True, exist_ok=True)
-    planes = np.zeros((n, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32)
     for i in range(n):
         planes[i, 0, 0, 0] = (i % 11) / 10.0
     if planes_nan_row is not None:
@@ -91,12 +92,14 @@ def make_split(
         plies if plies is not None else [10 + i for i in range(n)], dtype=np.int16
     )
     plies_arr.tofile(split_dir / "plies.bin")
+    np.zeros(n, dtype=np.uint8).tofile(split_dir / "stm.bin")
     if value_targets is not None:
         value_targets.tofile(split_dir / "value_targets.bin")
     meta = {
         "split": split_dir.name,
         "num_samples": n,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": [NUM_PLANES, 8, 8],
+        "schema_version": SCHEMA_VERSION,
     }
     if metadata:
         meta.update(metadata)
@@ -384,7 +387,7 @@ def test_split_integrity_checks_fail_closed(tmp_path):
         metadata=games_wdl_meta(2),
     )
     # make val2 planes identical to train's first two rows
-    planes = np.zeros((3, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((3, NUM_PLANES, 8, 8), dtype=np.float32)
     for i in range(3):
         planes[i, 0, 0, 0] = (i % 11) / 10.0
     planes[:2].tofile(va2 / "planes.bin")

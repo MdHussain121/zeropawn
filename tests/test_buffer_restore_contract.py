@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.replay_buffer import ReplayBuffer
 from python.train.train_rl import BufferRestoreError, RLTrainer
@@ -32,11 +33,11 @@ def _positions(n: int, start: int = 0):
         visits[i % 4672] = 1.0
         out.append(
             SavedPosition(
-                planes=np.random.rand(19, 8, 8).astype(np.float32),
+                planes=np.random.rand(*PLANES_SHAPE).astype(np.float32),
                 visits=visits,
                 outcome=i % 3,
                 is_full_search=True,
-                model_version=1,
+                model_version=0,
                 game_id=i + 1,  # ring records require game_id > 0 (integrated SR-07 contract)
             )
         )
@@ -214,7 +215,7 @@ def test_empty_live_buffer_with_checkpoint_records_is_refused(tmp_path):
         json.dumps(
             {
                 "capacity": 64,
-                "in_channels": 19,
+                "in_channels": NUM_PLANES,
                 "height": 8,
                 "width": 8,
                 "num_actions": 4672,

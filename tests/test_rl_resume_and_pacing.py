@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import python  # noqa: F401
+from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.replay_buffer import (
     UNKNOWN_MODEL_VERSION,
@@ -252,7 +253,7 @@ def _make_trainer(tmp_path, name: str, reopen: bool = False) -> RLTrainer:
     for i in range(16):
         positions.append(
             SavedPosition(
-                planes=(np.random.rand(19, 8, 8) < 0.5).astype(np.float32),
+                planes=(np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32),
                 visits=_one_hot(i % 4672),
                 outcome=i % 3,
                 is_full_search=True,
@@ -382,7 +383,7 @@ def test_rl_resume_refuses_different_buffer_generation(tmp_path):
 
 
 def _row(plane_val: float) -> np.ndarray:
-    return np.full((19, 8, 8), plane_val, dtype=np.float32)
+    return np.full(PLANES_SHAPE, plane_val, dtype=np.float32)
 
 
 def test_staleness_filter_excludes_unknown_and_stale_rows():

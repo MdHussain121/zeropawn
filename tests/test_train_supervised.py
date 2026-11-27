@@ -1,6 +1,7 @@
 import pytest
 import torch
 import torch.nn as nn
+from python.constants import NUM_PLANES
 from python.model.chess_net import ChessNet
 from python.train.train_supervised import (
     WarmupCosineScheduler,
@@ -47,12 +48,12 @@ def test_compute_accuracy_and_entropy():
 
 
 def test_train_step_dummy_batch():
-    model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     device = torch.device("cpu")
 
     batch = {
-        "planes": torch.randn(2, 19, 8, 8),
+        "planes": torch.randn(2, NUM_PLANES, 8, 8),
         "move": torch.tensor([10, 20], dtype=torch.long),
         "value_target": torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32),
         "ply": torch.tensor([5, 15], dtype=torch.long),
@@ -76,7 +77,7 @@ def test_train_step_dummy_batch():
 
 def test_save_and_resume_checkpoint(tmp_path):
     ckpt_file = tmp_path / "test_ckpt.pt"
-    model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     sched = WarmupCosineScheduler(optimizer, warmup_steps=10, total_steps=100, base_lr=1e-3)
 

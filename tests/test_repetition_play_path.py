@@ -1,16 +1,16 @@
 """Repetition-plane fidelity across the play paths (SR-01 regression tests).
 
-Plane 18 of the 19-plane encoding is the 2-fold repetition flag
+Plane 30 of the 32-plane encoding is the 2-fold repetition flag
 (``is_repetition(1)`` — the position was seen once before). The 2026-10-26
 audit found match/UCI/puzzle play rebuilt a ChessGame from FEN for encoding,
-which has no move history, so plane 18 was always 0 — a systematic
+which has no move history, so the repetition plane was always 0 — a systematic
 train/play input mismatch. These tests pin the corrected behavior:
 
-1. The live-game C++ encoding sets plane 18 on a second occurrence.
+1. The live-game C++ encoding sets plane 30 on a second occurrence.
 2. The UCI ``position startpos moves ...`` path preserves the same semantics.
 3. The match-runner eval callback sees the same planes as the self-play path.
 4. A FEN-rebuilt game genuinely lacks history — the uncertainty must be
-   visible (plane 18 reads 0), never fabricated.
+   visible (plane 30 reads 0), never fabricated.
 5. Threefold adjudication still works through the same history.
 """
 
@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT))
 import python  # noqa: F401
 import zeropawn_cpp
 
-REPETITION_PLANE = 18
+REPETITION_PLANE = 30
 
 
 def _play(game: zeropawn_cpp.ChessGame, uci_moves: list[str]) -> None:

@@ -33,6 +33,7 @@ from python.cli.config import (
 )
 from python.cli.main import build_parser, main
 from python.cli.presets import get_all_presets, get_preset_by_id
+from python.constants import NUM_PLANES, SCHEMA_VERSION
 
 
 def test_config_registry_integrity():
@@ -143,7 +144,7 @@ def _write_hermetic_dataset(root: Path) -> Path:
     for split, count in (("train", n), ("val", 8), ("test", 8)):
         sd = ds / split
         sd.mkdir(parents=True, exist_ok=True)
-        planes = rng.random((count, 19, 8, 8), dtype=np.float32).round()
+        planes = rng.random((count, NUM_PLANES, 8, 8), dtype=np.float32).round()
         planes.tofile(sd / "planes.bin")
         np.asarray([10] * count, dtype=np.int16).tofile(sd / "moves.bin")
         np.zeros(count, dtype=np.uint8).tofile(sd / "outcomes.bin")  # all wins: real WDL labels
@@ -151,11 +152,14 @@ def _write_hermetic_dataset(root: Path) -> Path:
             sd / "game_ids.bin"
         )
         np.asarray([10 + i for i in range(count)], dtype=np.int16).tofile(sd / "plies.bin")
+        np.zeros(count, dtype=np.uint8).tofile(sd / "stm.bin")
         (sd / "metadata.json").write_text(
             json.dumps(
                 {
                     "split": split,
                     "num_samples": count,
+                    "planes_shape": [NUM_PLANES, 8, 8],
+                    "schema_version": SCHEMA_VERSION,
                     "role": "games_wdl",
                     "kind": "games",
                     "label_semantics": {"role": "games_wdl", "wdl_supervised": True},
@@ -191,7 +195,7 @@ def _write_hermetic_dataset(root: Path) -> Path:
         sd = ds / split
         outputs[split] = {
             name: {"sha256": _sha(sd / name)}
-            for name in ("planes.bin", "moves.bin", "outcomes.bin", "game_ids.bin", "plies.bin")
+            for name in ("planes.bin", "moves.bin", "outcomes.bin", "game_ids.bin", "plies.bin", "stm.bin")
         }
     (ds / "build_record.json").write_text(
         json.dumps(

@@ -11,6 +11,7 @@ import torch
 
 import python
 import zeropawn_cpp
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.data.build_opening_dataset import build_opening_dataset
 from python.data.opening_corpus import OpeningCorpus
 from python.model.chess_net import ChessNet
@@ -48,7 +49,7 @@ def test_opening_dataset_builder_and_targets(tmp_path: Path):
     assert len(ds) >= 1
     sample = ds[0]
 
-    assert sample["planes"].shape == (19, 8, 8)
+    assert sample["planes"].shape == PLANES_SHAPE
     assert 0 <= int(sample["move"]) < 4672
     assert int(sample["outcome"]) in (0, 1, 2)
     assert sample["value_target"].shape == (3,)
@@ -63,7 +64,7 @@ def test_opening_training_smoke_step():
 
     B = 4
     batch = {
-        "planes": torch.randn(B, 19, 8, 8),
+        "planes": torch.randn(B, NUM_PLANES, 8, 8),
         "move": torch.randint(0, 4672, (B,)),
         "outcome": torch.randint(0, 3, (B,)),
         "value_target": torch.tensor([[0.3, 0.4, 0.3]] * B, dtype=torch.float32),

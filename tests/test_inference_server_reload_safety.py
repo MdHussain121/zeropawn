@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from python.constants import PLANES_SHAPE  # noqa: E402
 from python.model.chess_net import ChessNet  # noqa: E402
 from python.selfplay.inference_server import (  # noqa: E402
     InferenceServer,
@@ -47,7 +48,22 @@ def _checkpoint_payload(concentrated: bool) -> dict:
     model = ChessNet(num_blocks=1, num_filters=8)
     if concentrated:
         with torch.no_grad():
-            model.policy_fc.bias[0] = 20.0
+            if hasattr(model, "policy_fc"):
+                model.policy_fc.bias[0] = 20.0
+            else:
+                # For conv73 head, isolate spatial position (0, 0) channel 0 on
+                # all-zero inputs so action 0 receives +20.0 and all others 0.0.
+                model.stem_bn.bias.fill_(1.0)
+                for block in model.blocks:
+                    block.bn2.weight.zero_()
+                    block.bn2.bias.zero_()
+                model.policy_conv1.weight.zero_()
+                model.policy_conv1.weight[0, 0, 1, 1] = 1.0
+                model.policy_conv1.weight[0, 0, 0, 1] = -1.0
+                model.policy_conv1.weight[0, 0, 1, 0] = -1.0
+                model.policy_conv2.weight.zero_()
+                model.policy_conv2.bias.zero_()
+                model.policy_conv2.weight[0, 0, 0, 0] = 20.0
             model.value_fc2.bias.copy_(torch.tensor([10.0, 0.0, 0.0]))
     return {"model": model.state_dict(), "num_blocks": 1, "num_filters": 8, "step": 1}
 
@@ -66,7 +82,7 @@ def server(tmp_path):
 
 
 def _predict(server, batch: int = 4):
-    states = np.zeros((batch, 19, 8, 8), dtype=np.float32)
+    states = np.zeros((batch, *PLANES_SHAPE), dtype=np.float32)
     policy, wdl, version = server.predict_batch(states)
     return policy, wdl, version
 

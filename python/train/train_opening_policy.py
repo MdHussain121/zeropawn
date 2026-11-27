@@ -92,8 +92,8 @@ def train_opening_step(
 
         # Policy loss: soft-target CE when policy_target available, else legal-masked CE with label smoothing (ZC-017)
         if "policy_target" in batch and batch["policy_target"] is not None:
-            policy_target = batch["policy_target"].to(device, non_blocking=True)
-            log_policy = F.log_softmax(policy_logits, dim=-1)
+            policy_target = batch["policy_target"].to(device, non_blocking=True).float()
+            log_policy = F.log_softmax(policy_logits.float(), dim=-1)
             policy_loss = -(policy_target * log_policy).sum(dim=-1).mean()
         else:
             legal_mask = batch.get("legal_mask")
@@ -105,7 +105,7 @@ def train_opening_step(
 
         # WDL cross-entropy: apply WDL loss mask (ply >= 10, genuine non-synthetic value targets) (ZC-016 / DI-21)
         # Synthetic neutral priors ([0.3, 0.4, 0.3]) are masked to avoid corrupting value predictions on deep opening plies.
-        log_wdl = F.log_softmax(wdl_logits, dim=-1)
+        log_wdl = F.log_softmax(wdl_logits.float(), dim=-1)
         is_synthetic_prior = torch.isclose(
             value_targets,
             torch.tensor([0.30, 0.40, 0.30], device=device, dtype=value_targets.dtype),
@@ -114,10 +114,10 @@ def train_opening_step(
         val_mask = ((plies >= 10) & (value_targets.sum(dim=-1) > 0) & (~is_synthetic_prior)).float()
         valid_count = val_mask.sum()
         if valid_count > 0:
-            per_sample_wdl = -(value_targets * log_wdl).sum(dim=-1)
+            per_sample_wdl = -(value_targets.float() * log_wdl).sum(dim=-1)
             ce_wdl = (per_sample_wdl * val_mask).sum() / valid_count
         else:
-            ce_wdl = torch.tensor(0.0, device=device, dtype=wdl_logits.dtype)
+            ce_wdl = torch.tensor(0.0, device=device, dtype=torch.float32)
 
         total_loss = policy_weight * policy_loss + wdl_weight * ce_wdl
 
@@ -193,8 +193,8 @@ def evaluate_opening_policy(
             with autocast_context:
                 policy_logits, _ = model(planes)
                 if "policy_target" in batch and batch["policy_target"] is not None:
-                    policy_target = batch["policy_target"].to(device, non_blocking=True)
-                    log_policy = F.log_softmax(policy_logits, dim=-1)
+                    policy_target = batch["policy_target"].to(device, non_blocking=True).float()
+                    log_policy = F.log_softmax(policy_logits.float(), dim=-1)
                     p_loss = -(policy_target * log_policy).sum(dim=-1).sum()
                 else:
                     p_loss = F.cross_entropy(policy_logits, moves, reduction="sum")
@@ -518,8 +518,8 @@ def train_opening_policy(
         "lr": lr,
         "mixing_ratio_opening": mixing_ratio_opening,
         "max_steps": max_steps,
-        "num_blocks": actual_blocks,
-        "num_filters": actual_filters,
+        "num_blocks": num_blocks,
+        "num_filters": num_filters,
         "arch_blocks": actual_blocks,
         "arch_filters": actual_filters,
         "seed": seed,

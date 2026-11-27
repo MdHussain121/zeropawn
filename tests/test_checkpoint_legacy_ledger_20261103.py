@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from python.constants import NUM_PLANES  # noqa: E402
 from python.model.checkpoint_schema import (  # noqa: E402
     RUN_STATE_COMPLETED,
     RUN_STATE_CREATED,
@@ -132,11 +133,24 @@ def _legacy_supervised_payload(
 
     torch.manual_seed(7)
     model = ChessNet(num_blocks=2, num_filters=32)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=geometry["base_lr"], weight_decay=1e-4)
+    decay_params = []
+    no_decay_params = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim <= 1 or name.endswith(".bias"):
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    optim_groups = [
+        {"params": decay_params, "weight_decay": 1e-4},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    optimizer = torch.optim.AdamW(optim_groups, lr=geometry["base_lr"])
     # One real optimizer step so AdamW per-param state exists (step tensors).
     for _ in range(max(1, optimizer_steps)):
         optimizer.zero_grad(set_to_none=True)
-        loss = model(torch.randn(2, 19, 8, 8))[0].square().mean()
+        loss = model(torch.randn(2, NUM_PLANES, 8, 8))[0].square().mean()
         loss.backward()
         optimizer.step()
     scheduler = WarmupCosineScheduler(
@@ -351,6 +365,7 @@ def test_current_format_artifact_with_pre_schema_ledger_is_refused():
         "num_blocks": 2,
         "num_filters": 32,
         "run_metadata": ckpt10_shaped_ledger(),  # pre-schema ledger in a new file
+        "provenance": {"provenance_version": 1},
     }
     verdict = validate_checkpoint_schema(
         ckpt,
@@ -392,7 +407,7 @@ class _StubDataset:
         value_target = torch.zeros(3, dtype=torch.float32)
         value_target[idx % 3] = 1.0
         return {
-            "planes": torch.randn(19, 8, 8, dtype=torch.float32),
+            "planes": torch.randn(NUM_PLANES, 8, 8, dtype=torch.float32),
             "move": torch.tensor(idx % 4672, dtype=torch.long),
             "value_target": value_target,
             "ply": torch.tensor(10 + (idx % 5), dtype=torch.long),
@@ -503,7 +518,7 @@ def test_supervised_resume_from_pre_schema_ckpt10_shape_adopts_state(
     # Ledger lineage: the new run records the pre-schema predecessor as-is and
     # the parent checkpoint identity with its hash.
     new_ledger = final["run_metadata"]
-    assert new_ledger["run_state"] == "running"  # the final save precedes completion stamping
+    assert new_ledger["run_state"] == RUN_STATE_COMPLETED
     assert new_ledger["run_type"] == "supervised-resume"
     predecessor = new_ledger["predecessor_run"]
     _assert_ckpt10_shape(predecessor)
@@ -542,7 +557,7 @@ def test_repeated_resume_chain_from_pre_schema_origin(tmp_path, stubbed_supervis
     assert first["step"] == 6
     assert first["run_metadata"]["predecessor_run"]["run_id"] == "20261031-125838-b8868fd6"
 
-    # Second resume: a CURRENT-format artifact with a valid (running) ledger.
+    # Second resume: a CURRENT-format artifact with a valid (completed) ledger.
     # epochs=2 because the first run persisted epoch=1 (range(start_epoch, epochs)).
     ts.train_supervised(
         train_dir=tmp_path / "train",
@@ -565,7 +580,7 @@ def test_repeated_resume_chain_from_pre_schema_origin(tmp_path, stubbed_supervis
     second = torch.load(tmp_path / "ckpt2" / "latest_checkpoint.pt", weights_only=False)
     assert second["step"] == 7
     # The strict path handled the current-format predecessor: state preserved.
-    assert second["run_metadata"]["predecessor_run"]["run_state"] == RUN_STATE_RUNNING
+    assert second["run_metadata"]["predecessor_run"]["run_state"] == RUN_STATE_COMPLETED
     assert second["run_metadata"]["predecessor_run"]["run_id"] == first["run_metadata"]["run_id"]
     # The schedule geometry adopted from the first resume persisted.
     assert second["scheduler"]["warmup_steps"] == 3

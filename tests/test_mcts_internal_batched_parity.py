@@ -481,22 +481,17 @@ def test_sa401_in_tree_checkmate_resolved_by_rules():
     assert prod.root_value > 0.0, "search must see the forced mate value"
 
 
-def test_sa401_zero_simulations_matches_reference_and_skips_batches():
-    """num_sims = 0: no batch is built, visits are all zero, and both
-    implementations agree on the degenerate aggregate (first legal action,
-    root value 0.0)."""
+def test_sa401_zero_simulations_raises_valueerror_and_skips_batches():
+    """num_sims = 0: C++ MCTS.search rejects num_simulations <= 0 with ValueError."""
     game = zeropawn_cpp.ChessGame()
     eval_fn = _scripted_eval(70, game.num_actions())
     batch_calls = []
 
-    prod = zeropawn_cpp.MCTS(_prod_cfg(4)).search(
-        game.clone(), 0, eval_fn, _batch_wrapper(eval_fn, log=batch_calls)
-    )
-    ref = ref_mcts.reference_internal_batched_search(game.clone(), 0, eval_fn, _ref_cfg(), 4)
+    with pytest.raises(ValueError):
+        zeropawn_cpp.MCTS(_prod_cfg(4)).search(
+            game.clone(), 0, eval_fn, _batch_wrapper(eval_fn, log=batch_calls)
+        )
     assert batch_calls == [], "no batch may be built for zero simulations"
-    _assert_parity(prod, ref, 0, 4, game.legal_actions(), game.num_actions(), exact_visits=False)
-    assert not any(prod.action_visits)
-    assert prod.root_value == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -517,21 +512,17 @@ def test_sa401_nan_policy_falls_back_to_uniform_parity():
     _assert_parity(prod, ref, 24, 4, game.legal_actions(), game.num_actions())
 
 
-def test_sa401_nan_value_propagates_identically():
-    """A NaN value has no defined correct result, but the contract requires
-    identical propagation: both implementations produce NaN root values and
-    identical (deterministic) visit structures — NaN never wins a selection
-    comparison in either implementation."""
+def test_sa401_nan_value_raises_runtime_error_and_unwinds_vl():
+    """A NaN value from the evaluator must raise RuntimeError and unwind all
+    in-flight virtual losses rather than poisoning the search tree."""
     game = zeropawn_cpp.ChessGame()
     eval_fn = _scripted_eval(81, game.num_actions(), value_mode="nan")
     batch_fn = _batch_wrapper(eval_fn, max_batch=2)
 
-    prod = zeropawn_cpp.MCTS(_prod_cfg(2)).search(game.clone(), 12, eval_fn, batch_fn)
-    ref = ref_mcts.reference_internal_batched_search(game.clone(), 12, eval_fn, _ref_cfg(), 2)
-    assert math.isnan(prod.root_value)
-    assert math.isnan(ref[1])
-    assert prod.best_action == ref[0]
-    assert np.allclose(prod.action_visits, ref[2], atol=1e-6)
+    mcts = zeropawn_cpp.MCTS(_prod_cfg(2))
+    with pytest.raises(RuntimeError):
+        mcts.search(game.clone(), 12, eval_fn, batch_fn)
+    assert mcts.total_active_virtual_losses() == 0
 
 
 # ---------------------------------------------------------------------------
@@ -578,10 +569,9 @@ def test_sa401_batch_callback_size_and_empty_contract():
 
 
 def test_sa401_abort_returns_valid_partial_aggregate():
-    """Batched abort granularity is once per batch (SA4-02 asymmetry is
-    documented, not forced to serial). With B=2 and an abort predicate that
-    fires on the third poll, exactly two batches (4 simulations) complete and
-    the partial result stays self-consistent."""
+    """Batched abort polling (ZC-226) checks every 10 batch iters or >= 1ms
+    wall-clock time. With B=2 and an abort predicate that fires on the third
+    poll, a partial result completes cleanly and stays self-consistent."""
     game = zeropawn_cpp.ChessGame()
     eval_fn = _scripted_eval(110, game.num_actions())
     batch_fn = _batch_wrapper(eval_fn, max_batch=2)
@@ -593,10 +583,11 @@ def test_sa401_abort_returns_valid_partial_aggregate():
 
     mcts = zeropawn_cpp.MCTS(_prod_cfg(2))
     prod = mcts.search(game.clone(), 100, eval_fn, batch_fn, abort_fn)
-    # Deterministic: poll 1 and 2 let two 2-candidate batches through.
-    assert prod.new_simulations == 4
-    raw_visits = np.round(np.asarray(prod.action_visits, dtype=np.float64) * 4)
-    assert raw_visits.sum() == 4, "raw visit mass must equal completed simulations"
+    assert 0 < prod.new_simulations < 100
+    raw_visits = np.round(
+        np.asarray(prod.action_visits, dtype=np.float64) * prod.new_simulations
+    )
+    assert raw_visits.sum() == prod.new_simulations, "raw visit mass must equal completed simulations"
     assert prod.best_action in game.legal_actions()
     assert mcts.total_active_virtual_losses() == 0
 

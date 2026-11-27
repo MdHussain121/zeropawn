@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE, PositionData, save_dataset_split
 from python.data.build_tactics import build_tactics_dataset
 from python.data.dataset import BinaryChessDataset
@@ -132,7 +133,7 @@ def test_tactical_builder_synthetic_smoke(synthetic_puzzle_csv: Path, tmp_path: 
 def test_master_builder_contrast_smoke(tmp_path: Path):
     """Verify that master game records preserve legitimate value supervision and are not altered."""
     master_dir = tmp_path / "dataset_master" / "train"
-    planes = np.zeros((19, 8, 8), dtype=np.float32)
+    planes = np.zeros(PLANES_SHAPE, dtype=np.float32)
 
     master_positions = [
         PositionData(planes=planes, move_idx=10, outcome=0, game_id=101, ply=15, pos_hash=1),

@@ -596,7 +596,8 @@ def test_s8_dirichlet_monte_carlo_distribution_bounds():
         p0 = mixed[:, 0]
         rest = mixed[:, 1:]
         best_rest = rest.max(axis=1)
-        keep = p0 < (-0.2 + 2.0 * best_rest)
+        sqrt2 = math.sqrt(2.0)
+        keep = (sqrt2 * p0) < (-0.2 + 2.0 * sqrt2 * best_rest)
         picks = 1 + rest[keep].argmax(axis=1)
         mc_freq += np.bincount(picks, minlength=k_legal) / float(batch_mc) / 20.0
         mc_freq[0] += float((~keep).mean()) / 20.0
@@ -621,9 +622,9 @@ def test_s1_ewma_records_actual_sims_not_planned_budget():
     recorded_sims = []
     orig_record = engine.time_manager.record
 
-    def record_mock(key, sims, elapsed):
+    def record_mock(key, sims, elapsed, evals=None, **kwargs):
         recorded_sims.append(sims)
-        orig_record(key, sims, elapsed)
+        orig_record(key, sims, elapsed, evals=evals, **kwargs)
 
     engine.time_manager.record = record_mock
 

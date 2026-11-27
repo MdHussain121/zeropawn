@@ -23,6 +23,7 @@ from python.cli.config import (
 )
 from python.cli.main import build_parser, execute_operation_from_interactive
 from python.cli.operations import OPERATIONS_REGISTRY, OpArgument, OperationDef
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.train.train_supervised import train_supervised
 
@@ -231,11 +232,11 @@ def test_synthetic_end_to_end_pipeline(tmp_path):
     assert ckpt_data.get("_optimizer_type") == "AdamW"
     assert ckpt_data.get("run_metadata", {}).get("seed") == 1234
 
-    model = ChessNet(in_channels=19, num_filters=32, num_blocks=2, num_actions=4672)
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=32, num_blocks=2, num_actions=4672)
     model.load_state_dict(ckpt_data["model"])
     model.eval()
 
-    sample_input = torch.randn(1, 19, 8, 8)
+    sample_input = torch.randn(1, NUM_PLANES, 8, 8)
     pol_logits, val_logits = model(sample_input)
     assert pol_logits.shape == (1, 4672)
     assert val_logits.shape == (1, 3)
@@ -256,7 +257,7 @@ def test_synthetic_end_to_end_window_skip(tmp_path):
     def rows(n, outcomes, nan_row=None):
         out = []
         for i in range(n):
-            planes = rng.random((19, 8, 8), dtype=np.float32)
+            planes = rng.random(PLANES_SHAPE, dtype=np.float32)
             if nan_row is not None and i == nan_row:
                 planes[0, 0, 0] = float("nan")
             out.append(

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer, run_inference_server_process
 from python.selfplay.ipc import SharedMemoryPool, WorkerSlotAllocator
@@ -36,7 +37,7 @@ def test_inference_server_bfloat16_shapes(tmp_path):
     server = InferenceServer(checkpoint_path=ckpt_path)
 
     batch_size = 256
-    dummy_states = np.random.randn(batch_size, 19, 8, 8).astype(np.float32)
+    dummy_states = np.random.randn(batch_size, *PLANES_SHAPE).astype(np.float32)
 
     policy_logits, wdl_logits, version = server.predict_batch(dummy_states)
 
@@ -54,7 +55,7 @@ def test_inference_server_checkpoint_hot_reload(tmp_path):
     initial_version = server.model_version
 
     # Run inference before reload
-    dummy_states = np.random.randn(10, 19, 8, 8).astype(np.float32)
+    dummy_states = np.random.randn(10, *PLANES_SHAPE).astype(np.float32)
     p1, w1, v1 = server.predict_batch(dummy_states)
     assert v1 == initial_version
 
@@ -80,7 +81,7 @@ def test_direct_inference_client(tmp_path):
     server = InferenceServer(checkpoint_path=ckpt_path)
     client = DirectInferenceClient(server)
 
-    dummy_states = np.random.randn(16, 19, 8, 8).astype(np.float32)
+    dummy_states = np.random.randn(16, *PLANES_SHAPE).astype(np.float32)
     policy, wdl, version = client.evaluate_leaves(dummy_states)
 
     assert policy.shape == (16, 4672)
@@ -108,7 +109,7 @@ def _worker_subroutine(
 
         for _ in range(num_evals):
             # Batch of 32 leaves per request
-            states = np.random.randn(32, 19, 8, 8).astype(np.float32)
+            states = np.random.randn(32, *PLANES_SHAPE).astype(np.float32)
             p, w, v = client.evaluate_leaves(states)
             assert p.shape == (32, 4672)
             assert w.shape == (32, 3)
@@ -130,7 +131,7 @@ def test_multiprocess_shm_inference_ipc(tmp_path):
     master_shm = SharedMemoryPool(
         name_prefix=shm_prefix,
         capacity=capacity,
-        in_channels=19,
+        in_channels=NUM_PLANES,
         height=8,
         width=8,
         num_actions=4672,
@@ -154,7 +155,7 @@ def test_multiprocess_shm_inference_ipc(tmp_path):
         kwargs=dict(
             shm_pool_prefix=shm_prefix,
             capacity=capacity,
-            in_channels=19,
+            in_channels=NUM_PLANES,
             height=8,
             width=8,
             num_actions=4672,

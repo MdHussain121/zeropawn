@@ -147,12 +147,17 @@ class StockfishEvaluator:
         stockfish_path: Optional[Path | str] = None,
         threads: int = 1,
         hash_mb: int = 64,
+        show_wdl: bool = True,
+        multipv: int = 1,
     ) -> None:
         if stockfish_path is None:
             stockfish_path = get_default_stockfish_path()
         self.path = Path(stockfish_path)
         if not self.path.exists():
             raise FileNotFoundError(f"Stockfish binary not found at {self.path}")
+
+        self.show_wdl = bool(show_wdl)
+        self.multipv = max(1, int(multipv))
 
         self._line_queue: queue.Queue[Optional[str]] = queue.Queue()
         self.proc = subprocess.Popen(
@@ -170,6 +175,10 @@ class StockfishEvaluator:
         self._wait_for("uciok")
         self._send_cmd(f"setoption name Threads value {threads}")
         self._send_cmd(f"setoption name Hash value {hash_mb}")
+        if self.show_wdl:
+            self._send_cmd("setoption name UCI_ShowWDL value true")
+        if self.multipv > 1:
+            self._send_cmd(f"setoption name MultiPV value {self.multipv}")
         self._send_cmd("isready")
         self._wait_for("readyok")
 
@@ -251,14 +260,72 @@ class StockfishEvaluator:
                 self._wait_for("readyok", timeout=5.0)
             self.flush_queue()
 
-    def evaluate_fen(
+    @staticmethod
+    def _parse_info_line(line_str: str) -> Optional[dict[str, Any]]:
+        """Parse a UCI info line for multipv, score (cp/mate), native wdl, and pv move."""
+        if not line_str.startswith("info ") or "score " not in line_str:
+            return None
+        parts = line_str.split()
+
+        pv_idx = 1
+        if "multipv" in parts:
+            try:
+                pv_idx = int(parts[parts.index("multipv") + 1])
+            except (ValueError, IndexError):
+                pv_idx = 1
+
+        cp_val: Optional[float] = None
+        try:
+            score_pos = parts.index("score")
+            score_type = parts[score_pos + 1]
+            if score_type == "cp":
+                cp_val = float(parts[score_pos + 2])
+            elif score_type == "mate":
+                mate_dist = int(parts[score_pos + 2])
+                cp_val = 10000.0 if mate_dist > 0 else -10000.0
+        except (ValueError, IndexError):
+            pass
+
+        if cp_val is None:
+            return None
+
+        wdl_val: Optional[tuple[float, float, float]] = None
+        if "wdl" in parts:
+            try:
+                wdl_pos = parts.index("wdl")
+                w_raw = float(parts[wdl_pos + 1])
+                d_raw = float(parts[wdl_pos + 2])
+                l_raw = float(parts[wdl_pos + 3])
+                total = w_raw + d_raw + l_raw
+                if total > 0:
+                    wdl_val = (w_raw / total, d_raw / total, l_raw / total)
+            except (ValueError, IndexError):
+                pass
+
+        move_uci: Optional[str] = None
+        if "pv" in parts:
+            try:
+                pv_pos = parts.index("pv")
+                if pv_pos + 1 < len(parts):
+                    move_uci = parts[pv_pos + 1]
+            except ValueError:
+                pass
+
+        return {
+            "multipv": pv_idx,
+            "cp": cp_val,
+            "wdl": wdl_val,
+            "move": move_uci,
+        }
+
+    def evaluate_fen_rich(
         self,
         fen: str,
         nodes: int = 10000,
         timeout: float = 30.0,
         clear_hash: bool = True,
-    ) -> float:
-        """Evaluate a FEN position at fixed node count; returns centipawns."""
+    ) -> dict[str, Any]:
+        """Evaluate a FEN position at fixed node count; returns cp, native wdl (if any), and MultiPV list."""
         if not self.is_alive():
             raise RuntimeError(
                 f"Stockfish process is not running (exit code {self.proc.poll() if self.proc else 'unknown'})"
@@ -271,7 +338,7 @@ class StockfishEvaluator:
         self._send_cmd(f"position fen {fen}")
         self._send_cmd(f"go nodes {nodes}")
 
-        last_cp = 0.0
+        pv_map: dict[int, dict[str, Any]] = {}
         bestmove_received = False
         start = time.monotonic()
         while time.monotonic() - start < timeout:
@@ -283,21 +350,18 @@ class StockfishEvaluator:
                 if not self.is_alive() and self._line_queue.empty():
                     raise RuntimeError("Stockfish process terminated unexpectedly during evaluation")
                 continue
-            if "score cp" in line_str:
-                parts = line_str.split()
-                try:
-                    idx = parts.index("cp")
-                    last_cp = float(parts[idx + 1])
-                except (ValueError, IndexError):
-                    pass
-            elif "score mate" in line_str:
-                parts = line_str.split()
-                try:
-                    idx = parts.index("mate")
-                    mate_dist = int(parts[idx + 1])
-                    last_cp = 10000.0 if mate_dist > 0 else -10000.0
-                except (ValueError, IndexError):
-                    pass
+
+            parsed = self._parse_info_line(line_str)
+            if parsed is not None:
+                pv_idx = parsed["multipv"]
+                prev = pv_map.get(pv_idx, {})
+                pv_map[pv_idx] = {
+                    "multipv": pv_idx,
+                    "cp": parsed["cp"],
+                    "wdl": parsed["wdl"] if parsed["wdl"] is not None else prev.get("wdl"),
+                    "move": parsed["move"] if parsed["move"] is not None else prev.get("move"),
+                }
+
             if line_str.startswith("bestmove"):
                 bestmove_received = True
                 break
@@ -306,7 +370,25 @@ class StockfishEvaluator:
             self.recover_from_timeout()
             raise TimeoutError(f"Stockfish evaluation timed out after {timeout}s for FEN: {fen}")
 
-        return last_cp
+        pvs = [pv_map[k] for k in sorted(pv_map)]
+        best_pv = pv_map.get(1) or (pvs[0] if pvs else None)
+        return {
+            "cp": float(best_pv["cp"]) if best_pv is not None else 0.0,
+            "wdl": best_pv["wdl"] if best_pv is not None else None,
+            "pvs": pvs,
+        }
+
+    def evaluate_fen(
+        self,
+        fen: str,
+        nodes: int = 10000,
+        timeout: float = 30.0,
+        clear_hash: bool = True,
+    ) -> float:
+        """Evaluate a FEN position at fixed node count; returns centipawns."""
+        return float(
+            self.evaluate_fen_rich(fen, nodes=nodes, timeout=timeout, clear_hash=clear_hash)["cp"]
+        )
 
     def close(self) -> None:
         try:
@@ -349,15 +431,54 @@ def make_stockfish_cache_key(
     return f"{epd}_{hm}_pos_{nodes}"
 
 
+def build_sparse_policy_target(
+    fen: str,
+    pvs: list[dict[str, Any]],
+    temperature: float = 100.0,
+) -> Optional[np.ndarray]:
+    """Build a sparse soft policy target vector over MultiPV moves using softmax(cp / temperature)."""
+    from python.constants import NUM_ACTIONS
+    import zeropawn_cpp
+
+    valid_pvs = [pv for pv in pvs if pv.get("move")]
+    if not valid_pvs:
+        return None
+
+    max_cp = max(float(pv["cp"]) for pv in valid_pvs)
+    temp = max(1e-6, float(temperature))
+
+    cpp_game = zeropawn_cpp.ChessGame(fen)
+    target = np.zeros(NUM_ACTIONS, dtype=np.float32)
+    for pv in valid_pvs:
+        try:
+            idx = zeropawn_cpp.move_to_index(cpp_game, pv["move"])
+        except Exception:
+            continue
+        if 0 <= idx < NUM_ACTIONS:
+            logit = max(-50.0, min(50.0, (float(pv["cp"]) - max_cp) / temp))
+            target[idx] += math.exp(logit)
+
+    total = float(target.sum())
+    if total <= 0.0:
+        return None
+    target /= total
+    return target
+
+
 def generate_value_targets_for_dataset(
     data_dir: Path | str,
     stockfish_path: Path | str = DEFAULT_STOCKFISH_PATH,
     subset_size: int = 50000,
     node_limit: int = 10000,
     threads: int = 1,
+    multipv: int = 1,
+    show_wdl: bool = True,
+    generate_policy_targets: bool = False,
+    policy_temperature: float = 100.0,
 ) -> None:
-    """Generate Stockfish WDL targets for a subset of the dataset and save value_targets.bin."""
+    """Generate Stockfish WDL targets (and optional MultiPV sparse soft policy targets) for a dataset."""
     from python.cli.common import print_warning
+    from python.constants import NUM_ACTIONS
     from python.data.dataset import BinaryChessDataset
     from python.data.dataset_validation import verify_receipt
     from python.data.fen_utils import decode_planes_to_fen
@@ -382,6 +503,9 @@ def generate_value_targets_for_dataset(
     print(f"Subset size:       {target_subset} positions")
     print(f"Node limit:        {node_limit} nodes/position")
     print(f"Threads:           {threads}")
+    print(f"UCI_ShowWDL:       {show_wdl}")
+    print(f"MultiPV:           {multipv}")
+    print(f"Policy targets:    {generate_policy_targets}")
     print("=" * 60)
 
     is_syzygy = getattr(ds, "is_syzygy", False)
@@ -392,6 +516,18 @@ def generate_value_targets_for_dataset(
         outcome = int(ds.outcomes[i])
         val_targets[i] = blend_targets((0.0, 0.0, 0.0), outcome, is_syzygy=is_syzygy) if is_syzygy else outcome_to_one_hot(outcome)
 
+    policy_targets = None
+    policy_targets_path = dir_path / "policy_targets.bin"
+    if generate_policy_targets:
+        policy_targets = np.memmap(
+            policy_targets_path, dtype=np.float32, mode="w+", shape=(num_samples, NUM_ACTIONS)
+        )
+        policy_targets[:] = 0.0
+        for i in range(num_samples):
+            mv = int(ds.moves[i])
+            if 0 <= mv < NUM_ACTIONS:
+                policy_targets[i, mv] = 1.0
+
     # Side-to-move resolution (audit SLQ-13): prefer the per-row stm sidecar;
     # ply parity is only valid for PGN-rooted game rows.
     stm_path = dir_path / "stm.bin"
@@ -401,7 +537,9 @@ def generate_value_targets_for_dataset(
     rng = np.random.RandomState(42)
     subset_indices = rng.choice(num_samples, size=target_subset, replace=False)
 
-    with StockfishEvaluator(stockfish_path, threads=threads) as sf:
+    with StockfishEvaluator(
+        stockfish_path, threads=threads, show_wdl=show_wdl, multipv=multipv
+    ) as sf:
         for count, idx in enumerate(subset_indices):
             idx = int(idx)
             ply = int(ds.plies[idx])
@@ -413,10 +551,16 @@ def generate_value_targets_for_dataset(
             fen = decode_planes_to_fen(planes, is_white_to_move=is_white, ply=ply)
 
             try:
-                cp = sf.evaluate_fen(fen, nodes=node_limit)
-                sf_wdl = centipawns_to_wdl(cp)
+                res = sf.evaluate_fen_rich(fen, nodes=node_limit)
+                sf_wdl = res["wdl"] if res["wdl"] is not None else centipawns_to_wdl(res["cp"])
                 blended = blend_targets(sf_wdl, outcome, is_syzygy=is_syzygy)
                 val_targets[idx] = blended
+                if policy_targets is not None and res["pvs"]:
+                    soft_pol = build_sparse_policy_target(
+                        fen, res["pvs"], temperature=policy_temperature
+                    )
+                    if soft_pol is not None:
+                        policy_targets[idx] = soft_pol
             except (TimeoutError, RuntimeError):
                 pass
 
@@ -425,6 +569,9 @@ def generate_value_targets_for_dataset(
 
     val_targets.flush()
     print(f"\nSaved Stockfish blended value targets to {val_targets_path}")
+    if policy_targets is not None:
+        policy_targets.flush()
+        print(f"Saved Stockfish sparse soft policy targets to {policy_targets_path}")
 
 
 def main() -> None:
@@ -441,6 +588,25 @@ def main() -> None:
     )
     parser.add_argument("--nodes", type=int, default=10000, help="Nodes per position.")
     parser.add_argument("--threads", type=int, default=1, help="Stockfish threads.")
+    parser.add_argument("--multipv", type=int, default=1, help="Stockfish MultiPV count.")
+    parser.add_argument(
+        "--no-wdl",
+        action="store_false",
+        dest="show_wdl",
+        help="Disable native UCI_ShowWDL and use centipawns_to_wdl logistic fallback.",
+    )
+    parser.add_argument(
+        "--policy-targets",
+        action="store_true",
+        default=False,
+        help="Also generate sparse soft policy_targets.bin from MultiPV moves.",
+    )
+    parser.add_argument(
+        "--policy-temperature",
+        type=float,
+        default=100.0,
+        help="Softmax temperature (in centipawns) for MultiPV soft policy targets.",
+    )
 
     args = parser.parse_args()
     generate_value_targets_for_dataset(
@@ -449,6 +615,10 @@ def main() -> None:
         subset_size=args.subset,
         node_limit=args.nodes,
         threads=args.threads,
+        multipv=args.multipv,
+        show_wdl=args.show_wdl,
+        generate_policy_targets=args.policy_targets,
+        policy_temperature=args.policy_temperature,
     )
 
 

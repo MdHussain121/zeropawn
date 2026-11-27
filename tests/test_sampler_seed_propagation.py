@@ -50,6 +50,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 import python.train.train_supervised as ts_module
+from python.constants import PLANES_SHAPE
 from python.data.dataset import (
     BinaryChessDataset,
     GpuResidentDataLoader,
@@ -59,7 +60,6 @@ from python.data.dataset import (
 from python.model.chess_net import ChessNet
 from python.train.learn_from_mistakes import MistakeLearner, PuzzleItem
 
-PLANES_SHAPE = (19, 8, 8)
 
 
 # ───────────────────── hermetic synthetic dataset writer ─────────────────────

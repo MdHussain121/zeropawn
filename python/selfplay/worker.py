@@ -216,17 +216,9 @@ class WorkerBatchAggregator:
         if self.deterministic:
             states = np.expand_dims(state, axis=0)
             with self.lock:
-                p_logits, w_logits, version = self.client.evaluate_leaves(states)
+                p_probs, scalar_vals, version = self._evaluate_batch_probs(states)
                 self.last_model_version = version
-                p_logits = p_logits.astype(np.float32)
-                w_logits = w_logits.astype(np.float32)
-                w_max = np.max(w_logits, axis=-1, keepdims=True)
-                w_exp = np.exp(w_logits - w_max)
-                w_probs = w_exp / np.sum(w_exp, axis=-1, keepdims=True)
-                p_max = np.max(p_logits, axis=-1, keepdims=True)
-                p_exp = np.exp(p_logits - p_max)
-                p_probs = p_exp / np.sum(p_exp, axis=-1, keepdims=True)
-                scalar_val = float(w_probs[0, 0] - w_probs[0, 2])
+                scalar_val = float(scalar_vals[0])
                 policy = np.ascontiguousarray(p_probs[0], dtype=np.float32)
                 return policy, scalar_val
 
@@ -298,7 +290,7 @@ class WorkerBatchAggregator:
         if not games:
             return []
         entries: List[Tuple[Any, List[Any], threading.Event]] = []
-        need_flush = False
+        full_batches: List[List[Any]] = []
         with self.lock:
             for g in games:
                 if hasattr(g, "num_planes") and g.num_planes() == 3:
@@ -313,19 +305,24 @@ class WorkerBatchAggregator:
                 self.pending.append((state, res_box, evt, arr_time))
                 entries.append((state, res_box, evt))
                 if len(self.pending) >= self.max_batch_size:
-                    need_flush = True
-                    if not self.pending:
-                        self.first_arrival_time = None
-                    else:
-                        self.first_arrival_time = (
-                            self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
-                        )
-            if not need_flush and len(self.pending) == len(entries):
+                    batch = self.pending[: self.max_batch_size]
+                    self.pending = self.pending[self.max_batch_size :]
+                    self.first_arrival_time = (
+                        self.pending[0][3]
+                        if self.pending and len(self.pending[0]) > 3
+                        else (time.perf_counter() if self.pending else None)
+                    )
+                    full_batches.append(batch)
+            if self.pending:
                 self.cond.notify()
-        if need_flush:
+        if full_batches:
             with self._window_lock:
-                self.flush_capacity_count += 1
-            self._flush_locked()
+                self.flush_capacity_count += len(full_batches)
+            for batch in full_batches:
+                if self.pipelined:
+                    self.gpu_queue.put(batch)
+                else:
+                    self._flush_batch(batch)
 
         results: List[Tuple[np.ndarray, float]] = []
         for _, res_box, evt in entries:
@@ -392,21 +389,15 @@ class WorkerBatchAggregator:
                 )
         self._flush_batch(batch)
 
-    def _flush_batch(self, batch: List[Any]) -> None:
-        """Evaluate one snapshot batch and deliver results to its waiters."""
-        t_flush0 = time.perf_counter()
-        try:
-            states = np.stack([item[0] for item in batch], axis=0)
-            t_flush_pack = time.perf_counter() - t_flush0
-            p_logits, w_logits, version = self.client.evaluate_leaves(states)
-            t_unpack0 = time.perf_counter()
-        except Exception as exc:
-            logger.exception("Batched inference RPC failed; failing %d waiters", len(batch))
-            self._fail_batch(batch, exc)
-            return
-        self.last_model_version = version
+    @staticmethod
+    def _logits_to_probs_and_values(
+        p_logits: np.ndarray,
+        w_logits: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute softmax policy probabilities and scalar WDL values on CPU."""
+        p_logits = np.asarray(p_logits, dtype=np.float32)
+        w_logits = np.asarray(w_logits, dtype=np.float32)
 
-        # Check if already softmax probabilities or compute stable softmax
         w_max = np.max(w_logits, axis=-1, keepdims=True)
         w_exp = np.exp(w_logits - w_max)
         w_probs = w_exp / np.sum(w_exp, axis=-1, keepdims=True)
@@ -422,6 +413,36 @@ class WorkerBatchAggregator:
         p_probs = p_exp / np.sum(p_exp, axis=-1, keepdims=True)
 
         scalar_vals = w_probs[:, 0] - w_probs[:, 2]
+        return p_probs, scalar_vals
+
+    def _evaluate_batch_probs(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray, int]:
+        """Evaluate states, preferring on-device softmax when DirectInferenceClient is used."""
+        server = getattr(self.client, "server", None)
+        if server is not None and callable(getattr(server, "predict_probs_batch", None)):
+            p_probs, scalar_vals, version = server.predict_probs_batch(states)
+            if version < 0:
+                raise RuntimeError(
+                    f"Inference server encountered an error (model_version={version})"
+                )
+            return p_probs, scalar_vals, version
+
+        p_logits, w_logits, version = self.client.evaluate_leaves(states)
+        p_probs, scalar_vals = self._logits_to_probs_and_values(p_logits, w_logits)
+        return p_probs, scalar_vals, version
+
+    def _flush_batch(self, batch: List[Any]) -> None:
+        """Evaluate one snapshot batch and deliver results to its waiters."""
+        t_flush0 = time.perf_counter()
+        try:
+            states = np.stack([item[0] for item in batch], axis=0)
+            t_flush_pack = time.perf_counter() - t_flush0
+            p_probs, scalar_vals, version = self._evaluate_batch_probs(states)
+            t_unpack0 = time.perf_counter()
+        except Exception as exc:
+            logger.exception("Batched inference RPC failed; failing %d waiters", len(batch))
+            self._fail_batch(batch, exc)
+            return
+        self.last_model_version = version
 
         for i, item in enumerate(batch):
             policy = np.ascontiguousarray(p_probs[i], dtype=np.float32)
@@ -447,9 +468,9 @@ class WorkerBatchAggregator:
             try:
                 states = np.stack([item[0] for item in batch], axis=0)
                 t_pack = time.perf_counter() - t0
-                p_logits, w_logits, version = self.client.evaluate_leaves(states)
+                p_probs, scalar_vals, version = self._evaluate_batch_probs(states)
                 self.last_model_version = version
-                self.delivery_queue.put((batch, p_logits, w_logits, t_pack))
+                self.delivery_queue.put((batch, p_probs, scalar_vals, t_pack))
             except Exception as exc:
                 logger.exception("Batched inference failed in GPU worker loop; failing waiters")
                 self._fail_batch(batch, exc)
@@ -467,20 +488,9 @@ class WorkerBatchAggregator:
                 self.delivery_queue.task_done()
                 break
 
-            batch, p_logits, w_logits, t_pack = item_pkg
+            batch, p_probs, scalar_vals, t_pack = item_pkg
             t_unpack0 = time.perf_counter()
             try:
-                w_max = np.max(w_logits, axis=-1, keepdims=True)
-                w_exp = np.exp(w_logits - w_max)
-                w_probs = w_exp / np.sum(w_exp, axis=-1, keepdims=True)
-
-                # Stage-1B prior fix (pipelined path): see _flush_locked.
-                p_max = np.max(p_logits, axis=-1, keepdims=True)
-                p_exp = np.exp(p_logits - p_max)
-                p_probs = p_exp / np.sum(p_exp, axis=-1, keepdims=True)
-
-                scalar_vals = w_probs[:, 0] - w_probs[:, 2]
-
                 for i, item in enumerate(batch):
                     policy = np.ascontiguousarray(p_probs[i], dtype=np.float32)
                     item[1][0] = policy
@@ -868,6 +878,17 @@ class SelfPlayGame:
         # everything, so priors survive within a game.
         self.mcts_config.nn_cache_cap = 2048
         self.mcts = zeropawn_cpp.MCTS(self.mcts_config)
+        self._mcts_with_noise = self.mcts
+        no_noise_cfg = zeropawn_cpp.MCTSConfig()
+        no_noise_cfg.c_puct = c_puct
+        no_noise_cfg.fpu_reduction = fpu_reduction
+        no_noise_cfg.virtual_loss = virtual_loss
+        no_noise_cfg.add_noise = False
+        no_noise_cfg.dirichlet_alpha = dirichlet_alpha
+        no_noise_cfg.dirichlet_weight = dirichlet_weight
+        no_noise_cfg.seed = mcts_seed
+        no_noise_cfg.nn_cache_cap = 2048
+        self._mcts_no_noise = zeropawn_cpp.MCTS(no_noise_cfg)
 
         # Game state
         if game_type == "chess":
@@ -896,6 +917,7 @@ class SelfPlayGame:
         from python.eval.match_runner import assert_search_mode_supported
 
         assert_search_mode_supported(self.search_mode, "SelfPlayGame.play_game")
+        noise_enabled = bool(self.mcts_config.add_noise)
         start_time = time.perf_counter()
         resigned = False
         resigned_side_white = None
@@ -978,6 +1000,12 @@ class SelfPlayGame:
             # 2. Playout cap randomization
             is_full_search = self._rng.random() < self.full_search_prob
             num_sims = self.full_search_sims if is_full_search else self.fast_search_sims
+            self.mcts_config.add_noise = bool(noise_enabled and is_full_search)
+            active_mcts = (
+                self._mcts_no_noise
+                if (not is_full_search and self.mcts is self._mcts_with_noise)
+                else self.mcts
+            )
             self.total_simulations += num_sims
             if self.on_sims is not None:
                 self.on_sims(num_sims)
@@ -988,21 +1016,23 @@ class SelfPlayGame:
             if current_model_version > self._last_model_version:
                 if hasattr(self.mcts, "clear"):
                     self.mcts.clear()
+                if hasattr(self._mcts_no_noise, "clear"):
+                    self._mcts_no_noise.clear()
                 self._last_model_version = current_model_version
 
-            if self.search_mode == "batched" and hasattr(self.mcts, "search_batched"):
+            if self.search_mode == "batched" and hasattr(active_mcts, "search_batched"):
                 # Legacy batched entry point (audit H-1): the binding requires
                 # four arguments — (game, sims, batch_size, batch_evaluator) —
                 # where the evaluator receives an (n, state_size) plane array
                 # and returns (policy (n, 4672), values (n,)).
-                search_result = self.mcts.search_batched(
+                search_result = active_mcts.search_batched(
                     self.game,
                     num_sims,
                     max(1, int(self.aggregator.max_batch_size)),
                     self.aggregator.evaluate_planes_batch,
                 )
             else:
-                search_result = self.mcts.search(
+                search_result = active_mcts.search(
                     self.game, num_sims, self.aggregator.evaluate_game_state
                 )
             visit_distribution = np.array(search_result.action_visits, dtype=np.float32)
@@ -1013,7 +1043,7 @@ class SelfPlayGame:
             # owner mutates it GIL-free (formal data race). Sampling here —
             # between searches, on the thread that owns this MCTS — is safe and
             # costs one call per move.
-            self._last_cache_entries = self.mcts.cache_size()
+            self._last_cache_entries = active_mcts.cache_size()
             # 4. Check resignation
             if root_value < self.resign_threshold:
                 if is_white:

@@ -36,6 +36,7 @@ from python.common.progress import (
 DEST_DIR = _repo_root / "data" / "syzygy"
 DEFAULT_MANIFEST_PATH = _repo_root / "docs" / "syzygy_manifest.txt"
 BASE_URL_HTTPS = "https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl"
+BASE_URL_DTZ_HTTPS = "https://tablebase.lichess.ovh/tables/standard/3-4-5-dtz"
 MD5_URL_LICHESS = "https://tablebase.lichess.ovh/tables/standard/md5"
 MD5_URL_SESSE = "https://tablebase.sesse.net/syzygy/3-4-5/checksum.md5"
 
@@ -108,6 +109,24 @@ def get_expected_checksums(manifest_path: Optional[Path | str] = None) -> dict[s
             return {}
 
 
+def get_dtz_checksums() -> dict[str, str]:
+    """Fetch MD5 checksums for 3-4-5 DTZ (.rtbz) files from Lichess mirror if available."""
+    try:
+        req = urllib.request.Request(MD5_URL_LICHESS, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            content = resp.read().decode("utf-8")
+        hashes = {}
+        for line in content.splitlines():
+            line = line.strip()
+            if line.endswith(".rtbz"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    hashes[parts[1]] = parts[0]
+        return hashes
+    except Exception:
+        return {}
+
+
 def compute_sha256(file_path: Path) -> str:
     """Compute SHA-256 hash of a file."""
     hasher = hashlib.sha256()
@@ -129,6 +148,7 @@ def download_single_file(
     filename: str,
     expected_hash_or_record: Union[str, dict[str, Any]],
     dest_dir: Optional[Path] = None,
+    base_url: str = BASE_URL_HTTPS,
 ) -> tuple[str, bool, int, str]:
     dest = dest_dir or DEST_DIR
     dest_path = dest / filename
@@ -137,7 +157,7 @@ def download_single_file(
         expected_sha256 = expected_hash_or_record.get("sha256", "")
         expected_size = expected_hash_or_record.get("size")
     else:
-        expected_sha256 = expected_hash_or_record
+        expected_sha256 = expected_hash_or_record or ""
         expected_size = None
 
     use_sha256 = len(expected_sha256) == 64
@@ -145,11 +165,15 @@ def download_single_file(
     # If already downloaded and valid, skip
     if dest_path.exists():
         if expected_size is None or dest_path.stat().st_size == expected_size:
-            actual_hash = compute_sha256(dest_path) if use_sha256 else compute_md5(dest_path)
-            if actual_hash.lower() == expected_sha256.lower():
-                return filename, True, dest_path.stat().st_size, "cached"
+            if not expected_sha256:
+                if dest_path.stat().st_size > 0:
+                    return filename, True, dest_path.stat().st_size, "cached"
+            else:
+                actual_hash = compute_sha256(dest_path) if use_sha256 else compute_md5(dest_path)
+                if actual_hash.lower() == expected_sha256.lower():
+                    return filename, True, dest_path.stat().st_size, "cached"
 
-    url = f"{BASE_URL_HTTPS}/{filename}"
+    url = f"{base_url.rstrip('/')}/{filename}"
     part_path = dest_path.with_name(filename + ".part")
     max_retries = 3
     for attempt in range(max_retries):
@@ -159,19 +183,27 @@ def download_single_file(
                 data = resp.read()
             with open(part_path, "wb") as f:
                 f.write(data)
-            actual_hash = compute_sha256(part_path) if use_sha256 else compute_md5(part_path)
-            if actual_hash.lower() == expected_sha256.lower():
-                part_path.replace(dest_path)
-                return filename, True, len(data), "downloaded"
-            else:
+            if not expected_sha256:
+                if len(data) > 0:
+                    part_path.replace(dest_path)
+                    return filename, True, len(data), "downloaded"
                 part_path.unlink(missing_ok=True)
                 if attempt == max_retries - 1:
-                    return (
-                        filename,
-                        False,
-                        0,
-                        f"hash_mismatch: got {actual_hash} expected {expected_sha256}",
-                    )
+                    return filename, False, 0, "empty_download"
+            else:
+                actual_hash = compute_sha256(part_path) if use_sha256 else compute_md5(part_path)
+                if actual_hash.lower() == expected_sha256.lower():
+                    part_path.replace(dest_path)
+                    return filename, True, len(data), "downloaded"
+                else:
+                    part_path.unlink(missing_ok=True)
+                    if attempt == max_retries - 1:
+                        return (
+                            filename,
+                            False,
+                            0,
+                            f"hash_mismatch: got {actual_hash} expected {expected_sha256}",
+                        )
         except Exception as e:
             part_path.unlink(missing_ok=True)
             if attempt == max_retries - 1:
@@ -183,7 +215,7 @@ def download_single_file(
 def main():
     setup_logging(log_dir="logs", log_filename="download_syzygy.log")
     parser = argparse.ArgumentParser(
-        description="Download and verify 145 Syzygy 3-4-5 WDL (.rtbw) tablebase files."
+        description="Download and verify Syzygy 3-4-5 WDL (.rtbw) and optional DTZ (.rtbz) tablebase files."
     )
     parser.add_argument(
         "--dest",
@@ -198,10 +230,29 @@ def main():
         default=DEFAULT_MANIFEST_PATH,
         help="Path to authoritative manifest file.",
     )
+    parser.add_argument(
+        "--include-dtz",
+        action="store_true",
+        default=False,
+        help="Also download 3-4-5 DTZ (.rtbz) files from Lichess mirror.",
+    )
+    parser.add_argument(
+        "--tables",
+        type=str,
+        default="wdl",
+        help="Comma-separated table types to download: wdl, dtz, or wdl,dtz (default: wdl).",
+    )
     args = parser.parse_args()
 
     dest_dir = args.dest
     manifest_path = args.manifest
+    requested_tables = {t.strip().lower() for t in args.tables.split(",") if t.strip()}
+    if args.include_dtz:
+        requested_tables.update({"wdl", "dtz"})
+    if not requested_tables or not requested_tables.issubset({"wdl", "dtz"}):
+        parser.error(f"Invalid --tables value {args.tables!r}; expected wdl, dtz, or wdl,dtz")
+    include_wdl = "wdl" in requested_tables
+    include_dtz = "dtz" in requested_tables
 
     ctx = run_context("tablebase-fetch")
     t0 = time.time()
@@ -222,8 +273,9 @@ def main():
     emit_report(
         parameters_table(
             [
-                ("files", "145 x 3-4-5 WDL .rtbw", "default"),
-                ("source", f"{BASE_URL_HTTPS}", "default"),
+                ("tables", ",".join(sorted(requested_tables)), "CLI/default"),
+                ("source_wdl", f"{BASE_URL_HTTPS}", "default"),
+                ("source_dtz", f"{BASE_URL_DTZ_HTTPS}" if include_dtz else "disabled", "default"),
                 ("dest", f"{dest_dir}", "default"),
                 ("manifest", f"{manifest_path}", "authoritative"),
             ]
@@ -232,10 +284,11 @@ def main():
 
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
+        min_free_mb = 450 * (1 if include_wdl else 0) + 600 * (1 if include_dtz else 0)
         free_bytes = shutil.disk_usage(dest_dir).free
-        if free_bytes < 450 * 1024 * 1024:
+        if free_bytes < min_free_mb * 1024 * 1024:
             raise OSError(
-                f"Insufficient disk space for Syzygy download ({free_bytes / (1024*1024):.1f} MB free, need >= 450 MB)"
+                f"Insufficient disk space for Syzygy download ({free_bytes / (1024*1024):.1f} MB free, need >= {min_free_mb} MB)"
             )
         target_files = load_manifest(manifest_path)
     except Exception as e:
@@ -250,7 +303,7 @@ def main():
         emit_report(summary_block("FAILED", time.time() - t0, 1, 1))
         sys.exit(1)
 
-    print(f"Target 3-4-5 WDL files to download/verify: {len(target_files)}")
+    print(f"Manifest 3-4-5 entries: {len(target_files)}")
     if len(target_files) != 145:
         emit_error(
             error_block(
@@ -263,16 +316,26 @@ def main():
         emit_report(summary_block("FAILED", time.time() - t0, 1, 1))
         sys.exit(1)
 
+    download_jobs: list[tuple[str, Union[str, dict[str, Any]], str]] = []
+    if include_wdl:
+        for fn, rec in target_files.items():
+            download_jobs.append((fn, rec, BASE_URL_HTTPS))
+    if include_dtz:
+        dtz_checksums = get_dtz_checksums()
+        for fn in target_files:
+            dtz_fn = fn[:-5] + ".rtbz" if fn.endswith(".rtbw") else fn + ".rtbz"
+            download_jobs.append((dtz_fn, dtz_checksums.get(dtz_fn, ""), BASE_URL_DTZ_HTTPS))
+
     t0 = time.time()
     results = {}
     total_bytes = 0
     mismatches = []
 
-    print("Downloading/verifying files concurrently (8 worker threads)...")
+    print(f"Downloading/verifying {len(download_jobs)} files concurrently (8 worker threads)...")
     with ThreadPoolExecutor(max_workers=8) as executor:
         futures = {
-            executor.submit(download_single_file, fn, rec, dest_dir): fn
-            for fn, rec in target_files.items()
+            executor.submit(download_single_file, fn, rec, dest_dir, base_url): fn
+            for fn, rec, base_url in download_jobs
         }
         completed = 0
         for fut in as_completed(futures):
@@ -280,12 +343,12 @@ def main():
             completed += 1
             if success:
                 total_bytes += size
-                results[fn] = (size, target_files[fn]["sha256"])
-                if completed % 25 == 0 or completed == len(target_files):
+                results[fn] = (size, target_files[fn]["sha256"] if fn in target_files else "")
+                if completed % 25 == 0 or completed == len(download_jobs):
                     emit_report(
                         format_kv_line(
                             [
-                                ("files_done", f"{completed}/{len(target_files)}"),
+                                ("files_done", f"{completed}/{len(download_jobs)}"),
                                 ("mb", f"{total_bytes / (1024 * 1024):.1f}"),
                             ]
                         )
@@ -299,7 +362,7 @@ def main():
         results_table(
             [
                 ("elapsed_s", f"{elapsed:.1f} (M)"),
-                ("files_verified", f"{len(results)}/145 (M, SHA-256)"),
+                ("files_verified", f"{len(results)}/{len(download_jobs)} (M)"),
                 ("total_bytes", f"{total_bytes:,} = {total_bytes / (1024 * 1024):.2f} MiB (M)"),
                 ("mismatches", f"{len(mismatches)} (M)"),
             ]

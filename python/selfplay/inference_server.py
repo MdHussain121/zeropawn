@@ -399,17 +399,17 @@ class InferenceServer:
         return self.last_reload_error is None
 
     @torch.no_grad()
-    def predict_batch(
+    def _predict_impl(
         self,
         states: Union[torch.Tensor, np.ndarray],
+        return_probs: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, int]:
-        """Perform batched forward inference on input states.
+        """Shared batched forward inference helper.
 
-        Args:
-            states: Input tensor/array of shape (B, C, H, W).
-
-        Returns:
-            Tuple of (policy_logits (B, num_actions), wdl_logits (B, 3), model_version).
+        When ``return_probs`` is False, returns ``(policy_logits, wdl_logits, version)``.
+        When ``return_probs`` is True, computes ``softmax(policy_logits)`` and
+        ``P(win) - P(loss)`` on the inference device in ``float32`` before
+        transferring to host NumPy arrays.
         """
         stream_ctx = (
             torch.cuda.stream(self.stream) if self.stream is not None else contextlib.nullcontext()
@@ -438,8 +438,15 @@ class InferenceServer:
                 else:
                     p_logits, w_logits = model(states_t)
 
-                policy_np = p_logits.float().cpu().numpy()
-                wdl_np = w_logits.float().cpu().numpy()
+                if return_probs:
+                    p_probs = torch.softmax(p_logits.float(), dim=-1)
+                    w_probs = torch.softmax(w_logits.float(), dim=-1)
+                    scalar_vals = w_probs[:, 0] - w_probs[:, 2]
+                    out_a_np = p_probs.cpu().numpy()
+                    out_b_np = scalar_vals.cpu().numpy()
+                else:
+                    out_a_np = p_logits.float().cpu().numpy()
+                    out_b_np = w_logits.float().cpu().numpy()
 
             elapsed = time.perf_counter() - start_time
             batch_size = states_t.shape[0]
@@ -454,7 +461,36 @@ class InferenceServer:
                 self._window_batches += 1
                 self._window_time_sec += elapsed
 
-        return policy_np, wdl_np, current_version
+        return out_a_np, out_b_np, current_version
+
+    @torch.no_grad()
+    def predict_batch(
+        self,
+        states: Union[torch.Tensor, np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        """Perform batched forward inference on input states.
+
+        Args:
+            states: Input tensor/array of shape (B, C, H, W).
+
+        Returns:
+            Tuple of (policy_logits (B, num_actions), wdl_logits (B, 3), model_version).
+        """
+        return self._predict_impl(states, return_probs=False)
+
+    @torch.no_grad()
+    def predict_probs_batch(
+        self,
+        states: Union[torch.Tensor, np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        """Perform batched forward inference and compute softmax/value on-device.
+
+        Avoids 4672-way NumPy softmax under the Python GIL on worker threads.
+
+        Returns:
+            Tuple of (policy_probs (B, num_actions) float32, scalar_values (B,) float32, model_version).
+        """
+        return self._predict_impl(states, return_probs=True)
 
     @property
     def avg_batch_fill_rate(self) -> float:

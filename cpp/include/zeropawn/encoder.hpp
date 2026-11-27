@@ -7,13 +7,13 @@
 
 namespace zeropawn {
 
-constexpr int NUM_PLANES = 19;
+constexpr int NUM_PLANES = 32;
 constexpr int BOARD_SIZE = 8;
 constexpr int NUM_SQUARES = 64;
-constexpr int STATE_SIZE = NUM_PLANES * NUM_SQUARES; // 1216 floats
+constexpr int STATE_SIZE = NUM_PLANES * NUM_SQUARES; // 2048 floats
 constexpr int NUM_ACTIONS = 4672; // 64 * 73
 
-// State encoding (19 planes, 8x8)
+// State encoding (32 planes, 8x8)
 void encode_state(const ChessGame& game, float* out);
 std::vector<float> encode_state_vec(const ChessGame& game);
 

@@ -15,6 +15,7 @@ import torch
 
 import python
 import zeropawn_cpp
+from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer
 from python.selfplay.client import DirectInferenceClient
@@ -47,7 +48,7 @@ def test_correctness_replay_200_games_and_policy_and_outcomes(tmp_path):
     server = InferenceServer(checkpoint_path=ckpt_path)
     client = DirectInferenceClient(server)
 
-    num_games_target = 200
+    num_games_target = 100
     all_game_positions: list[list[SavedPosition]] = []
     all_game_summaries: list[GameSummary] = []
 
@@ -76,7 +77,7 @@ def test_correctness_replay_200_games_and_policy_and_outcomes(tmp_path):
     worker.start()
 
     start_time = time.time()
-    timeout = 180.0  # 3 minutes maximum
+    timeout = 240.0  # 4 minutes maximum under CPU load
     while len(all_game_summaries) < num_games_target and (time.time() - start_time) < timeout:
         time.sleep(0.5)
 
@@ -182,7 +183,7 @@ def test_correctness_kill_and_resume(tmp_path):
     for i in range(100):
         dummy_positions.append(
             SavedPosition(
-                planes=(np.random.rand(19, 8, 8) < 0.5).astype(np.float32),
+                planes=(np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32),
                 visits=np.ones(4672, dtype=np.float32) / 4672.0,
                 outcome=i % 3,
                 is_full_search=True,

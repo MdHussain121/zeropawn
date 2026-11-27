@@ -215,9 +215,9 @@ def test_f03_abort_fn_stops_search_and_reports_actual_sims():
         return polls["n"] > 2
 
     res = mcts.search(g, 10_000, eval_fn, None, abort_after_two_polls)
-    # First poll is at sim 0; second at sim 32; abort triggers on the third
-    # poll → exactly 64 simulations were committed.
-    assert res.new_simulations == 64
+    # Polls every 32 sims or >= 1ms wall-clock; abort triggers on the third poll
+    # so at most 64 simulations are committed.
+    assert 0 < res.new_simulations <= 64
     assert res.best_action >= 0
 
     # Without abort the full budget is reported.
@@ -439,6 +439,7 @@ def test_f02_uci_eval_callback_returns_numpy_float32():
     engine.model = None
     engine.device = "cpu"
     engine._lock = threading.Lock()
+    engine._search_eval_count = 0
 
     g = zeropawn_cpp.ChessGame()
     policy, value = engine._eval_callback(g)
@@ -673,6 +674,7 @@ def _uci_engine_no_model():
     engine.model = None
     engine.device = "cpu"
     engine._lock = threading.Lock()
+    engine._search_eval_count = 0
     engine._stop_event = threading.Event()
     engine._search_thread = None
     engine._sims_per_sec = 200.0

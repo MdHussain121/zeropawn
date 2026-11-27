@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import zeropawn_cpp  # noqa: E402
+from python.constants import STATE_SIZE  # noqa: E402
 
 NUM_ACTIONS = 4672
 
@@ -76,7 +77,7 @@ def test_valid_mixed_size_batches_are_supported():
     def ev(planes):
         n = planes.shape[0]
         seen.append(n)
-        assert planes.shape == (n, 1216), planes.shape  # 19*8*8 state_size
+        assert planes.shape == (n, STATE_SIZE), planes.shape
         return (_uniform(n), np.zeros(n, dtype=np.float32))
 
     res = _run(ev, sims=9, batch_size=4)

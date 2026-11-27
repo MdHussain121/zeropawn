@@ -192,8 +192,8 @@ def _select_serial(node: RefNode, parent_q: float, cfg) -> int:
     k = len(node.legal_actions)
     if k == 0:
         return -1
-    total = sum(node.visits)
-    sqrt_total = math.sqrt(float(total))
+    total = sum(node.visits) + sum(node.vl)
+    sqrt_total = math.sqrt(1.0 + float(total))
     best_idx, best_score = 0, -1e9
     for i in range(k):
         n = node.visits[i]
@@ -210,8 +210,8 @@ def _select_vl(node: RefNode, parent_q: float, cfg) -> int:
     k = len(node.legal_actions)
     if k == 0:
         return -1
-    total = sum(node.visits)  # sqrt term excludes in-flight VL (as documented)
-    sqrt_total = math.sqrt(float(total))
+    total = sum(node.visits) + sum(node.vl)  # includes in-flight VL and +1.0 (matches C++)
+    sqrt_total = math.sqrt(1.0 + float(total))
     best_idx, best_score = 0, -1e9
     for i in range(k):
         n = node.visits[i] + node.vl[i]
@@ -278,7 +278,7 @@ def reference_serial_search(
         sim = root_game.clone()
         curr = root
         path: List[Tuple[RefNode, int]] = []
-        parent_q = 0.0
+        parent_q = root.eval_val
         while not curr.is_terminal and curr.legal_actions:
             idx = _select_serial(curr, parent_q, cfg)
             if idx < 0:
@@ -327,11 +327,14 @@ def reference_internal_batched_search(
         target = min(B, num_sims - sims_done)
         candidates = []
         pending_keys = set()
-        for _ in range(target):
+        collided_paths: List[List[Tuple[RefNode, int]]] = []
+        collisions = 0
+        max_collisions = max(1, target)
+        while len(candidates) < target and collisions < max_collisions:
             sim = root_game.clone()
             curr = root
             path: List[Tuple[RefNode, int]] = []
-            parent_q = 0.0
+            parent_q = root.eval_val
             collided = False
             parent_node, action_idx = None, -1
             needs_eval = False
@@ -348,9 +351,7 @@ def reference_internal_batched_search(
                 if curr.children[idx] is None:
                     if (id(curr), idx) in pending_keys:
                         collided = True
-                        for n_, i_ in path:
-                            n_.vl[i_] -= vl_unit
-                        path = []
+                        collided_paths.append(path)
                         break
                     pending_keys.add((id(curr), idx))
                     parent_node, action_idx = curr, idx
@@ -368,7 +369,8 @@ def reference_internal_batched_search(
                     break
                 curr = curr.children[idx]
             if collided:
-                break
+                collisions += 1
+                continue
             if parent_node is None:
                 leaf_val = curr.terminal_val
                 needs_eval = False
@@ -382,6 +384,10 @@ def reference_internal_batched_search(
                     "sim": sim,
                 }
             )
+        for cpath in collided_paths:
+            for n_, i_ in cpath:
+                n_.vl[i_] -= vl_unit
+        collided_paths.clear()
         if not candidates:
             break
         if TRACE is not None:
@@ -459,6 +465,7 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
     root_h = root_game.get_hash()
     policy_root, root_val = eval_fn(root_game)
     cache[root_h] = (list(policy_root), root_val)
+    root.eval_val = float(root_val)
     _set_priors(root, policy_root, cfg, True)
 
     sims_done = 0
@@ -466,18 +473,21 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
         batch: List[dict] = []  # {node, sim, hash, paths}
         pending_index: Dict[int, int] = {}
         hash_index: Dict[int, int] = {}
+        collided_paths: List[List[Tuple[RefNode, int]]] = []
+        collisions = 0
+        max_collisions = max(1, B)
 
-        while sims_done < num_sims and len(batch) < B:
+        while sims_done < num_sims and len(batch) < B and collisions < max_collisions:
             sim = root_game.clone()
             curr = root
             path: List[Tuple[RefNode, int]] = []
-            parent_q = 0.0
+            parent_q = root.eval_val
             consumed = False
 
             while not curr.is_terminal and curr.legal_actions:
                 if id(curr) in pending_index:
-                    for n_, i_ in path:
-                        n_.vl[i_] -= vl_unit
+                    collided_paths.append(path)
+                    collisions += 1
                     consumed = True
                     break
                 idx = _select_vl(curr, parent_q, cfg)
@@ -497,7 +507,7 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
                     break
                 curr = curr.children[idx]
             if consumed:
-                break
+                continue
 
             if curr.is_terminal:
                 _backup(path, curr.terminal_val, vl_unit)
@@ -532,6 +542,11 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
             pending_index[id(curr)] = len(batch) - 1
             hash_index[h] = len(batch) - 1
             sims_done += 1
+
+        for cpath in collided_paths:
+            for n_, i_ in cpath:
+                n_.vl[i_] -= vl_unit
+        collided_paths.clear()
 
         if not batch:
             break

@@ -1,4 +1,5 @@
 #include "zeropawn/mcts.hpp"
+#include "zeropawn/chess_game.hpp"
 #include <chrono>
 #include <cmath>
 #include <algorithm>
@@ -171,14 +172,34 @@ void MCTS::sample_dirichlet(int k, float alpha, std::vector<float>& out_noise) {
     }
 }
 
-std::unique_ptr<MCTS::Node> MCTS::create_node_from_eval(
-    const Game& state, bool is_root, const std::vector<float>& full_policy, float eval_val) {
+MCTS::StateEvalInfo MCTS::extract_state_info(const Game& state) {
+    if (const auto* chess = dynamic_cast<const ChessGame*>(&state)) {
+        auto info = chess->evaluate_terminal_and_actions();
+        return {info.is_terminal, info.terminal_value, std::move(info.legal_actions)};
+    }
+    StateEvalInfo info;
+    info.is_terminal = state.is_terminal();
+    if (info.is_terminal) {
+        info.terminal_val = state.terminal_value();
+        return info;
+    }
+    info.legal_actions = state.legal_actions();
+    if (info.legal_actions.empty()) {
+        info.is_terminal = true;
+        info.terminal_val = 0.0f;
+    }
+    return info;
+}
+
+std::unique_ptr<MCTS::Node> MCTS::create_node_from_info(
+    const Game& state, StateEvalInfo&& info, bool is_root,
+    const std::vector<float>& full_policy, float eval_val) {
     auto node = std::make_unique<Node>();
     // Node identity includes draw-relevant history: a tree built for a
     // position must not validate against a transposition with a different
     // halfmove clock / repetition state (SR-02).
     node->state_hash = MCTS::cache_key(state);
-    node->legal_actions = state.legal_actions();
+    node->legal_actions = std::move(info.legal_actions);
     int k = static_cast<int>(node->legal_actions.size());
 
     node->priors.resize(k, 0.0f);
@@ -187,9 +208,9 @@ std::unique_ptr<MCTS::Node> MCTS::create_node_from_eval(
     node->virtual_losses.resize(k, 0);
     node->children.resize(k);
 
-    if (state.is_terminal()) {
+    if (info.is_terminal) {
         node->is_terminal = true;
-        node->terminal_val = state.terminal_value();
+        node->terminal_val = info.terminal_val;
         return node;
     }
 
@@ -231,24 +252,29 @@ std::unique_ptr<MCTS::Node> MCTS::create_node_from_eval(
     return node;
 }
 
+std::unique_ptr<MCTS::Node> MCTS::create_node_from_eval(
+    const Game& state, bool is_root, const std::vector<float>& full_policy, float eval_val) {
+    StateEvalInfo info = extract_state_info(state);
+    return create_node_from_info(state, std::move(info), is_root, full_policy, eval_val);
+}
+
 std::unique_ptr<MCTS::Node> MCTS::create_node(const Game& state, bool is_root, const Evaluator& evaluator) {
-    if (state.is_terminal()) {
-        return create_node_from_eval(state, is_root, {}, state.terminal_value());
-    }
-    if (state.legal_actions().empty()) {
-        return create_node_from_eval(state, is_root, {}, 0.0f);
+    StateEvalInfo info = extract_state_info(state);
+    if (info.is_terminal) {
+        float tv = info.terminal_val;
+        return create_node_from_info(state, std::move(info), is_root, {}, tv);
     }
 
     const uint64_t h = MCTS::cache_key(state);
     if (const CachedEval* cached = cache_lookup(h)) {
-        return create_node_from_eval(state, is_root, cached->policy, cached->value);
+        return create_node_from_info(state, std::move(info), is_root, cached->policy, cached->value);
     }
 
     auto eval_res = evaluator(state);
     float eval_val = eval_res.second;
     cache_insert(h, std::move(eval_res.first), eval_val);
     const CachedEval* cached = cache_lookup(h);
-    return create_node_from_eval(state, is_root, cached->policy, eval_val);
+    return create_node_from_info(state, std::move(info), is_root, cached->policy, eval_val);
 }
 
 int MCTS::select_action(const Node& node, float parent_q) const {
@@ -257,9 +283,9 @@ int MCTS::select_action(const Node& node, float parent_q) const {
 
     int total_visits = 0;
     for (int i = 0; i < k; ++i) {
-        total_visits += node.visit_counts[i];
+        total_visits += node.visit_counts[i] + node.virtual_losses[i];
     }
-    float sqrt_total = std::sqrt(static_cast<float>(total_visits));
+    float sqrt_total = std::sqrt(1.0f + static_cast<float>(total_visits));
 
     int best_idx = 0;
     float best_score = -1e9f;
@@ -509,13 +535,11 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                 auto sim_state = root_state.clone();
                 std::vector<std::pair<Node*, int>> search_path;
                 SimulationVirtualLossGuard vl_guard(search_path, config_.virtual_loss);
-                // Root FPU: parent_q starts at a constant 0.0 at the root, so
-                // unvisited root children score -(fpu_reduction) + U regardless
-                // of the root evaluation. At every deeper level parent_q is the
-                // negated mean action value of the visited child (-Q_child).
-                // (The DEF-01 record's "-root_eval at root" description does not
-                // match this implementation; see docs/LOGIC_CORRECTNESS_AUDIT.md.)
-                float parent_q = 0.0f;
+                // Root FPU: parent_q starts at root_->eval_val so unvisited
+                // root children score (root_eval - fpu_reduction) + U.
+                // At every deeper level parent_q is the negated mean action
+                // value of the visited child (-Q_child).
+                float parent_q = root_->eval_val;
 
                 // Selection
                 while (!curr_node->is_terminal && curr_node->legal_actions.size() > 0) {
@@ -590,20 +614,30 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
             int action_idx = -1;
             bool needs_eval = false;
             float leaf_val = 0.0f;
+            StateEvalInfo leaf_info;
         };
 
         struct BatchVirtualLossGuard {
             std::vector<Candidate>& candidates;
+            std::vector<std::vector<std::pair<Node*, int>>>& collided_paths;
             int virtual_loss;
             bool committed = false;
 
-            BatchVirtualLossGuard(std::vector<Candidate>& cands, int vl)
-                : candidates(cands), virtual_loss(vl) {}
+            BatchVirtualLossGuard(
+                std::vector<Candidate>& cands,
+                std::vector<std::vector<std::pair<Node*, int>>>& collided,
+                int vl)
+                : candidates(cands), collided_paths(collided), virtual_loss(vl) {}
 
             ~BatchVirtualLossGuard() {
                 if (!committed) {
                     for (auto& cand : candidates) {
                         for (auto& step : cand.search_path) {
+                            step.first->virtual_losses[step.second] -= virtual_loss;
+                        }
+                    }
+                    for (auto& path : collided_paths) {
+                        for (auto& step : path) {
                             step.first->virtual_losses[step.second] -= virtual_loss;
                         }
                     }
@@ -629,15 +663,18 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                 int target_batch = std::min(config_.batch_size, num_simulations - sims_done);
                 std::vector<Candidate> candidates;
                 candidates.reserve(target_batch);
-                BatchVirtualLossGuard vl_guard(candidates, config_.virtual_loss);
+                std::vector<std::vector<std::pair<Node*, int>>> collided_paths;
+                BatchVirtualLossGuard vl_guard(candidates, collided_paths, config_.virtual_loss);
 
                 std::vector<std::pair<Node*, int>> pending_expansions;
+                int collisions = 0;
+                const int max_collisions = std::max(1, target_batch);
 
-                for (int b = 0; b < target_batch; ++b) {
+                while (static_cast<int>(candidates.size()) < target_batch && collisions < max_collisions) {
                     Candidate cand;
                     cand.sim_state = root_state.clone();
                     Node* curr_node = root_.get();
-                    float parent_q = 0.0f;
+                    float parent_q = root_->eval_val;
                     bool collided = false;
 
                     while (!curr_node->is_terminal && !curr_node->legal_actions.empty()) {
@@ -664,10 +701,9 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                                 }
                             }
                             if (collided) {
-                                for (auto& step : cand.search_path) {
-                                    step.first->virtual_losses[step.second] -= config_.virtual_loss;
-                                }
-                                cand.search_path.clear();
+                                // Keep virtual loss active for the remainder of batch gathering
+                                // so subsequent rollouts steer to other branches; revert after loop.
+                                collided_paths.push_back(std::move(cand.search_path));
                                 break;
                             }
 
@@ -675,12 +711,10 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                             cand.parent_node = curr_node;
                             cand.action_idx = action_idx;
 
-                            if (cand.sim_state->is_terminal()) {
+                            cand.leaf_info = extract_state_info(*cand.sim_state);
+                            if (cand.leaf_info.is_terminal) {
                                 cand.needs_eval = false;
-                                cand.leaf_val = cand.sim_state->terminal_value();
-                            } else if (cand.sim_state->legal_actions().empty()) {
-                                cand.needs_eval = false;
-                                cand.leaf_val = 0.0f;
+                                cand.leaf_val = cand.leaf_info.terminal_val;
                             } else {
                                 const uint64_t h = MCTS::cache_key(*cand.sim_state);
                                 if (const CachedEval* cached = cache_lookup(h)) {
@@ -697,7 +731,8 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                     }
 
                     if (collided) {
-                        break;
+                        ++collisions;
+                        continue;
                     }
 
                     if (cand.parent_node == nullptr) {
@@ -708,6 +743,14 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
 
                     candidates.push_back(std::move(cand));
                 }
+
+                // Revert virtual losses from any collided rollouts before evaluation/backup.
+                for (auto& path : collided_paths) {
+                    for (auto& step : path) {
+                        step.first->virtual_losses[step.second] -= config_.virtual_loss;
+                    }
+                }
+                collided_paths.clear();
 
                 if (candidates.empty()) {
                     break;
@@ -734,8 +777,8 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                         cand.leaf_val = eval_res.second;
 
                         const uint64_t h = MCTS::cache_key(*cand.sim_state);
-                        cand.parent_node->children[cand.action_idx] = create_node_from_eval(
-                            *cand.sim_state, false, eval_res.first, cand.leaf_val
+                        cand.parent_node->children[cand.action_idx] = create_node_from_info(
+                            *cand.sim_state, std::move(cand.leaf_info), false, eval_res.first, cand.leaf_val
                         );
                         cache_insert(h, std::move(eval_res.first), cand.leaf_val);
                     }
@@ -743,15 +786,15 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
 
                 for (auto& cand : candidates) {
                     if (!cand.needs_eval && cand.parent_node != nullptr) {
-                        if (cand.sim_state->is_terminal() || cand.sim_state->legal_actions().empty()) {
-                            cand.parent_node->children[cand.action_idx] = create_node_from_eval(
-                                *cand.sim_state, false, {}, cand.leaf_val
+                        if (cand.leaf_info.is_terminal) {
+                            cand.parent_node->children[cand.action_idx] = create_node_from_info(
+                                *cand.sim_state, std::move(cand.leaf_info), false, {}, cand.leaf_val
                             );
                         } else {
                             const uint64_t h = MCTS::cache_key(*cand.sim_state);
                             const CachedEval* cached = cache_lookup(h);
-                            cand.parent_node->children[cand.action_idx] = create_node_from_eval(
-                                *cand.sim_state, false,
+                            cand.parent_node->children[cand.action_idx] = create_node_from_info(
+                                *cand.sim_state, std::move(cand.leaf_info), false,
                                 cached ? cached->policy : std::vector<float>{},
                                 cached ? cached->value : cand.leaf_val
                             );
@@ -809,8 +852,9 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
 
 
 std::unique_ptr<MCTS::Node> MCTS::create_unscored_node(const Game& state) {
+    StateEvalInfo info = extract_state_info(state);
     auto node = std::make_unique<Node>();
-    node->legal_actions = state.legal_actions();
+    node->legal_actions = std::move(info.legal_actions);
     int k = static_cast<int>(node->legal_actions.size());
 
     node->priors.assign(k, k > 0 ? 1.0f / k : 0.0f);
@@ -819,9 +863,9 @@ std::unique_ptr<MCTS::Node> MCTS::create_unscored_node(const Game& state) {
     node->virtual_losses.assign(k, 0);
     node->children.resize(k);
 
-    if (state.is_terminal()) {
+    if (info.is_terminal) {
         node->is_terminal = true;
-        node->terminal_val = state.terminal_value();
+        node->terminal_val = info.terminal_val;
         return node;
     }
     if (k == 0) {
@@ -954,6 +998,7 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
     if (root_cached != nullptr) {
         set_priors(*root, root_cached->policy.data(),
                    static_cast<int>(root_cached->policy.size()), num_actions, true);
+        root->eval_val = root_cached->value;
     } else {
         std::vector<float> root_planes(static_cast<size_t>(state_size));
         root_state.encode_state(root_planes.data());
@@ -963,8 +1008,9 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
             set_priors(*root, root_res.first.data(), have < num_actions ? have : num_actions,
                        num_actions, true);
         }
-        cache_insert(root_h, std::move(root_res.first),
-                     root_res.second.empty() ? 0.0f : root_res.second[0]);
+        float root_eval = root_res.second.empty() ? 0.0f : root_res.second[0];
+        root->eval_val = root_eval;
+        cache_insert(root_h, std::move(root_res.first), root_eval);
     }
 
     struct PendingLeaf {
@@ -998,22 +1044,24 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
         std::unordered_map<uint64_t, size_t> hash_index;
 
         // Gather up to B leaves (selection with virtual loss, optimistic expansion)
-        while (sims_done < num_simulations && static_cast<int>(batch.size()) < B) {
+        std::vector<std::vector<std::pair<Node*, int>>> collided_paths;
+        int collisions = 0;
+        const int max_collisions = std::max(1, B);
+        while (sims_done < num_simulations && static_cast<int>(batch.size()) < B && collisions < max_collisions) {
             Node* curr_node = root.get();
             auto sim_state = root_state.clone();
             std::vector<std::pair<Node*, int>> search_path;
-            float parent_q = 0.0f;
+            float parent_q = root->eval_val;
             bool consumed = false;
 
             while (!curr_node->is_terminal && !curr_node->legal_actions.empty()) {
                 auto pit = pending_index.find(curr_node);
                 if (pit != pending_index.end()) {
                     // Selected an unscored node already pending in this batch.
-                    // Frontier is saturated for this batch: revert virtual loss on aborted rollout
-                    // and break out to flush the accumulated batch to the GPU.
-                    for (auto& step : search_path) {
-                        step.first->virtual_losses[step.second] -= config_.virtual_loss;
-                    }
+                    // Keep virtual loss on this path during batch gathering so subsequent
+                    // rollouts explore other branches; revert after the gathering loop.
+                    collided_paths.push_back(std::move(search_path));
+                    ++collisions;
                     consumed = true;
                     break;
                 }
@@ -1047,8 +1095,7 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
                 curr_node = curr_node->children[action_idx].get();
             }
             if (consumed) {
-                // Saturated frontier: flush currently accumulated batch
-                break;
+                continue;
             }
 
             if (curr_node->is_terminal) {
@@ -1089,6 +1136,14 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
             batch.push_back(std::move(leaf));
             sims_done++;
         }
+
+        // Revert virtual losses from any collided rollouts before evaluation/backup.
+        for (auto& path : collided_paths) {
+            for (auto& step : path) {
+                step.first->virtual_losses[step.second] -= config_.virtual_loss;
+            }
+        }
+        collided_paths.clear();
 
         if (batch.empty()) break;
 

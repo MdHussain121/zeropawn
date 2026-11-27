@@ -36,12 +36,16 @@ class PacingRegulator:
         batch_size: int = 256,
         max_reuse_ratio: int = 16,
         initial_floor: int = 500,
+        cooldown_positions: int = 0,
     ) -> None:
         self.batch_size = max(1, int(batch_size))
         self.max_reuse_ratio = max(1, int(max_reuse_ratio))
         self.initial_floor = max(0, int(initial_floor))
+        self.cooldown_positions = max(0, int(cooldown_positions))
         self.throttled_count = 0
         self.stepped_count = 0
+        self._is_throttled = False
+        self._throttled_at_added = 0
 
     def target_max_step(self, total_added: int) -> int:
         """Compute the maximum allowed RL step for the given position production count."""
@@ -55,7 +59,16 @@ class PacingRegulator:
     def should_step(self, current_step: int, total_added: int) -> bool:
         """Return True if RL trainer is allowed to take a step, False if throttled."""
         target = self.target_max_step(total_added)
-        allowed = current_step <= target
+        allowed = current_step < target
+        if self.cooldown_positions > 0:
+            if self._is_throttled:
+                if allowed and (total_added - self._throttled_at_added) >= self.cooldown_positions:
+                    self._is_throttled = False
+                else:
+                    allowed = False
+            elif not allowed:
+                self._is_throttled = True
+                self._throttled_at_added = total_added
         if allowed:
             self.stepped_count += 1
         else:
@@ -66,3 +79,5 @@ class PacingRegulator:
         """Reset step and throttle counters."""
         self.throttled_count = 0
         self.stepped_count = 0
+        self._is_throttled = False
+        self._throttled_at_added = 0

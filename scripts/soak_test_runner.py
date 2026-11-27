@@ -164,6 +164,12 @@ class SoakTestOrchestrator:
         trainer_model = ChessNet(num_blocks=12, num_filters=128).to(self.device)
         trainer_model.load_state_dict(self.server.model.state_dict())
 
+        from python.common.artifacts import ProductionWriteTicket
+
+        self.artifact_ticket = ProductionWriteTicket.issue_for_launcher(
+            "scripts/soak_test_runner.py",
+            reason=f"soak test checkpoint_dir={self.checkpoint_dir}",
+        )
         self.trainer = RLTrainer(
             model=trainer_model,
             replay_buffer=self.buffer,
@@ -180,6 +186,7 @@ class SoakTestOrchestrator:
             sync_weights_path=self.checkpoint_dir / "live_weights.pt",
             direct_server=self.server,
             use_bfloat16=True,
+            artifact_ticket=self.artifact_ticket,
         )
 
         if self.resumed_checkpoint is not None:

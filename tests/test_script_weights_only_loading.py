@@ -28,6 +28,8 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Dict
+
+from python.constants import PLANES_SHAPE
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -245,7 +247,7 @@ def test_verify_guardrails_loads_legitimate_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(
         vg,
         "load_real_val_positions",
-        lambda *a, **k: [(np.zeros((19, 8, 8), dtype=np.float32), [])] * 2,
+        lambda *a, **k: [(np.zeros(PLANES_SHAPE, dtype=np.float32), [])] * 2,
     )
 
     result = vg.verify_output_differences(checkpoint_path=str(ckpt_path), num_positions=2)

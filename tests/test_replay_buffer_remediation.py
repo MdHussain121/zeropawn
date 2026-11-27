@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.selfplay.replay_buffer import (
     NO_GAME_ID,
     SCHEMA_VERSION,
@@ -52,7 +53,7 @@ def _pos(
     full_search: bool = True,
 ) -> SavedPosition:
     return SavedPosition(
-        planes=planes if planes is not None else np.zeros((19, 8, 8), dtype=np.float32),
+        planes=planes if planes is not None else np.zeros(PLANES_SHAPE, dtype=np.float32),
         visits=visits if visits is not None else _one_hot(game_id % 4672),
         outcome=outcome,
         is_full_search=full_search,
@@ -73,7 +74,7 @@ def test_valid_flush_is_accepted_and_meta_carries_schema_contract(tmp_path):
     meta = json.loads((tmp_path / "b" / "meta.json").read_text(encoding="utf-8"))
     assert meta["schema_version"] == SCHEMA_VERSION
     assert meta["generation"] == 1
-    assert meta["shards"]["planes"]["bytes"] == 16 * 19 * 8 * 8 * 4
+    assert meta["shards"]["planes"]["bytes"] == 16 * NUM_PLANES * 8 * 8 * 4
     assert meta["buffer_id"] == buf.buffer_id
     assert buf.rejected_records == 0
 
@@ -81,8 +82,8 @@ def test_valid_flush_is_accepted_and_meta_carries_schema_contract(tmp_path):
 @pytest.mark.parametrize(
     "mutator,description",
     [
-        (lambda p: setattr(p, "planes", np.full((19, 8, 8), 2.0, np.float32)), "plane > 1"),
-        (lambda p: setattr(p, "planes", np.full((19, 8, 8), np.nan, np.float32)), "NaN plane"),
+        (lambda p: setattr(p, "planes", np.full(PLANES_SHAPE, 2.0, np.float32)), "plane > 1"),
+        (lambda p: setattr(p, "planes", np.full(PLANES_SHAPE, np.nan, np.float32)), "NaN plane"),
         (
             lambda p: setattr(p, "visits", np.full(4672, 0.5, np.float32)),
             "visits not normalized (raw counts)",
@@ -387,7 +388,7 @@ def test_ring_and_cache_apply_the_same_staleness_rule(tmp_path):
     versions = np.array([1] * 10 + [30] * 10, dtype=np.int32)
     game_ids = np.array(list(range(1, 11)) + list(range(101, 111)), dtype=np.int64)
     cache.add_positions(
-        planes=np.zeros((20, 19, 8, 8), np.float32),
+        planes=np.zeros((20, NUM_PLANES, 8, 8), np.float32),
         visits=np.zeros((20, 4672), np.float32),
         outcomes=np.ones(20, dtype=np.int64),
         full_search=np.ones(20, dtype=np.bool_),
@@ -509,7 +510,7 @@ def test_gpu_cache_wraparound_keeps_row_identity(tmp_path):
     cache = GpuResidentReplayCache(capacity=8, device="cpu")
     for base in (0, 6):  # 12 rows into an 8-slot cache → wraparound
         n = 6
-        planes = np.zeros((n, 19, 8, 8), np.float32)
+        planes = np.zeros((n, NUM_PLANES, 8, 8), np.float32)
         gids = np.arange(base + 1, base + 1 + n, dtype=np.int64)
         planes[:, 0, 0, 0] = gids  # identity carrier (cache performs no validation)
         cache.add_positions(
@@ -551,7 +552,7 @@ def test_sampled_batch_preserves_game_ids_end_to_end(tmp_path):
 def test_cache_rows_without_ids_carry_no_game_sentinel(tmp_path):
     cache = GpuResidentReplayCache(capacity=4, device="cpu")
     cache.add_positions(
-        planes=np.zeros((2, 19, 8, 8), np.float32),
+        planes=np.zeros((2, NUM_PLANES, 8, 8), np.float32),
         visits=np.zeros((2, 4672), np.float32),
         outcomes=np.ones(2, dtype=np.int64),
         full_search=np.ones(2, dtype=np.bool_),

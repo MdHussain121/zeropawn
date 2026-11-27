@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import zeropawn_cpp
+from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.worker import SavedPosition
 from python.selfplay.replay_buffer import ReplayBuffer, GpuResidentReplayCache
@@ -45,7 +46,7 @@ def _dummy_pos(i: int) -> SavedPosition:
     # Valid under the insertion-time record contract (audit SR-07): binary
     # planes, normalized visits, game_id > 0. Row identity travels in the
     # visits one-hot slot, never in plane magnitude.
-    planes = np.zeros((19, 8, 8), dtype=np.float32)
+    planes = np.zeros(PLANES_SHAPE, dtype=np.float32)
     visits = np.zeros(4672, dtype=np.float32)
     visits[i % 4672] = 1.0
     return SavedPosition(
@@ -108,7 +109,7 @@ def test_sampler_lock_concurrent_cpu(tmp_path):
     cache = GpuResidentReplayCache(capacity=32, device="cpu")
     # Prefill so samplers never hit an empty cache at thread start.
     cache.add_positions(
-        np.zeros((32, 19, 8, 8), np.float32),
+        np.zeros((32, *PLANES_SHAPE), np.float32),
         np.zeros((32, 4672), np.float32),
         np.zeros(32, dtype=np.int64),
         np.ones(32, dtype=np.bool_),
@@ -120,7 +121,7 @@ def test_sampler_lock_concurrent_cpu(tmp_path):
             for i in range(n):
                 buf.add_position(_dummy_pos(1000 + i))
                 cache.add_positions(
-                    np.zeros((1, 19, 8, 8), np.float32),
+                    np.zeros((1, *PLANES_SHAPE), np.float32),
                     np.zeros((1, 4672), np.float32),
                     np.array([i % 3]),
                     np.array([True]),
@@ -132,12 +133,12 @@ def test_sampler_lock_concurrent_cpu(tmp_path):
         try:
             for _ in range(n):
                 b, _ = buf.sample_batch(16)
-                assert b["planes"].shape == (16, 19, 8, 8)
+                assert b["planes"].shape == (16, *PLANES_SHAPE)
                 assert set(np.unique(b["outcomes"])) <= {0, 1, 2}
                 bt, _ = buf.sample_batch_tensors(16, device="cpu")
-                assert bt["planes"].shape == (16, 19, 8, 8)
+                assert bt["planes"].shape == (16, *PLANES_SHAPE)
                 c = cache.sample_batch(8)
-                assert c["planes"].shape == (8, 19, 8, 8)
+                assert c["planes"].shape == (8, *PLANES_SHAPE)
         except Exception as e:  # noqa: BLE001
             errors.append(e)
 
@@ -165,7 +166,7 @@ def test_hot_reload_lock_cpu(tmp_path):
         torch.save({"model": m.state_dict()}, p)
         ckpts.append(str(p))
     errors: list = []
-    x = np.zeros((4, 19, 8, 8), dtype=np.float32)
+    x = np.zeros((4, *PLANES_SHAPE), dtype=np.float32)
 
     def predictor():
         try:

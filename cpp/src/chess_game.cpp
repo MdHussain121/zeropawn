@@ -235,6 +235,7 @@ bool ChessGame::set_fen(const std::string& fen) {
 
     board_ = temp;
     move_history_.clear();
+    has_prev_board_ = false;
     return true;
 }
 
@@ -326,6 +327,8 @@ bool ChessGame::make_move_uci(const std::string& uci) {
     // chess-library makeMove being non-throwing, either both mutate or
     // neither does.
     move_history_.reserve(move_history_.size() + 1);
+    prev_board_ = board_;
+    has_prev_board_ = true;
     // EXACT en-passant policy, see compute_perft (remediation CR-01).
     board_.makeMove<true>(m);
     move_history_.push_back(m);
@@ -337,6 +340,13 @@ bool ChessGame::unmake_move() {
     chess::Move m = move_history_.back();
     move_history_.pop_back();
     board_.unmakeMove(m);
+    if (move_history_.empty()) {
+        has_prev_board_ = false;
+    } else {
+        prev_board_ = board_;
+        prev_board_.unmakeMove(move_history_.back());
+        has_prev_board_ = true;
+    }
     return true;
 }
 
@@ -431,7 +441,12 @@ bool ChessGame::is_insufficient_material() const {
 }
 
 bool ChessGame::is_game_over() const {
-    return is_checkmate() || is_stalemate() || is_50_move_rule() || is_repetition(2) || is_insufficient_material();
+    if (is_50_move_rule() || is_repetition(2) || is_insufficient_material()) {
+        return true;
+    }
+    chess::Movelist moves;
+    chess::movegen::legalmoves(moves, board_);
+    return moves.empty();
 }
 
 int ChessGame::half_move_clock() const {
@@ -464,15 +479,50 @@ std::unique_ptr<Game> ChessGame::clone() const {
     return std::make_unique<ChessGame>(*this);
 }
 
-std::vector<int> ChessGame::legal_actions() const {
-    auto uci_moves = legal_moves_uci();
+namespace {
+
+std::vector<int> moves_to_actions(const ChessGame& game, const chess::Movelist& moves) {
+    std::vector<std::string> uci_moves;
+    uci_moves.reserve(moves.size());
+    for (const auto& m : moves) {
+        uci_moves.push_back(chess::uci::moveToUci(m));
+    }
+    // Deterministic ordering for legal moves before assigning action indices (ZC-173)
+    std::sort(uci_moves.begin(), uci_moves.end());
     std::vector<int> actions;
     actions.reserve(uci_moves.size());
     for (const auto& uci : uci_moves) {
-        int idx = move_to_index(*this, uci);
+        int idx = move_to_index(game, uci);
         if (idx >= 0) actions.push_back(idx);
     }
     return actions;
+}
+
+} // namespace
+
+std::vector<int> ChessGame::legal_actions() const {
+    chess::Movelist moves;
+    chess::movegen::legalmoves(moves, board_);
+    return moves_to_actions(*this, moves);
+}
+
+ChessGame::TerminalAndActions ChessGame::evaluate_terminal_and_actions() const {
+    TerminalAndActions res;
+    if (is_50_move_rule() || is_repetition(2) || is_insufficient_material()) {
+        res.is_terminal = true;
+        res.terminal_value = 0.0f;
+        return res;
+    }
+    chess::Movelist moves;
+    chess::movegen::legalmoves(moves, board_);
+    if (moves.empty()) {
+        res.is_terminal = true;
+        res.terminal_value = board_.inCheck() ? -1.0f : 0.0f;
+        return res;
+    }
+    res.is_terminal = false;
+    res.legal_actions = moves_to_actions(*this, moves);
+    return res;
 }
 
 void ChessGame::apply_action(int action) {
@@ -526,6 +576,8 @@ void ChessGame::apply_action(int action) {
     }
     // Reserve before mutating the board (see make_move_uci, remediation F-13).
     move_history_.reserve(move_history_.size() + 1);
+    prev_board_ = board_;
+    has_prev_board_ = true;
     // EXACT en-passant policy, see compute_perft (remediation CR-01).
     board_.makeMove<true>(m);
     move_history_.push_back(m);
@@ -538,6 +590,14 @@ bool ChessGame::is_terminal() const {
 float ChessGame::terminal_value() const {
     if (is_checkmate()) return -1.0f;
     return 0.0f;
+}
+
+int ChessGame::num_planes() const {
+    return zeropawn::NUM_PLANES;
+}
+
+int ChessGame::state_size() const {
+    return zeropawn::STATE_SIZE;
 }
 
 void ChessGame::encode_state(float* out) const {

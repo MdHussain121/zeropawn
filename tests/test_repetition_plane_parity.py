@@ -1,6 +1,6 @@
 """Regression tests for the repetition input-plane train/serve skew (audit H-2).
 
-Plane 18 (one-fold repetition flag) is computed from game move history during
+Plane 30 (one-fold repetition flag) is computed from game move history during
 self-play/training. The play-time eval callbacks used to rebuild a
 ``ChessGame`` from FEN before encoding — erasing history — so the plane was
 always zero during UCI/match/puzzle evaluation. After the fix the callbacks
@@ -18,6 +18,9 @@ import numpy as np
 import pytest
 
 import zeropawn_cpp
+from python.constants import PLANES_SHAPE
+
+REPETITION_PLANE = 30
 
 
 @pytest.fixture()
@@ -62,18 +65,18 @@ def uniform_eval_from_planes(planes, game):
 
 
 def test_repetition_plane_set_for_history_game(repetition_game):
-    """Training-side contract: an in-game repetition sets plane 18."""
+    """Training-side contract: an in-game repetition sets the repetition plane."""
     planes = zeropawn_cpp.encode_state(repetition_game)
-    assert planes.shape == (19, 8, 8)
-    assert planes[18].max() == 1.0
+    assert planes.shape == PLANES_SHAPE
+    assert planes[REPETITION_PLANE].max() == 1.0
 
 
 def test_fen_reconstruction_has_no_history(repetition_game):
     """Documented unavailable-history case: a FEN-rooted game cannot know about
-    prior repetitions, so plane 18 stays zero (no fabricated history)."""
+    prior repetitions, so the repetition plane stays zero (no fabricated history)."""
     reborn = zeropawn_cpp.ChessGame(repetition_game.get_fen())
     assert reborn.history_len() == 0
-    assert zeropawn_cpp.encode_state(reborn)[18].max() == 0.0
+    assert zeropawn_cpp.encode_state(reborn)[REPETITION_PLANE].max() == 0.0
 
 
 # ==============================================================================
@@ -97,7 +100,7 @@ def test_uci_eval_callback_encodes_history_game(repetition_game):
     # The encoded game must be the actual passed game (with history), not a
     # FEN round-trip reconstruction (history_len 0).
     assert encoded_game.history_len() == repetition_game.history_len()
-    assert planes[18].max() == 1.0
+    assert planes[REPETITION_PLANE].max() == 1.0
 
 
 def test_uci_batch_eval_callback_encodes_history_game(repetition_game):
@@ -114,7 +117,7 @@ def test_uci_batch_eval_callback_encodes_history_game(repetition_game):
     assert spy.calls, "batch eval callback must encode the passed game"
     encoded_game, planes = spy.calls[0]
     assert encoded_game.history_len() == repetition_game.history_len()
-    assert planes[18].max() == 1.0
+    assert planes[REPETITION_PLANE].max() == 1.0
 
 
 def test_uci_search_receives_history_game(repetition_game):
@@ -137,7 +140,7 @@ def test_uci_search_receives_history_game(repetition_game):
     # The very first evaluation is the root — it carries the repetition.
     root_game, root_planes = spy.calls[0]
     assert root_game.history_len() == repetition_game.history_len()
-    assert root_planes[18].max() == 1.0
+    assert root_planes[REPETITION_PLANE].max() == 1.0
 
 
 def test_uci_batch_evaluator_via_search(repetition_game):
@@ -157,7 +160,7 @@ def test_uci_batch_evaluator_via_search(repetition_game):
     mcts = zeropawn_cpp.MCTS(cfg)
     mcts.search(repetition_game, 8, engine._eval_callback, engine._eval_batch_callback)
     assert spy.calls
-    assert max(planes[18].max() for _, planes in spy.calls) == 1.0
+    assert max(planes[REPETITION_PLANE].max() for _, planes in spy.calls) == 1.0
 
 
 # ==============================================================================
@@ -176,11 +179,11 @@ def test_match_runner_callbacks_encode_history_game(repetition_game):
         policy, value = match_runner.MatchRunner._eval_callback(stub, repetition_game)
         assert len(policy) == repetition_game.num_actions()
         assert spy.calls[0][0].history_len() == repetition_game.history_len()
-        assert spy.calls[0][1][18].max() == 1.0
+        assert spy.calls[0][1][REPETITION_PLANE].max() == 1.0
 
         results = match_runner.MatchRunner._eval_batch_callback(stub, [repetition_game])
         assert len(results) == 1
-        assert spy.calls[-1][1][18].max() == 1.0
+        assert spy.calls[-1][1][REPETITION_PLANE].max() == 1.0
     finally:
         match_runner.zeropawn_cpp = spy._real
 

@@ -6,6 +6,27 @@
 
 namespace zeropawn {
 
+namespace {
+
+void write_piece_planes(const chess::Board& board, chess::Color us,
+                        bool white_to_move, int plane_offset, float* out) {
+    for (int sq = 0; sq < 64; ++sq) {
+        auto p = board.at(chess::Square(sq));
+        if (p != chess::Piece::NONE) {
+            int rank = sq / 8;
+            int file = sq % 8;
+            int r = white_to_move ? rank : (7 - rank);
+            int c = file;
+            int target_plane = (p.color() == us)
+                ? static_cast<int>(p.type())        // 0-5
+                : (6 + static_cast<int>(p.type())); // 6-11
+            out[(plane_offset + target_plane) * 64 + r * 8 + c] = 1.0f;
+        }
+    }
+}
+
+} // namespace
+
 void encode_state(const ChessGame& game, float* out) {
     std::memset(out, 0, STATE_SIZE * sizeof(float));
 
@@ -14,37 +35,27 @@ void encode_state(const ChessGame& game, float* out) {
     chess::Color them = ~us;
     bool white_to_move = (us == chess::Color::WHITE);
 
-    // Planes 0-11: Pieces
-    for (int sq = 0; sq < 64; ++sq) {
-        auto p = board.at(chess::Square(sq));
-        if (p != chess::Piece::NONE) {
-            int rank = sq / 8;
-            int file = sq % 8;
-            int r = white_to_move ? rank : (7 - rank);
-            int c = file;
-            int target_plane = -1;
-            if (p.color() == us) {
-                target_plane = static_cast<int>(p.type()); // 0-5
-            } else {
-                target_plane = 6 + static_cast<int>(p.type()); // 6-11
-            }
-            out[target_plane * 64 + r * 8 + c] = 1.0f;
-        }
+    // Planes 0-11: Current position pieces (t=0)
+    write_piece_planes(board, us, white_to_move, 0, out);
+
+    // Planes 12-23: Previous-ply pieces (t=-1) from current side-to-move's perspective
+    if (game.has_prev_board()) {
+        write_piece_planes(game.prev_board(), us, white_to_move, 12, out);
     }
 
-    // Planes 12-15: Castling rights
+    // Planes 24-27: Castling rights
     auto cr = board.castlingRights();
     bool own_ks = cr.has(us, chess::Board::CastlingRights::Side::KING_SIDE);
     bool own_qs = cr.has(us, chess::Board::CastlingRights::Side::QUEEN_SIDE);
     bool opp_ks = cr.has(them, chess::Board::CastlingRights::Side::KING_SIDE);
     bool opp_qs = cr.has(them, chess::Board::CastlingRights::Side::QUEEN_SIDE);
 
-    if (own_ks) std::fill_n(&out[12 * 64], 64, 1.0f);
-    if (own_qs) std::fill_n(&out[13 * 64], 64, 1.0f);
-    if (opp_ks) std::fill_n(&out[14 * 64], 64, 1.0f);
-    if (opp_qs) std::fill_n(&out[15 * 64], 64, 1.0f);
+    if (own_ks) std::fill_n(&out[24 * 64], 64, 1.0f);
+    if (own_qs) std::fill_n(&out[25 * 64], 64, 1.0f);
+    if (opp_ks) std::fill_n(&out[26 * 64], 64, 1.0f);
+    if (opp_qs) std::fill_n(&out[27 * 64], 64, 1.0f);
 
-    // Plane 16: En passant square. Written only when the ep capture is
+    // Plane 28: En passant square. Written only when the ep capture is
     // actually legal: the chess library normalizes obsolete ep fields on
     // move application (after 1.e4 the FEN keeps "e3" but this plane stays
     // empty). Do NOT assume raw-FEN ep semantics here; train and serve agree
@@ -57,16 +68,21 @@ void encode_state(const ChessGame& game, float* out) {
         int file = sq % 8;
         int r = white_to_move ? rank : (7 - rank);
         int c = file;
-        out[16 * 64 + r * 8 + c] = 1.0f;
+        out[28 * 64 + r * 8 + c] = 1.0f;
     }
 
-    // Plane 17: Halfmove clock / 100.0
+    // Plane 29: Halfmove clock / 100.0
     float hf = static_cast<float>(board.halfMoveClock()) / 100.0f;
-    std::fill_n(&out[17 * 64], 64, hf);
+    std::fill_n(&out[29 * 64], 64, hf);
 
-    // Plane 18: Repetition flag
+    // Plane 30: Repetition flag
     if (game.is_repetition(1)) {
-        std::fill_n(&out[18 * 64], 64, 1.0f);
+        std::fill_n(&out[30 * 64], 64, 1.0f);
+    }
+
+    // Plane 31: History valid mask (1.0 if a previous ply exists, else 0.0)
+    if (game.has_prev_board()) {
+        std::fill_n(&out[31 * 64], 64, 1.0f);
     }
 }
 

@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.model.checkpoint_schema import (
     CURRENT_RL_FORMAT,
     RUN_STATE_CANCELLED,
@@ -37,7 +38,7 @@ from scripts.run_phase4_rl import Phase4Orchestrator
 def _make_dummy_positions(n: int, version: int = 1) -> list[SavedPosition]:
     positions = []
     for i in range(n):
-        planes = (np.random.rand(19, 8, 8) < 0.5).astype(np.float32)
+        planes = (np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32)
         visits = np.zeros(4672, dtype=np.float32)
         visits[i % 4672] = 1.0
         positions.append(

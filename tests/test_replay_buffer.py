@@ -3,6 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.selfplay.worker import SavedPosition
 from python.selfplay.replay_buffer import ReplayBuffer
 
@@ -15,7 +16,7 @@ def synthetic_human_dir(tmp_path):
     num_samples = 300
     metadata = {
         "num_samples": num_samples,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": list(PLANES_SHAPE),
         "split": "train",
         # Synthetic fixture data has no build/validation provenance; the
         # explicit role declaration keeps the consumption gate informed and
@@ -26,7 +27,7 @@ def synthetic_human_dir(tmp_path):
     with open(target_dir / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(metadata, f)
 
-    planes = np.zeros((num_samples, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((num_samples, *PLANES_SHAPE), dtype=np.float32)
     moves = np.zeros(num_samples, dtype=np.int16)
     outcomes = np.zeros(num_samples, dtype=np.uint8)
     game_ids = np.zeros(num_samples, dtype=np.uint64)
@@ -44,7 +45,7 @@ def _create_dummy_pos(pos_id: int, full_search: bool = True) -> SavedPosition:
     # Valid under the insertion-time record contract (audit SR-07): binary
     # planes, normalized visits, game_id > 0. Row identity is encoded in the
     # visits one-hot slot (decoded by :func:`_slot_id`).
-    planes = np.zeros((19, 8, 8), dtype=np.float32)
+    planes = np.zeros(PLANES_SHAPE, dtype=np.float32)
     visits = np.zeros(4672, dtype=np.float32)
     visits[pos_id % 4672] = 1.0
     return SavedPosition(
@@ -133,7 +134,7 @@ def test_sampling_and_mix_ratio_logging(tmp_path, synthetic_human_dir):
     batch_size = 64
     batch, mix_ratio = buf.sample_batch(batch_size=batch_size, step=0)
 
-    assert batch["planes"].shape == (batch_size, 19, 8, 8)
+    assert batch["planes"].shape == (batch_size, NUM_PLANES, 8, 8)
     assert batch["visits"].shape == (batch_size, 4672)
     assert batch["outcomes"].shape == (batch_size,)
     assert batch["is_full_search"].shape == (batch_size,)
@@ -213,7 +214,7 @@ def test_gpu_resident_replay_cache_operations():
     assert len(cache) == 0
 
     # Insert 30 positions
-    planes = np.zeros((30, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((30, NUM_PLANES, 8, 8), dtype=np.float32)
     planes[:, 0, 0, 0] = np.arange(30)
     visits = np.zeros((30, 4672), dtype=np.float32)
     outcomes = np.arange(30) % 3
@@ -224,7 +225,7 @@ def test_gpu_resident_replay_cache_operations():
     assert cache.write_head == 30
 
     # Insert another 30 positions (total 60, wraps around 50 capacity)
-    planes2 = np.zeros((30, 19, 8, 8), dtype=np.float32)
+    planes2 = np.zeros((30, NUM_PLANES, 8, 8), dtype=np.float32)
     planes2[:, 0, 0, 0] = np.arange(30, 60)
     cache.add_positions(planes2, visits, outcomes, full_search)
     assert len(cache) == 50
@@ -232,7 +233,7 @@ def test_gpu_resident_replay_cache_operations():
 
     # Sample batch directly on device
     batch = cache.sample_batch(batch_size=16)
-    assert batch["planes"].shape == (16, 19, 8, 8)
+    assert batch["planes"].shape == (16, NUM_PLANES, 8, 8)
     assert batch["planes"].device.type == device.type
     assert batch["visits"].shape == (16, 4672)
     assert batch["outcomes"].shape == (16,)
@@ -260,7 +261,7 @@ def test_sample_batch_tensors_tiered(tmp_path):
 
     batch, mix = buf.sample_batch_tensors(batch_size=32, step=0, device=device)
     assert isinstance(batch["planes"], torch.Tensor)
-    assert batch["planes"].shape == (32, 19, 8, 8)
+    assert batch["planes"].shape == (32, NUM_PLANES, 8, 8)
     assert batch["planes"].device.type == device.type
     assert isinstance(batch["visits"], torch.Tensor)
     assert isinstance(batch["outcomes"], torch.Tensor)
@@ -332,7 +333,7 @@ def test_gpu_resident_human_cache_sampling(tmp_path, synthetic_human_dir):
     # Sample tensors directly on device
     batch_t, mix_t = buf.sample_batch_tensors(batch_size=32, step=0, device=device)
     assert isinstance(batch_t["planes"], torch.Tensor)
-    assert batch_t["planes"].shape == (32, 19, 8, 8)
+    assert batch_t["planes"].shape == (32, NUM_PLANES, 8, 8)
     assert batch_t["planes"].device.type == device.type
     assert isinstance(batch_t["visits"], torch.Tensor)
     assert batch_t["visits"].shape == (32, 4672)
@@ -342,5 +343,5 @@ def test_gpu_resident_human_cache_sampling(tmp_path, synthetic_human_dir):
     # Sample numpy batch (compatibility verification)
     batch_np, mix_np = buf.sample_batch(batch_size=32, step=0)
     assert isinstance(batch_np["planes"], np.ndarray)
-    assert batch_np["planes"].shape == (32, 19, 8, 8)
+    assert batch_np["planes"].shape == (32, NUM_PLANES, 8, 8)
     assert isinstance(batch_np["visits"], np.ndarray)

@@ -4,6 +4,7 @@ import numpy as np
 import torch
 import chess.pgn
 from pathlib import Path
+from python.constants import PLANES_SHAPE
 from python.data.build_dataset import (
     hash_game_id,
     extract_game_id,
@@ -82,7 +83,7 @@ def test_process_pgn_game_outcome_perspective():
     # Check move indices and planes shapes
     for p in positions:
         assert 0 <= p.move_idx < 4672
-        assert p.planes.shape == (19, 8, 8)
+        assert p.planes.shape == PLANES_SHAPE
         assert p.planes.dtype == np.float32
 
 
@@ -100,7 +101,7 @@ def test_build_binary_dataset_and_loader(tmp_path):
         assert len(ds) == train_count
         sample = ds[0]
         assert "planes" in sample
-        assert sample["planes"].shape == (19, 8, 8)
+        assert sample["planes"].shape == PLANES_SHAPE
         assert sample["planes"].dtype == torch.float32
         assert sample["move"].shape == ()
         assert 0 <= sample["move"].item() < 4672
@@ -152,7 +153,7 @@ def test_gpu_resident_dataloader_cpu_and_cuda(tmp_path):
     )
     assert len(loader_cpu) > 0
     batch_cpu = next(iter(loader_cpu))
-    assert batch_cpu["planes"].shape[1:] == (19, 8, 8)
+    assert batch_cpu["planes"].shape[1:] == PLANES_SHAPE
     assert batch_cpu["planes"].dtype == torch.float32
     assert batch_cpu["move"].dtype == torch.long
     assert batch_cpu["value_target"].shape[-1] == 3

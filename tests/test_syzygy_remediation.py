@@ -31,6 +31,7 @@ import chess.syzygy
 import numpy as np
 import pytest
 
+from python.constants import NUM_PLANES, SCHEMA_VERSION
 from python.data.dataset import BinaryChessDataset, _outcome_to_value_target
 from python.data.dataset_validation import CheckStatus, validate_split
 from python.data.syzygy_dataset import DEFAULT_SYZYGY_PATH, SyzygySupervisionGenerator
@@ -43,7 +44,7 @@ def _create_minimal_split(split_dir: Path, n: int, outcomes: Optional[np.ndarray
     split_dir.mkdir(parents=True, exist_ok=True)
     if outcomes is None:
         outcomes = np.zeros(n, dtype=np.uint8)
-    np.zeros((n, 19, 8, 8), dtype=np.float32).tofile(split_dir / "planes.bin")
+    np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32).tofile(split_dir / "planes.bin")
     np.zeros(n, dtype=np.int16).tofile(split_dir / "moves.bin")
     outcomes.astype(np.uint8).tofile(split_dir / "outcomes.bin")
     np.zeros(n, dtype=np.uint64).tofile(split_dir / "game_ids.bin")
@@ -52,7 +53,8 @@ def _create_minimal_split(split_dir: Path, n: int, outcomes: Optional[np.ndarray
 
     meta = {
         "num_samples": n,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": [NUM_PLANES, 8, 8],
+        "schema_version": SCHEMA_VERSION,
         "kind": "endgame_syzygy",
         "source": "endgame_syzygy",
     }
@@ -72,6 +74,20 @@ def adjudicator():
     if adj.tablebase is None:
         pytest.skip(f"Failed to open tablebase at {TB_PATH}")
     return adj
+
+
+@pytest.fixture
+def rtbw_only_dir(tmp_path: Path) -> Path:
+    """Create a temporary directory containing only .rtbw (WDL) Syzygy files."""
+    src_dir = Path(TB_PATH)
+    rtbw_files = sorted(src_dir.glob("*.rtbw")) if src_dir.is_dir() else []
+    if not rtbw_files:
+        pytest.skip(f"Syzygy .rtbw files not found at {TB_PATH}")
+    dst_dir = tmp_path / "syzygy_rtbw_only"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src_file in rtbw_files:
+        shutil.copy2(src_file, dst_dir / src_file.name)
+    return dst_dir
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -99,32 +115,31 @@ class TestSY01Rule50Safeguard:
         assert meta["halfmove_clock"] == 0
         assert not meta.get("halfmove_ineligible", False)
 
-    def test_decisive_at_clock_greater_than_zero_returns_none(
-        self, adjudicator: TablebaseAdjudicator
-    ):
-        init_ineligible = adjudicator.probes_halfmove_ineligible
+    def test_decisive_at_clock_greater_than_zero_returns_none(self, rtbw_only_dir: Path):
+        with TablebaseAdjudicator(tablebase_path=str(rtbw_only_dir), max_pieces=5) as rtbw_adj:
+            init_ineligible = rtbw_adj.probes_halfmove_ineligible
 
-        # KRvK: White to move winning, but halfmove_clock = 5
-        fen_clock5 = "8/8/8/8/8/4K3/R7/7k w - - 5 1"
-        outcome, meta = adjudicator.probe(fen_clock5)
-        assert outcome is None, (
-            "Decisive position with clock > 0 must return None, not a fabricated draw"
-        )
-        assert meta["qualified"] is True
-        assert meta["raw_wdl"] == 2
-        assert meta["halfmove_ineligible"] is True
-        assert meta["halfmove_clock"] == 5
+            # KRvK: White to move winning, but halfmove_clock = 5
+            fen_clock5 = "8/8/8/8/8/4K3/R7/7k w - - 5 1"
+            outcome, meta = rtbw_adj.probe(fen_clock5)
+            assert outcome is None, (
+                "Decisive position with clock > 0 must return None, not a fabricated draw"
+            )
+            assert meta["qualified"] is True
+            assert meta["raw_wdl"] == 2
+            assert meta["halfmove_ineligible"] is True
+            assert meta["halfmove_clock"] == 5
 
-        # KQvK: Black to move losing, but halfmove_clock = 40
-        fen_clock40 = "8/8/8/8/8/5K2/4Q3/7k b - - 40 1"
-        outcome, meta = adjudicator.probe(fen_clock40)
-        assert outcome is None, "Decisive position with clock > 0 must return None"
-        assert meta["qualified"] is True
-        assert meta["raw_wdl"] == -2
-        assert meta["halfmove_ineligible"] is True
-        assert meta["halfmove_clock"] == 40
+            # KQvK: Black to move losing, but halfmove_clock = 40
+            fen_clock40 = "8/8/8/8/8/5K2/4Q3/7k b - - 40 1"
+            outcome, meta = rtbw_adj.probe(fen_clock40)
+            assert outcome is None, "Decisive position with clock > 0 must return None"
+            assert meta["qualified"] is True
+            assert meta["raw_wdl"] == -2
+            assert meta["halfmove_ineligible"] is True
+            assert meta["halfmove_clock"] == 40
 
-        assert adjudicator.probes_halfmove_ineligible == init_ineligible + 2
+            assert rtbw_adj.probes_halfmove_ineligible == init_ineligible + 2
 
     def test_theoretical_draw_at_clock_greater_than_zero(self, adjudicator: TablebaseAdjudicator):
         # KBvK: theoretical draw (raw_wdl = 0), halfmove_clock = 25
@@ -312,15 +327,17 @@ class TestSY03CursedWinUnconditional:
 class TestSY04DTZHandlingAndValidation:
     """Verifies that DTZ tables absence is handled cleanly and all-NaN DTZ is rejected."""
 
-    def test_has_dtz_returns_false_with_rtbw_only(self):
-        gen = SyzygySupervisionGenerator(tablebase_path=TB_PATH)
+    def test_has_dtz_returns_false_with_rtbw_only(self, rtbw_only_dir: Path):
+        gen = SyzygySupervisionGenerator(tablebase_path=str(rtbw_only_dir))
         assert gen.has_dtz() is False, "has_dtz() must be False when only .rtbw files exist"
         board = chess.Board("8/8/8/8/8/4K3/R7/7k w - - 0 1")
         assert gen.probe_dtz(board) is None, "probe_dtz must return None when no DTZ tables loaded"
         gen.close()
 
-    def test_build_dataset_does_not_create_dtz_bin_without_dtz_tables(self, tmp_path: Path):
-        gen = SyzygySupervisionGenerator(tablebase_path=TB_PATH)
+    def test_build_dataset_does_not_create_dtz_bin_without_dtz_tables(
+        self, tmp_path: Path, rtbw_only_dir: Path
+    ):
+        gen = SyzygySupervisionGenerator(tablebase_path=str(rtbw_only_dir))
         out_dir = tmp_path / "test_no_dtz_ds"
         gen.build_endgame_dataset(output_dir=str(out_dir), synthetic_count=10, val_ratio=0.2)
         gen.close()

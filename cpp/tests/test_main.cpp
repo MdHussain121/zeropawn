@@ -108,7 +108,31 @@ void test_terminal() {
 void test_encoder() {
     zeropawn::ChessGame game;
     std::vector<float> state = zeropawn::encode_state_vec(game);
-    TEST_CHECK(state.size() == 1216, "State size must be 1216");
+    TEST_CHECK(state.size() == zeropawn::STATE_SIZE, "State size must be 2048");
+    TEST_CHECK(!game.has_prev_board(), "Startpos must have no previous board");
+    for (int i = 12 * 64; i < 24 * 64; ++i) {
+        TEST_CHECK(state[i] == 0.0f, "Previous-ply planes must be zero with no prior ply");
+    }
+    for (int i = 31 * 64; i < 32 * 64; ++i) {
+        TEST_CHECK(state[i] == 0.0f, "history_valid plane must be 0.0 with no prior ply");
+    }
+
+    // Play e2e4 -> now Black to move; t=-1 is startpos from Black's perspective.
+    TEST_CHECK(game.make_move_uci("e2e4"), "e2e4 must be legal");
+    TEST_CHECK(game.has_prev_board(), "has_prev_board must be true after move");
+    std::vector<float> state_after = zeropawn::encode_state_vec(game);
+    for (int i = 31 * 64; i < 32 * 64; ++i) {
+        TEST_CHECK(state_after[i] == 1.0f, "history_valid plane must be 1.0 after move");
+    }
+    // In t=-1 (startpos), White pawn was at e2 (rank=1, file=4); from Black's perspective r=7-1=6, c=4, opp pawn = plane 18.
+    TEST_CHECK(state_after[18 * 64 + 6 * 8 + 4] == 1.0f, "t=-1 opp pawn at e2 from Black perspective");
+    // In t=0 (after e2e4), White pawn is at e4 (rank=3, file=4); from Black's perspective r=7-3=4, c=4, opp pawn = plane 6.
+    TEST_CHECK(state_after[6 * 64 + 4 * 8 + 4] == 1.0f, "t=0 opp pawn at e4 from Black perspective");
+    TEST_CHECK(state_after[18 * 64 + 4 * 8 + 4] == 0.0f, "t=-1 opp pawn not at e4");
+
+    // set_fen resets history
+    TEST_CHECK(game.set_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"), "set_fen succeeds");
+    TEST_CHECK(!game.has_prev_board(), "set_fen must clear has_prev_board");
 
     auto moves = game.legal_moves_uci();
     for (const auto& m : moves) {

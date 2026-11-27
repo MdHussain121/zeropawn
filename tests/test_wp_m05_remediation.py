@@ -20,6 +20,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.data.build_opening_dataset import build_opening_dataset
 from python.data.opening_book import OpeningBook
 from python.data.opening_corpus import OpeningCorpus
@@ -173,7 +174,7 @@ class MockBatchDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         return {
-            "planes": torch.randn(19, 8, 8),
+            "planes": torch.randn(*PLANES_SHAPE),
             "move": torch.tensor(0, dtype=torch.long),
             "outcome": torch.tensor(1, dtype=torch.long),
             "value_target": torch.tensor([0.3, 0.4, 0.3], dtype=torch.float32),
@@ -337,7 +338,7 @@ def test_zc212_clip_grad_norm_non_finite_skips_step(monkeypatch):
 
     B = 2
     batch = {
-        "planes": torch.randn(B, 19, 8, 8),
+        "planes": torch.randn(B, NUM_PLANES, 8, 8),
         "move": torch.tensor([0, 1], dtype=torch.long),
         "outcome": torch.tensor([1, 1], dtype=torch.long),
         "value_target": torch.tensor([[0.3, 0.4, 0.3], [0.3, 0.4, 0.3]], dtype=torch.float32),

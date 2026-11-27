@@ -18,10 +18,9 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE
 from python.data.dataset import BinaryChessDataset, GpuResidentDataLoader
-
-PLANES_SHAPE = (19, 8, 8)
 
 
 def _sha256_file(path: Path) -> str:

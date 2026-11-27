@@ -19,6 +19,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.data.build_dataset import (
     OUTCOME_UNAVAILABLE,
     VALID_OUTCOMES,
@@ -43,7 +44,7 @@ def _create_synthetic_dataset(
     is_tactical: bool,
 ) -> Path:
     dir_path.mkdir(parents=True, exist_ok=True)
-    planes = np.zeros((n, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((n, NUM_PLANES, 8, 8), dtype=np.float32)
     moves = np.arange(n, dtype=np.int16)
 
     if is_tactical:
@@ -139,7 +140,7 @@ def test_invalid_tactics_ratios(tmp_path):
 
 def test_position_data_outcome_validation():
     """Verify that PositionData accepts legitimate outcomes (0, 1, 2) and sentinel (255), and rejects invalid."""
-    planes = np.zeros((19, 8, 8), dtype=np.float32)
+    planes = np.zeros(PLANES_SHAPE, dtype=np.float32)
 
     # Valid outcomes: 0 (win), 1 (draw), 2 (loss), 255 (OUTCOME_UNAVAILABLE)
     for valid_o in (0, 1, 2, OUTCOME_UNAVAILABLE):
@@ -169,7 +170,7 @@ def test_position_data_outcome_validation():
 def test_position_data_roundtrip_serialization(tmp_path):
     """Verify that OUTCOME_UNAVAILABLE survives binary serialization, memmap, and dataset loading."""
     out_dir = tmp_path / "roundtrip_test"
-    planes = np.ones((19, 8, 8), dtype=np.float32)
+    planes = np.ones(PLANES_SHAPE, dtype=np.float32)
 
     # 1 master win (0), 1 master draw (1), 1 master loss (2), 1 tactical position (255)
     positions = [
@@ -294,7 +295,7 @@ def test_tactical_pool_loads_from_synthetic_csv(tmp_path):
 
     planes, moves, outcomes = load_tactical_positions_from_csv(csv_file)
     # p1 and p2 are valid, p3 is illegal and skipped
-    assert planes.shape == (2, 19, 8, 8)
+    assert planes.shape == (2, NUM_PLANES, 8, 8)
     assert moves.shape == (2,)
     assert outcomes.shape == (2,)
     assert (outcomes == 255).all()
@@ -321,7 +322,7 @@ def test_replay_buffer_tactical_sampling_batch_tensors(tmp_path):
     # Add 100 self-play positions
     sp_positions = []
     for i in range(100):
-        pl = np.zeros((19, 8, 8), dtype=np.float32)
+        pl = np.zeros(PLANES_SHAPE, dtype=np.float32)
         v = np.zeros(4672, dtype=np.float32)
         v[i % 4672] = 1.0
         sp_positions.append(
@@ -391,7 +392,7 @@ def test_replay_buffer_missing_tactical_csv_fallback(tmp_path):
     # Add positions and sample
     sp_positions = []
     for i in range(50):
-        pl = np.zeros((19, 8, 8), dtype=np.float32)
+        pl = np.zeros(PLANES_SHAPE, dtype=np.float32)
         v = np.zeros(4672, dtype=np.float32)
         v[0] = 1.0
         sp_positions.append(

@@ -66,7 +66,7 @@ def _controlled_model(
             p.zero_()
         model.value_fc2.bias.copy_(torch.tensor([float(v) for v in wdl_bias]))
         if policy_bias_index is not None:
-            model.policy_fc.bias[policy_bias_index] = policy_bias_value
+            model.policy_conv2.bias[policy_bias_index] = policy_bias_value
     model.eval()
     return model
 
@@ -200,7 +200,11 @@ def test_uci_callback_chain_agrees_with_canonical_conversion():
     model = _controlled_model(wdl_bias=(-2.0, 0.0, 2.0))
     planes = zeropawn_cpp.encode_state(zeropawn_cpp.ChessGame(START_FEN))
     stub = SimpleNamespace(
-        device="cpu", model=model, _lock=threading.Lock(), zeropawn_cpp=_StubCpp(planes)
+        device="cpu",
+        model=model,
+        _lock=threading.Lock(),
+        _search_eval_count=0,
+        zeropawn_cpp=_StubCpp(planes),
     )
 
     policy, value = UCIEngine._eval_callback(stub, zeropawn_cpp.ChessGame(START_FEN))
@@ -226,13 +230,15 @@ def test_worker_aggregator_chain_applies_exactly_one_softmax():
         def evaluate_leaves(self, states):
             return p_logits, w_logits, 1
 
+    from python.constants import PLANES_SHAPE
+
     agg = WorkerBatchAggregator(client=_StubClient())
     results = []
     batch = []
     for _ in range(2):
         ev = threading.Event()
         slot = [None, None]
-        batch.append((np.zeros((19, 8, 8), np.float32), slot, ev))
+        batch.append((np.zeros(PLANES_SHAPE, np.float32), slot, ev))
         results.append((ev, slot))
     agg._flush_batch(batch)
 

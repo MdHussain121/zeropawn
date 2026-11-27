@@ -86,6 +86,9 @@ def merge_datasets(selection: list[dict], merge_dir: Path) -> tuple[Path, Path]:
         for fname, dtype, shape_fn in (
             ("masks.bin", np.uint8, lambda n: (n, (NUM_ACTIONS + 7) // 8)),
             ("stm.bin", np.uint8, lambda n: (n,)),
+            ("value_targets.bin", np.float32, lambda n: (n, 3)),
+            ("policy_targets.bin", np.float32, lambda n: (n, NUM_ACTIONS)),
+            ("dtz_targets.bin", np.float32, lambda n: (n,)),
         ):
             inputs_with = [ds for ds in selection if (ds["dir"] / split / fname).is_file()]
             if inputs_with and len(inputs_with) != len(selection):
@@ -100,7 +103,7 @@ def merge_datasets(selection: list[dict], merge_dir: Path) -> tuple[Path, Path]:
                 schema2_files[fname] = (dtype, shape_fn)
 
         # stream-copy each bin file
-        for fname in _BIN_FILES:
+        for fname in (*_BIN_FILES, *schema2_files.keys()):
             dtypes = {
                 "planes.bin": np.float32,
                 "moves.bin": np.int16,
@@ -144,7 +147,7 @@ def merge_datasets(selection: list[dict], merge_dir: Path) -> tuple[Path, Path]:
         meta = {
             "split": split,
             "num_samples": total,
-            "planes_shape": [19, 8, 8],
+            "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
             "dtype_planes": "float32",
             "dtype_moves": "int16",
             "dtype_outcomes": "uint8",

@@ -473,12 +473,12 @@ def _check_architecture(info: CheckpointInfo) -> None:
     num_blocks = info.metadata.get("num_blocks", arch.get("num_blocks"))
     num_filters = info.metadata.get("num_filters", arch.get("num_filters"))
     if num_blocks is None and info.num_params is not None:
-        # 8,631,454 params is the 12x128 ChessNet signature; a different count
+        # 4,393,289 params is the 12x128 ChessNet signature; a different count
         # means the architecture drifted.
-        if info.num_params != 8_631_454:
+        if info.num_params != 4_393_289:
             raise WarmStartValidationError(
                 f"{info.path}: parameter count {info.num_params} does not match the "
-                "project architecture signature 8,631,454 (12 blocks x 128 filters)."
+                "project architecture signature 4,393,289 (12 blocks x 128 filters)."
             )
         return
     if (num_blocks, num_filters) != (
@@ -617,22 +617,6 @@ def validate_warm_start(
                 f"but registry entry {entry.get('id')!r} recorded sha256={entry['sha256']}. "
                 "Checkpoint on disk appears corrupted or modified."
             )
-        if allow_unverified:
-            logger.warning(
-                "[WARM-START OVERRIDE] Using unregistered checkpoint %s (sha256 %s...); "
-                "record this decision in the run log and the registry.",
-                p,
-                sha16,
-            )
-            return {
-                "path": str(p),
-                "sha256": info.sha256,
-                "status": "unverified-override",
-                "step": info.step,
-                "epoch": info.epoch,
-                "model_version": info.model_version,
-                "best_val_loss": info.best_val_loss,
-            }
 
     status = entry.get("status") if entry else None
     if status != "verified":

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.worker import SavedPosition
 from python.selfplay.replay_buffer import ReplayBuffer
@@ -18,7 +19,7 @@ def _create_dummy_positions(n: int, full_prob: float = 0.5) -> list[SavedPositio
     for i in range(n):
         # Valid records under the insertion-time contract (audit SR-07):
         # binary planes, one-hot normalized visits, game_id > 0.
-        planes = (np.random.rand(19, 8, 8) < 0.5).astype(np.float32)
+        planes = (np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32)
         visits = np.zeros(4672, dtype=np.float32)
         visits[i % 4672] = 1.0
         positions.append(
@@ -107,7 +108,7 @@ def test_policy_entropy_metric_is_legal_move_masked(tmp_path):
     )
 
     n = 8
-    planes = torch.randn(n, 19, 8, 8)
+    planes = torch.randn(n, NUM_PLANES, 8, 8)
     visits = torch.zeros(n, 4672)
     legal_counts = []
     for i in range(n):
@@ -214,10 +215,10 @@ def test_rl_trainer_custom_lr_flow(tmp_path):
     assert trainer.scheduler.min_lr == 1e-5
     assert abs(trainer.optimizer.param_groups[0]["lr"] - 0.0005) < 1e-8
 
-    # When train_step() executes, step 0 lr is set to min_lr (1e-5)
+    # When train_step() executes, step_for_lr = step_num + 1 = 1 -> min_lr + (base_lr - min_lr) * 1/10 = 5.9e-5
     metrics = trainer.train_step()
-    assert abs(trainer.optimizer.param_groups[0]["lr"] - 1e-5) < 1e-8
-    assert abs(metrics["lr"] - 1e-5) < 1e-8
+    assert abs(trainer.optimizer.param_groups[0]["lr"] - 5.9e-5) < 1e-8
+    assert abs(metrics["lr"] - 5.9e-5) < 1e-8
 
 
 def test_rl_trainer_checkpoint_resume_lr_override_and_warning(tmp_path, caplog):
@@ -338,7 +339,7 @@ def test_rl_trainer_loss_equivalence_with_defaults(tmp_path):
     )
 
     # Fixed synthetic batch
-    planes = torch.randn(16, 19, 8, 8, dtype=torch.float32)
+    planes = torch.randn(16, NUM_PLANES, 8, 8, dtype=torch.float32)
     visits = torch.zeros(16, 4672, dtype=torch.float32)
     for i in range(16):
         visits[i, i * 10] = 5.0
@@ -389,7 +390,7 @@ def test_entropy_bonus_scaling(tmp_path):
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf_ent", capacity=500, create_new=True)
     buf.add_positions(_create_dummy_positions(50, full_prob=1.0))
 
-    planes = torch.randn(8, 19, 8, 8, dtype=torch.float32)
+    planes = torch.randn(8, NUM_PLANES, 8, 8, dtype=torch.float32)
     visits = torch.zeros(8, 4672, dtype=torch.float32)
     for i in range(8):
         # Several visited (legal) moves so the legal-move entropy is non-zero.
@@ -1140,7 +1141,7 @@ def test_entropy_term_contributes_gradient(tmp_path):
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf_entgrad", capacity=500, create_new=True)
     buf.add_positions(_create_dummy_positions(50, full_prob=1.0))
 
-    planes = torch.randn(8, 19, 8, 8, dtype=torch.float32)
+    planes = torch.randn(8, NUM_PLANES, 8, 8, dtype=torch.float32)
     visits = torch.zeros(8, 4672, dtype=torch.float32)
     for i in range(8):
         # Several visited (legal) moves per row so d(entropy) is non-zero.
@@ -1216,7 +1217,7 @@ def test_bf16_autocast_applied_on_cuda(tmp_path):
 
     model.forward = _spy
     batch = {
-        "planes": torch.randn(4, 19, 8, 8, device="cuda"),
+        "planes": torch.randn(4, NUM_PLANES, 8, 8, device="cuda"),
         "visits": torch.zeros(4, 4672, device="cuda"),
         "outcomes": torch.zeros(4, dtype=torch.long, device="cuda"),
         "is_full_search": torch.ones(4, dtype=torch.bool, device="cuda"),
@@ -1254,7 +1255,7 @@ def test_bf16_autocast_disabled_when_flag_off(tmp_path):
 
     model.forward = _spy
     batch = {
-        "planes": torch.randn(4, 19, 8, 8, device="cuda"),
+        "planes": torch.randn(4, NUM_PLANES, 8, 8, device="cuda"),
         "visits": torch.zeros(4, 4672, device="cuda"),
         "outcomes": torch.zeros(4, dtype=torch.long, device="cuda"),
         "is_full_search": torch.ones(4, dtype=torch.bool, device="cuda"),
@@ -1428,7 +1429,7 @@ def test_train_step_masks_sentinel_wdl_targets(tmp_path):
         checkpoint_dir=tmp_path / "ck_255",
         sync_weights_path=tmp_path / "sync_255.pt",
     )
-    planes = torch.randn(8, 19, 8, 8)
+    planes = torch.randn(8, NUM_PLANES, 8, 8)
     visits = torch.zeros(8, 4672)
     visits[torch.arange(8), torch.randint(0, 4672, (8,))] = 1.0
 

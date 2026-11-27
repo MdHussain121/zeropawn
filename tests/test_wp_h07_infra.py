@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import NUM_PLANES
 from python.model.chess_net import ChessNet
 from python.selfplay.client import DirectInferenceClient, ShmInferenceClient
 from python.selfplay.inference_server import InferenceServer, run_inference_server_process
@@ -52,7 +53,7 @@ def test_zc082_shm_client_raises_on_negative_version():
     t = threading.Thread(target=responder)
     t.start()
 
-    dummy_states = np.zeros((10, 19, 8, 8), dtype=np.float32)
+    dummy_states = np.zeros((10, NUM_PLANES, 8, 8), dtype=np.float32)
     try:
         with pytest.raises(RuntimeError, match="Inference server encountered an error"):
             client.evaluate_leaves(dummy_states, timeout=5.0)
@@ -69,7 +70,7 @@ def test_zc082_direct_client_raises_on_negative_version():
             return np.zeros((n, 4672), dtype=np.float32), np.zeros((n, 3), dtype=np.float32), -1
 
     client = DirectInferenceClient(FakeServer())
-    dummy_states = np.zeros((4, 19, 8, 8), dtype=np.float32)
+    dummy_states = np.zeros((4, NUM_PLANES, 8, 8), dtype=np.float32)
     with pytest.raises(RuntimeError, match="Inference server encountered an error"):
         client.evaluate_leaves(dummy_states)
 
@@ -88,8 +89,8 @@ def test_zc080_timeout_transaction_alignment():
         slot_range=range(0, 32),
     )
 
-    states_req1 = np.ones((8, 19, 8, 8), dtype=np.float32) * 1.0
-    states_req2 = np.ones((8, 19, 8, 8), dtype=np.float32) * 2.0
+    states_req1 = np.ones((8, NUM_PLANES, 8, 8), dtype=np.float32) * 1.0
+    states_req2 = np.ones((8, NUM_PLANES, 8, 8), dtype=np.float32) * 2.0
 
     # 1. Send Request 1 with very short timeout so it times out
     with pytest.raises(TimeoutError):
@@ -172,7 +173,7 @@ def test_zc081_cuda_oom_notifies_queued_workers():
         kwargs=dict(
             shm_pool_prefix=shm_prefix,
             capacity=capacity,
-            in_channels=19,
+            in_channels=NUM_PLANES,
             height=8,
             width=8,
             num_actions=4672,
@@ -213,7 +214,7 @@ def test_zc081_cuda_oom_notifies_queued_workers():
             # Trigger unbox check by setting completion_event and calling evaluate_leaves
             worker_events[0].set()
             shm_pool.req_ids[slots_w0] = c0.req_counter + 1
-            c0.evaluate_leaves(np.zeros((16, 19, 8, 8), dtype=np.float32), timeout=0.1)
+            c0.evaluate_leaves(np.zeros((16, NUM_PLANES, 8, 8), dtype=np.float32), timeout=0.1)
 
     finally:
         InferenceServer.predict_batch = orig_predict
@@ -252,7 +253,7 @@ def test_zc083_request_larger_than_max_batch_size_chunked():
         kwargs=dict(
             shm_pool_prefix=shm_prefix,
             capacity=capacity,
-            in_channels=19,
+            in_channels=NUM_PLANES,
             height=8,
             width=8,
             num_actions=4672,
@@ -276,7 +277,7 @@ def test_zc083_request_larger_than_max_batch_size_chunked():
             slot_range=range(0, 128),
         )
 
-        dummy_128 = np.zeros((128, 19, 8, 8), dtype=np.float32)
+        dummy_128 = np.zeros((128, NUM_PLANES, 8, 8), dtype=np.float32)
         p, w, v = client.evaluate_leaves(dummy_128, timeout=10.0)
 
         assert p.shape == (128, 4672)

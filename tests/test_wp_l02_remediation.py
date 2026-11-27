@@ -21,7 +21,7 @@ import chess
 import numpy as np
 import pytest
 
-from python.constants import BYTES_PER_SAMPLE, bytes_per_sample as const_bytes_per_sample, SCHEMA_VERSION as CONST_SCHEMA_VERSION
+from python.constants import BYTES_PER_SAMPLE, NUM_PLANES, PLANES_SHAPE, bytes_per_sample as const_bytes_per_sample, SCHEMA_VERSION as CONST_SCHEMA_VERSION
 from python.data.dataset_contract import (
     OPTIONAL_ARRAYS,
     REQUIRED_ARRAYS,
@@ -43,19 +43,16 @@ from python.train.opening_run_manifest import _record_source_manifest as manifes
 def test_zc_268_canonical_bytes_per_sample():
     """Verify canonical sample size constant in constants.py and dataset_contract.py."""
     # Canonical record layout:
-    # float32 planes: 19 * 8 * 8 * 4 = 4864
+    # float32 planes: NUM_PLANES * 8 * 8 * 4
     # int16 moves: 2
     # uint8 outcome: 1
     # uint64 game_id: 8
     # int16 ply: 2
     # uint8 stm: 1
-    # Total = 4878 bytes
-    expected_sample_bytes = 19 * 8 * 8 * 4 + 2 + 1 + 8 + 2 + STM_BYTES_PER_SAMPLE
-    assert expected_sample_bytes == 4878
-
-    assert BYTES_PER_SAMPLE == 4878
-    assert const_bytes_per_sample == 4878
-    assert bytes_per_sample() == 4878
+    expected_sample_bytes = NUM_PLANES * 8 * 8 * 4 + 2 + 1 + 8 + 2 + STM_BYTES_PER_SAMPLE
+    assert BYTES_PER_SAMPLE == expected_sample_bytes
+    assert const_bytes_per_sample == expected_sample_bytes
+    assert bytes_per_sample() == expected_sample_bytes
     assert bytes_per_sample() == BYTES_PER_SAMPLE
 
     # Required arrays all match the fields counted in bytes_per_sample
@@ -109,7 +106,7 @@ def test_zc_272_gpu_resident_data_loader_size_validation(tmp_path: Path):
     # Create metadata
     meta = {
         "num_samples": num_samples,
-        "planes_shape": [19, 8, 8],
+        "planes_shape": list(PLANES_SHAPE),
         "split": "train",
         "kind": "games_wdl",
         "schema_version": SCHEMA_VERSION,
@@ -118,7 +115,7 @@ def test_zc_272_gpu_resident_data_loader_size_validation(tmp_path: Path):
         json.dump(meta, f)
 
     # Valid required arrays
-    plane_stride = 19 * 8 * 8 * 4
+    plane_stride = NUM_PLANES * 8 * 8 * 4
     (data_dir / "planes.bin").write_bytes(b"\x00" * (num_samples * plane_stride))
     (data_dir / "moves.bin").write_bytes(b"\x00" * (num_samples * 2))
     (data_dir / "plies.bin").write_bytes(b"\x00" * (num_samples * 2))

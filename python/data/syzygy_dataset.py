@@ -627,7 +627,7 @@ class SyzygySupervisionGenerator:
 
         metadata = {
             "num_samples": num,
-            "planes_shape": [19, 8, 8],
+            "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
             "split": split_name,
             "kind": "endgame_syzygy",
             "schema_version": SCHEMA_VERSION,

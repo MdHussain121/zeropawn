@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import python  # noqa: F401
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.data.dataset_contract import DatasetContractError
 from python.eval.match_runner import MatchRunner
 from python.model.chess_net import ChessNet
@@ -67,7 +68,7 @@ def _pos(
     version: int = 1,
     full_search: bool = True,
 ) -> SavedPosition:
-    planes = (np.random.rand(19, 8, 8) < 0.5).astype(np.float32)
+    planes = (np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32)
     visits = np.zeros(4672, dtype=np.float32)
     visits[game_id % 4672] = 1.0
     return SavedPosition(
@@ -96,14 +97,14 @@ def _synthetic_human_dataset(
         json.dumps(
             {
                 "num_samples": n,
-                "planes_shape": [19, 8, 8],
+                "planes_shape": list(PLANES_SHAPE),
                 "role": role,
                 "kind": role,
             }
         ),
         encoding="utf-8",
     )
-    planes = (np.random.rand(n, 19, 8, 8) < 0.5).astype(np.float32)
+    planes = (np.random.rand(n, NUM_PLANES, 8, 8) < 0.5).astype(np.float32)
     planes.tofile(path / "planes.bin")
     moves = np.arange(n, dtype=np.int16) % 4672
     moves.tofile(path / "moves.bin")
@@ -151,7 +152,7 @@ def _stub_server():
         def __init__(self, *a, **k):
             # The orchestrator copies this state_dict into a real 12x128
             # trainer model, so the stub must carry the production shape.
-            self.model = ChessNet(in_channels=19, num_filters=128, num_blocks=12, num_actions=4672)
+            self.model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672)
             self.model_version = 0
 
     return _StubServer
@@ -287,7 +288,7 @@ def test_rl04_nonfinite_loss_does_not_advance_the_rl_counter(tmp_path):
     trainer, _buf = _make_trainer(tmp_path)
     params_before = [p.detach().clone() for p in trainer.model.parameters()]
     batch = {
-        "planes": torch.full((16, 19, 8, 8), float("nan")),
+        "planes": torch.full((16, NUM_PLANES, 8, 8), float("nan")),
         "visits": torch.rand(16, 4672),
         "outcomes": torch.randint(0, 3, (16,)),
         "is_full_search": torch.ones(16, dtype=torch.bool),
@@ -407,7 +408,7 @@ def test_rl10_masked_human_rows_through_the_cache_path(tmp_path):
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf", capacity=64, create_new=True)
     # Inject a CPU human cache directly: outcomes are all the 255 sentinel.
     n = 32
-    buf._human_cache_planes = (np.random.rand(n, 19, 8, 8) < 0.5).astype(np.float32)
+    buf._human_cache_planes = (np.random.rand(n, NUM_PLANES, 8, 8) < 0.5).astype(np.float32)
     buf._human_cache_moves = np.arange(n, dtype=np.int64) % 4672
     buf._human_cache_outcomes = np.full(n, 255, dtype=np.int64)
     buf._human_cache_size = n
@@ -424,7 +425,7 @@ def test_rl10_masked_human_rows_through_the_cache_path(tmp_path):
 def test_rl10_trainer_reports_value_masked_rows(tmp_path):
     trainer, _buf = _make_trainer(tmp_path)
     batch = {
-        "planes": torch.rand(16, 19, 8, 8),
+        "planes": torch.rand(16, NUM_PLANES, 8, 8),
         "visits": torch.rand(16, 4672),
         "outcomes": torch.tensor([0, 1, 2, 255, 255, 0, 1, 2, 255, 0, 1, 2, 0, 1, 2, 0]),
         "is_full_search": torch.ones(16, dtype=torch.bool),
@@ -451,7 +452,7 @@ def test_rl12_fast_path_adds_are_serialized_against_samplers():
             for i in range(20):
                 n = 16
                 cache.add_positions(
-                    planes=torch.rand(n, 19, 8, 8),
+                    planes=torch.rand(n, NUM_PLANES, 8, 8),
                     visits=torch.rand(n, 4672),
                     outcomes=torch.randint(0, 3, (n,)),
                     full_search=torch.ones(n, dtype=torch.bool),
@@ -768,7 +769,7 @@ def test_rl40_single_source_short_batch_is_shuffled_safely(tmp_path):
     # draw still returns the requested count, and no permutation crash.
     n = 3
     buf.human_dataset = object()
-    buf._human_cache_planes = (np.random.rand(n, 19, 8, 8) < 0.5).astype(np.float32)
+    buf._human_cache_planes = (np.random.rand(n, NUM_PLANES, 8, 8) < 0.5).astype(np.float32)
     buf._human_cache_moves = np.arange(n, dtype=np.int64) % 4672
     buf._human_cache_outcomes = np.full(n, 1, dtype=np.int64)
     buf._human_cache_size = n

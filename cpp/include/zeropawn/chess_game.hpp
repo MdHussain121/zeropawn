@@ -47,11 +47,19 @@ public:
     // Game interface overrides
     std::unique_ptr<Game> clone() const override;
     std::vector<int> legal_actions() const override;
+
+    // Combined terminal + legal-action query using at most one movegen pass.
+    struct TerminalAndActions {
+        bool is_terminal = false;
+        float terminal_value = 0.0f;
+        std::vector<int> legal_actions;
+    };
+    TerminalAndActions evaluate_terminal_and_actions() const;
     void apply_action(int action) override;
     bool is_terminal() const override;
     float terminal_value() const override;
-    int num_planes() const override { return 19; }
-    int state_size() const override { return 1216; }
+    int num_planes() const override;
+    int state_size() const override;
     int num_actions() const override { return 4672; }
     void encode_state(float* out) const override;
     std::string action_to_string(int action) const override;
@@ -60,6 +68,8 @@ public:
     // Direct access to chess::Board
     chess::Board& raw_board() { return board_; }
     const chess::Board& raw_board() const { return board_; }
+    bool has_prev_board() const { return has_prev_board_; }
+    const chess::Board& prev_board() const { return prev_board_; }
 
     uint64_t perft(int depth);
 
@@ -73,6 +83,8 @@ public:
 
 private:
     chess::Board board_;
+    chess::Board prev_board_;
+    bool has_prev_board_ = false;
     std::vector<chess::Move> move_history_;
 };
 

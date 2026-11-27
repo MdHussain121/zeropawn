@@ -402,7 +402,7 @@ def train_step(
     device_type: str = device.type
     planes = batch["planes"].to(device, memory_format=torch.channels_last, non_blocking=True)
     moves = batch["move"].to(device, non_blocking=True)
-    value_targets = batch["value_target"].to(device, non_blocking=True)
+    value_targets = batch["value_target"].to(device, non_blocking=True).float()
     plies = batch["ply"].to(device, non_blocking=True)
     # The legal mask must ride with the batch: the disk-backed loader yields
     # CPU tensors while the model runs on CUDA (the GPU-resident loader
@@ -423,12 +423,17 @@ def train_step(
     with autocast_context:
         policy_logits, wdl_logits = model(planes)
 
-        # Policy loss: legal-move-masked CE with smoothing over legal actions
-        # only (SL-01); falls back to full-vocabulary smoothing when the batch
-        # carries no mask stream (logged once).
-        policy_loss = legal_masked_policy_loss(
-            policy_logits, moves, legal_mask, label_smoothing=0.05
-        )
+        # Policy loss: soft-target CE when policy_target is present, else
+        # legal-move-masked CE with smoothing over legal actions only (SL-01).
+        policy_target = batch.get("policy_target")
+        if policy_target is not None:
+            policy_target = policy_target.to(device, non_blocking=True).float()
+            log_policy = F.log_softmax(policy_logits.float(), dim=-1)
+            policy_loss = -(policy_target * log_policy).sum(dim=-1).mean()
+        else:
+            policy_loss = legal_masked_policy_loss(
+                policy_logits, moves, legal_mask, label_smoothing=0.05
+            )
 
         # Value loss: Cross-Entropy with soft WDL targets + mask for first 10 plies
         log_wdl = F.log_softmax(wdl_logits.float(), dim=-1)
@@ -439,17 +444,11 @@ def train_step(
         valid_count = val_mask.sum()  # Keep as GPU tensor; convert only once per window
         valid_sum = (ce_wdl * val_mask).sum()
 
-        if v_total is not None:
-            norm_v = float(v_total)
-        else:
-            # Defer sync: keep as float only when needed for division
-            norm_v_float = float(valid_count) * accum_steps
-            norm_v = norm_v_float
-
-        if norm_v > 0.0:
-            wdl_loss_scaled = 0.5 * (valid_sum / norm_v)
-        else:
-            wdl_loss_scaled = torch.tensor(0.0, device=device)
+        # Normalize WDL loss by total batch size (rather than valid_count / v_total)
+        # so batches where most rows are masked (e.g. tactics 255) do not amplify
+        # gradients on the few remaining valid rows.
+        total_batch_size = max(1, planes.shape[0] * accum_steps)
+        wdl_loss_scaled = 0.5 * (valid_sum / float(total_batch_size))
 
         policy_loss_scaled = policy_loss / accum_steps if accum_steps > 1 else policy_loss
         loss_to_backward = policy_loss_scaled + wdl_loss_scaled
@@ -488,17 +487,7 @@ def train_step(
         total_norm, value_norm = _grad_norms(model, device)
         grad_diag = {"total_grad_norm": total_norm, "value_grad_norm": value_norm}
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        if grad_scale != 1.0:
-            saved_lrs = [group.get("lr", 0.0) for group in optimizer.param_groups]
-            for group in optimizer.param_groups:
-                if "lr" in group:
-                    group["lr"] *= grad_scale
-            optimizer.step()
-            for group, orig_lr in zip(optimizer.param_groups, saved_lrs):
-                if "lr" in group:
-                    group["lr"] = orig_lr
-        else:
-            optimizer.step()
+        optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
     top1, top3 = compute_accuracy_topk(policy_logits, moves, topk=(1, 3))
@@ -847,7 +836,7 @@ def _build_run_metadata(
         "model": {
             "num_blocks": num_blocks,
             "num_filters": num_filters,
-            "in_channels": 19,
+            "in_channels": NUM_PLANES,
             "num_actions": NUM_ACTIONS,
             "param_count": None,  # filled after model construction
         },
@@ -926,6 +915,15 @@ def train_supervised(
     ``seed`` sets Python/numpy/torch RNGs once up front (None = unseeded,
     today's behavior). Seeding is initialization only; no training math changes.
     """
+    if artifact_ticket is None:
+        from python.common.artifacts import ProductionWriteTicket, is_production_artifact
+
+        if is_production_artifact(checkpoint_dir):
+            artifact_ticket = ProductionWriteTicket.issue_for_launcher(
+                "train_supervised",
+                reason=f"supervised training checkpoint_dir={checkpoint_dir}",
+            )
+
     # ── Consumption gate (audit F-04/F-01): refuse invalid, stale, or
     #    uncertified datasets BEFORE any loader/optimizer work. Each dataset
     #    must satisfy its declared role (a WDL-supervised game dataset whose
@@ -1534,6 +1532,12 @@ def train_supervised(
             print(
                 f"Loaded weights only from {resume_path} (fresh optimizer and step 0 for fine-tuning)"
             )
+
+    # Sync optimizer LR with scheduler before step 1 so the first optimizer step
+    # does not run at un-warmed base_lr.
+    init_lr = scheduler.get_lr(scheduler.current_step)
+    for param_group in optimizer.param_groups:
+        param_group["lr"] = init_lr
 
     global_step = start_step
     last_checkpoint_time = time.time()
@@ -2266,6 +2270,16 @@ def main() -> None:
     )
 
     try:
+        from python.common.artifacts import ProductionWriteTicket
+
+        explicit = (args.checkpoint_dir != default_ckpt) or (args.log_dir != "runs/supervised")
+        ticket = ProductionWriteTicket.issue_for_launcher(
+            "train_supervised.py",
+            reason=(
+                f"destination={'explicit' if explicit else 'documented default'} "
+                f"checkpoint_dir={args.checkpoint_dir} log_dir={args.log_dir}"
+            ),
+        )
         metrics = train_supervised(
             train_dir=args.train_dir,
             val_dir=args.val_dir,
@@ -2290,6 +2304,7 @@ def main() -> None:
             seed=args.seed,
             resume_weights_only=args.resume_weights_only,
             override_schedule=args.override_schedule,
+            artifact_ticket=ticket,
         )
         emit_report(
             format_kv_line(

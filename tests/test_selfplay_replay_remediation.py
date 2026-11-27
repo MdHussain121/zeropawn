@@ -31,6 +31,7 @@ import pytest
 
 import python  # noqa: F401  (repo-root package on sys.path)
 
+from python.constants import PLANES_SHAPE
 from python.selfplay.worker import (
     GameSummary,
     InferenceError,
@@ -494,7 +495,7 @@ def test_search_mode_support_and_enforcement():
 
 def _raw(is_white: bool) -> Dict[str, Any]:
     return {
-        "planes": np.zeros((19, 8, 8), dtype=np.float32),
+        "planes": np.zeros(PLANES_SHAPE, dtype=np.float32),
         "visits": np.full(4672, 1.0 / 4672.0, dtype=np.float32),
         "is_white": is_white,
         "is_full_search": True,

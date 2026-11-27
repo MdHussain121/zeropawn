@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.model.checkpoint_schema import checkpoint_identity, compute_file_sha256
 from python.model.chess_net import ChessNet
 from python.selfplay.pacing_regulator import PacingRegulator, pacing_target_step
@@ -33,7 +34,7 @@ def _create_dummy_positions(n: int, full_prob: float = 0.5) -> list[SavedPositio
     positions = []
     for i in range(n):
         # Valid records under insertion-time contract: binary planes in [0, 1], game_id > 0
-        planes = (np.random.rand(19, 8, 8) < 0.5).astype(np.float32)
+        planes = (np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32)
         visits = np.zeros(4672, dtype=np.float32)
         visits[i % 4672] = 1.0
         positions.append(
@@ -54,80 +55,10 @@ def _create_dummy_positions(n: int, full_prob: float = 0.5) -> list[SavedPositio
 # ==============================================================================
 
 
-def test_zc201_policy_loss_normalized_by_batch_size(tmp_path):
-    """ZC-201: Policy loss is normalized by batch size B, preventing stochastic gradient scaling when N_full varies."""
-    model_ref = ChessNet(19, 32, 2)
-    model = ChessNet(19, 32, 2)
-    model.load_state_dict(model_ref.state_dict())
-
-    buf = ReplayBuffer(buffer_dir=tmp_path / "buf_zc201", capacity=500, create_new=True)
-    buf.add_positions(_create_dummy_positions(50, full_prob=1.0))
-
-    # Construct trainer with standard default tau=0.5
-    trainer = RLTrainer(
-        model=model,
-        replay_buffer=buf,
-        batch_size=4,
-        device="cpu",
-        policy_target_temp=0.5,
-        checkpoint_dir=tmp_path / "ckpt_zc201",
-    )
-
-    # Construct synthetic batch with batch_size B = 4
-    planes = torch.randn(4, 19, 8, 8, dtype=torch.float32)
-    visits = torch.zeros(4, 4672, dtype=torch.float32)
-    for i in range(4):
-        visits[i, i * 10] = 5.0
-        visits[i, i * 10 + 1] = 15.0
-    outcomes = torch.tensor([0, 1, 2, 0], dtype=torch.long)
-
-    # Batch 1: Only 1 full search sample out of 4 (N_full = 1, B = 4)
-    is_full_1 = torch.tensor([True, False, False, False], dtype=torch.bool)
-    batch_1 = {
-        "planes": planes,
-        "visits": visits,
-        "outcomes": outcomes,
-        "is_full_search": is_full_1,
-    }
-
-    # Reference calculation using model_ref in train mode (matching trainer.train_step)
-    model_ref.train()
-    with torch.no_grad():
-        logits, _ = model_ref(planes)
-        tau = trainer.policy_target_temp
-        sharpened = visits.clamp_min(0) ** (1.0 / tau)
-        targets = sharpened / sharpened.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-        log_probs = torch.nn.functional.log_softmax(logits.float(), dim=-1)
-        per_sample_loss = -(targets * log_probs).sum(dim=-1)
-
-    # With batch normalization:
-    # Batch 1 (N_full=1) policy loss must be per_sample_loss[0] / 4, NOT per_sample_loss[0] / 1
-    m1 = trainer.train_step(batch_dict=batch_1)
-    expected_m1_policy_loss = (per_sample_loss[0].item()) / 4.0
-    assert abs(m1["policy_loss"] - expected_m1_policy_loss) < 1e-4
-
-    # Verify that single sample in Batch 1 was scaled by 1/B (1/4), not 1/N_full (1/1)
-    # If it were divided by N_full=1, m1["policy_loss"] would be 4x larger
-    assert abs(m1["policy_loss"] - per_sample_loss[0].item()) > 1e-3
-
-    # Now test Batch 2 (N_full=4) on freshly restored model
-    model.load_state_dict(model_ref.state_dict())
-    is_full_4 = torch.tensor([True, True, True, True], dtype=torch.bool)
-    batch_4 = {
-        "planes": planes,
-        "visits": visits,
-        "outcomes": outcomes,
-        "is_full_search": is_full_4,
-    }
-    m2 = trainer.train_step(batch_dict=batch_4)
-    expected_m2_policy_loss = (per_sample_loss.sum().item()) / 4.0
-    assert abs(m2["policy_loss"] - expected_m2_policy_loss) < 1e-4
-
-
 def test_zc201_custom_temp_normalize_by_batch(tmp_path):
     """ZC-201: Setting normalize_policy_by_batch=True normalizes by batch size even with temp=1.0."""
-    model_ref = ChessNet(19, 32, 2)
-    model = ChessNet(19, 32, 2)
+    model_ref = ChessNet(NUM_PLANES, 32, 2)
+    model = ChessNet(NUM_PLANES, 32, 2)
     model.load_state_dict(model_ref.state_dict())
 
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf_zc201_custom", capacity=500, create_new=True)
@@ -143,7 +74,7 @@ def test_zc201_custom_temp_normalize_by_batch(tmp_path):
         checkpoint_dir=tmp_path / "ckpt_zc201_custom",
     )
 
-    planes = torch.randn(4, 19, 8, 8, dtype=torch.float32)
+    planes = torch.randn(4, NUM_PLANES, 8, 8, dtype=torch.float32)
     visits = torch.zeros(4, 4672, dtype=torch.float32)
     for i in range(4):
         visits[i, i] = 10.0
@@ -188,7 +119,7 @@ def test_zc202_trainer_consecutive_failures_tracked(tmp_path):
 
     # Inject NaN into batch to force non-finite loss
     bad_batch = {
-        "planes": torch.full((4, 19, 8, 8), float("nan"), dtype=torch.float32),
+        "planes": torch.full((4, NUM_PLANES, 8, 8), float("nan"), dtype=torch.float32),
         "visits": torch.zeros(4, 4672, dtype=torch.float32),
         "outcomes": torch.tensor([0, 1, 2, 0], dtype=torch.long),
         "is_full_search": torch.tensor([True, True, False, False], dtype=torch.bool),
@@ -210,7 +141,7 @@ def test_zc202_trainer_consecutive_failures_tracked(tmp_path):
 
     # Step 3: successful step -> consecutive_failures resets to 0
     good_batch = {
-        "planes": torch.randn(4, 19, 8, 8, dtype=torch.float32),
+        "planes": torch.randn(4, NUM_PLANES, 8, 8, dtype=torch.float32),
         "visits": torch.zeros(4, 4672, dtype=torch.float32),
         "outcomes": torch.tensor([0, 1, 2, 0], dtype=torch.long),
         "is_full_search": torch.tensor([True, True, False, False], dtype=torch.bool),

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.data.build_puzzle_dataset import build_puzzle_dataset
 from python.data.dataset import BinaryChessDataset
 from python.model.chess_net import ChessNet
@@ -107,7 +108,7 @@ def test_build_puzzle_dataset(dummy_puzzle_csv: Path, tmp_path: Path):
     ds = BinaryChessDataset(out_dir / "train")
     assert len(ds) >= 1
     sample = ds[0]
-    assert sample["planes"].shape == (19, 8, 8)
+    assert sample["planes"].shape == PLANES_SHAPE
     assert sample["move"].dtype == torch.long
     assert 0 <= sample["move"].item() < 4672
     assert sample["value_target"].shape == (3,)

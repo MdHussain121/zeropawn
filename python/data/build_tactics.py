@@ -493,7 +493,7 @@ def build_tactics_dataset(
         "value_loss": "masked except mate-delivering rows (outcome=0, ply=10) per the SLQ-06 contract",
     }
     metadata_common = {
-        "planes_shape": [19, 8, 8],
+        "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
         "dtype_planes": "float32",
         "dtype_moves": "int16",
         "dtype_outcomes": "uint8",

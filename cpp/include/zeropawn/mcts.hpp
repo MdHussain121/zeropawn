@@ -150,8 +150,16 @@ private:
     static void safe_delete_tree(std::unique_ptr<Node>& root);
     static size_t count_nodes(const Node* node);
 
+    struct StateEvalInfo {
+        bool is_terminal = false;
+        float terminal_val = 0.0f;
+        std::vector<int> legal_actions;
+    };
+    static StateEvalInfo extract_state_info(const Game& state);
+
     std::unique_ptr<Node> create_node(const Game& state, bool is_root, const Evaluator& evaluator);
     std::unique_ptr<Node> create_node_from_eval(const Game& state, bool is_root, const std::vector<float>& full_policy, float eval_val);
+    std::unique_ptr<Node> create_node_from_info(const Game& state, StateEvalInfo&& info, bool is_root, const std::vector<float>& full_policy, float eval_val);
     std::unique_ptr<Node> create_unscored_node(const Game& state);
     void set_priors(Node& node, const float* policy, int policy_size, int num_actions, bool is_root);
     void backup_path(const std::vector<std::pair<Node*, int>>& path, float leaf_val);

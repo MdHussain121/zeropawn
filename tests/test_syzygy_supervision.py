@@ -8,6 +8,7 @@ import chess
 import numpy as np
 import pytest
 
+from python.constants import PLANES_SHAPE
 from python.data.syzygy_dataset import SyzygySupervisionGenerator
 
 
@@ -114,7 +115,7 @@ def test_syzygy_training_sample_creation(syzygy_gen: SyzygySupervisionGenerator)
     board = chess.Board("8/8/4k3/8/8/3K4/2Q5/8 w - - 0 1")
     sample = syzygy_gen.create_training_sample(board, game_id=123)
     assert sample is not None
-    assert sample.planes.shape == (19, 8, 8)
+    assert sample.planes.shape == PLANES_SHAPE
     assert 0 <= sample.best_move_idx < 4672
     assert sample.outcome_class == 0
     assert len(sample.optimal_action_indices) >= 1

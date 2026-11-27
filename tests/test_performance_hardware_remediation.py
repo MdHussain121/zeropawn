@@ -23,6 +23,7 @@ import torch
 
 from python.cli.config import CONFIG_REGISTRY
 from python.common.progress import short_hash
+from python.constants import PLANES_SHAPE
 from python.selfplay.metrics import MetricsTracker
 from python.selfplay.replay_buffer import ReplayBuffer
 from scripts.run_phase4_rl import Phase4Orchestrator, build_parser
@@ -223,7 +224,7 @@ class TestReplayAndTrainerRemediation:
                 import numpy as np
                 from python.selfplay.worker import SavedPosition
 
-                planes = np.zeros((19, 8, 8), dtype=np.float32)
+                planes = np.zeros(PLANES_SHAPE, dtype=np.float32)
                 visits = np.zeros(4672, dtype=np.float32)
                 visits[0] = 1.0
                 pos = SavedPosition(

@@ -762,6 +762,7 @@ class GpuResidentDataLoader:
             )
 
         targets_m: Optional[np.memmap] = None
+        policy_targets_m: Optional[np.memmap] = None
         outcomes_m: Optional[Union[np.ndarray, np.memmap]] = None
 
         val_targets_path = self.data_dir / "value_targets.bin"
@@ -775,6 +776,21 @@ class GpuResidentDataLoader:
                 shape=(self.num_samples, 3),
             )
             self._memmaps.append(targets_m)
+
+        policy_targets_path = self.data_dir / "policy_targets.bin"
+        if policy_targets_path.exists() and self.num_samples > 0:
+            _check_st_size(
+                policy_targets_path,
+                self.num_samples * NUM_ACTIONS * 4,
+                sample_stride=NUM_ACTIONS * 4,
+            )
+            policy_targets_m = np.memmap(
+                policy_targets_path,
+                dtype=np.float32,
+                mode="r",
+                shape=(self.num_samples, NUM_ACTIONS),
+            )
+            self._memmaps.append(policy_targets_m)
 
         outcomes_path = self.data_dir / "outcomes.bin"
         if outcomes_path.exists():
@@ -820,6 +836,9 @@ class GpuResidentDataLoader:
         master_n = self.num_samples
         t_planes_m: Optional[np.memmap] = None
         t_masks_m: Optional[np.memmap] = None
+        t_policy_targets_m: Optional[np.memmap] = None
+        master_moves_m = moves_m
+        t_moves_raw: Optional[np.memmap] = None
         if self.tactics_dir is not None and self.tactics_dir.exists() and self.tactics_dir.is_dir():
             t_meta_path = self.tactics_dir / "metadata.json"
             if not t_meta_path.exists():
@@ -840,7 +859,7 @@ class GpuResidentDataLoader:
                 t_moves_path = self.tactics_dir / "moves.bin"
                 if t_planes_path.exists() and t_moves_path.exists():
                     # Infer count from file sizes
-                    plane_bytes = 19 * 8 * 8 * 4
+                    plane_bytes = int(np.prod(PLANES_SHAPE)) * 4
                     t_bytes = t_planes_path.stat().st_size
                     tactics_n = max(t_bytes // plane_bytes, 0)
             if tactics_n > 0:
@@ -869,6 +888,7 @@ class GpuResidentDataLoader:
                 t_moves_m = np.memmap(
                     self.tactics_dir / "moves.bin", dtype=np.int16, mode="r", shape=(tactics_n,)
                 )
+                t_moves_raw = t_moves_m
                 t_plies_m = np.memmap(
                     self.tactics_dir / "plies.bin", dtype=np.int16, mode="r", shape=(tactics_n,)
                 )
@@ -939,8 +959,23 @@ class GpuResidentDataLoader:
                         shape=(tactics_n, MASK_PACKED_BYTES),
                     )
 
+                t_policy_targets_path = self.tactics_dir / "policy_targets.bin"
+                if t_policy_targets_path.exists():
+                    _check_st_size(
+                        t_policy_targets_path,
+                        tactics_n * NUM_ACTIONS * 4,
+                        sample_stride=NUM_ACTIONS * 4,
+                    )
+                    t_policy_targets_m = np.memmap(
+                        t_policy_targets_path,
+                        dtype=np.float32,
+                        mode="r",
+                        shape=(tactics_n, NUM_ACTIONS),
+                    )
+
                 self.num_samples = master_n + tactics_n
 
+        self.epoch_num_samples = self.num_samples
         self.sample_weights: Optional[torch.Tensor] = None
         # Build source-aware sampling weights if tactics_ratio is requested
         if tactics_ratio is not None:
@@ -971,6 +1006,8 @@ class GpuResidentDataLoader:
                 )
             n_tactics = int(tactics_mask.sum())
             n_master = self.num_samples - n_tactics
+            if n_master > 0:
+                self.epoch_num_samples = n_master
 
             if tactics_ratio > 0.0 and n_tactics == 0:
                 raise ValueError(
@@ -1022,6 +1059,18 @@ class GpuResidentDataLoader:
             mask_segments = [(masks_m, 0, self.num_samples)] if masks_m is not None else None
         self.has_masks = mask_segments is not None
 
+        if policy_targets_m is not None or t_policy_targets_m is not None:
+            if t_planes_m is not None:
+                policy_segments: Optional[list[tuple[Optional[np.memmap], np.ndarray, int, int]]] = [
+                    (policy_targets_m, master_moves_m, 0, master_n),
+                    (t_policy_targets_m, t_moves_raw, master_n, master_n + tactics_n),
+                ]
+            else:
+                policy_segments = [(policy_targets_m, master_moves_m, 0, self.num_samples)]
+        else:
+            policy_segments = None
+        self.has_policy_targets = policy_segments is not None
+
         def _read_segments(segments, start: int, end: int) -> np.ndarray:
             """Concatenated rows [start, end) across (array, global_begin, global_end) segments."""
             pieces = []
@@ -1034,14 +1083,35 @@ class GpuResidentDataLoader:
                 raise RuntimeError(f"no segment covers rows [{start}, {end})")
             return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
 
+        def _read_policy_segments(segments, start: int, end: int) -> np.ndarray:
+            """Read policy_targets across segments, synthesizing one-hot from moves if absent."""
+            pieces = []
+            for arr, mv_arr, seg_begin, seg_end in segments:
+                lo = max(start, seg_begin)
+                hi = min(end, seg_end)
+                if lo < hi:
+                    if arr is not None:
+                        pieces.append(np.asarray(arr[lo - seg_begin : hi - seg_begin], dtype=np.float32))
+                    else:
+                        sub_moves = np.asarray(mv_arr[lo - seg_begin : hi - seg_begin], dtype=np.int64)
+                        oh = np.zeros((hi - lo, NUM_ACTIONS), dtype=np.float32)
+                        valid = (sub_moves >= 0) & (sub_moves < NUM_ACTIONS)
+                        rows = np.nonzero(valid)[0]
+                        oh[rows, sub_moves[valid]] = 1.0
+                        pieces.append(oh)
+            if not pieces:
+                raise RuntimeError(f"no policy segment covers rows [{start}, {end})")
+            return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
+
         # Calculate bytes per sample
+        elem_size = torch.tensor([], dtype=self.storage_dtype).element_size()
         bytes_per_sample = (
-            int(np.prod(self.planes_shape))
-            * torch.tensor([], dtype=self.storage_dtype).element_size()
+            int(np.prod(self.planes_shape)) * elem_size
             + 8  # moves (long)
-            + 3 * torch.tensor([], dtype=self.storage_dtype).element_size()  # targets
+            + 3 * elem_size  # targets
             + 8  # plies (long)
             + (MASK_PACKED_BYTES if mask_segments is not None else 0)  # packed legal masks
+            + (NUM_ACTIONS * elem_size if self.has_policy_targets else 0)  # policy targets
         )
 
         # Determine how many samples fit in GPU VRAM
@@ -1112,12 +1182,20 @@ class GpuResidentDataLoader:
                 if mask_segments is not None
                 else None
             )
+            self.gpu_policy_targets = (
+                torch.empty(
+                    (self.gpu_capacity, NUM_ACTIONS), dtype=self.storage_dtype, device=self.device
+                )
+                if self.has_policy_targets
+                else None
+            )
         else:
             self.gpu_planes = None
             self.gpu_moves = None
             self.gpu_targets = None
             self.gpu_plies = None
             self.gpu_masks = None
+            self.gpu_policy_targets = None
 
         # Allocate pinned host RAM tensors for spillover (or full dataset if on CPU)
         if self.spillover_count > 0:
@@ -1140,12 +1218,20 @@ class GpuResidentDataLoader:
                 if mask_segments is not None
                 else None
             )
+            self.ram_policy_targets = (
+                torch.empty(
+                    (self.spillover_count, NUM_ACTIONS), dtype=self.storage_dtype, pin_memory=pin
+                )
+                if self.has_policy_targets
+                else None
+            )
         else:
             self.ram_planes = None
             self.ram_moves = None
             self.ram_targets = None
             self.ram_plies = None
             self.ram_masks = None
+            self.ram_policy_targets = None
 
         # Populate tensors from the source arrays in streaming chunks (single
         # copy). Planes and masks read segment-aware (master rows, then tactics
@@ -1160,6 +1246,11 @@ class GpuResidentDataLoader:
             mk_chunk = (
                 torch.from_numpy(np.array(_read_segments(mask_segments, start, end)))
                 if mask_segments is not None
+                else None
+            )
+            pt_chunk = (
+                torch.from_numpy(_read_policy_segments(policy_segments, start, end))
+                if policy_segments is not None
                 else None
             )
 
@@ -1183,6 +1274,8 @@ class GpuResidentDataLoader:
                 self.gpu_plies[gpu_start:gpu_end].copy_(pl_chunk[:chunk_slice_end])
                 if mk_chunk is not None:
                     self.gpu_masks[gpu_start:gpu_end].copy_(mk_chunk[:chunk_slice_end])
+                if pt_chunk is not None:
+                    self.gpu_policy_targets[gpu_start:gpu_end].copy_(pt_chunk[:chunk_slice_end])
 
                 # Remainder goes to RAM
                 if end > self.gpu_capacity:
@@ -1195,6 +1288,8 @@ class GpuResidentDataLoader:
                     self.ram_plies[ram_start:ram_end].copy_(pl_chunk[rem_slice])
                     if mk_chunk is not None:
                         self.ram_masks[ram_start:ram_end].copy_(mk_chunk[rem_slice])
+                    if pt_chunk is not None:
+                        self.ram_policy_targets[ram_start:ram_end].copy_(pt_chunk[rem_slice])
             else:
                 # All in RAM
                 ram_start = start - self.gpu_capacity
@@ -1205,6 +1300,8 @@ class GpuResidentDataLoader:
                 self.ram_plies[ram_start:ram_end].copy_(pl_chunk)
                 if mk_chunk is not None:
                     self.ram_masks[ram_start:ram_end].copy_(mk_chunk)
+                if pt_chunk is not None:
+                    self.ram_policy_targets[ram_start:ram_end].copy_(pt_chunk)
 
         # Explicitly release disk memmaps (close file handles). Planes/masks
         # have been fully copied into the GPU/RAM buffers; segment references
@@ -1227,8 +1324,14 @@ class GpuResidentDataLoader:
                 t_masks_m._mmap.close()  # type: ignore[attr-defined]
             except (AttributeError, ValueError, OSError):
                 logger.debug("tactics masks memmap close failed", exc_info=True)
+        if t_policy_targets_m is not None:
+            try:
+                t_policy_targets_m._mmap.close()  # type: ignore[attr-defined]
+            except (AttributeError, ValueError, OSError):
+                logger.debug("tactics policy_targets memmap close failed", exc_info=True)
         planes_segments = None
         mask_segments = None
+        policy_segments = None
 
         gpu_mb = (self.gpu_capacity * bytes_per_sample) / (1024 * 1024)
         ram_mb = (self.spillover_count * bytes_per_sample) / (1024 * 1024)
@@ -1241,8 +1344,8 @@ class GpuResidentDataLoader:
 
     def __len__(self) -> int:
         if self.drop_last:
-            return self.num_samples // self.batch_size
-        return (self.num_samples + self.batch_size - 1) // self.batch_size
+            return self.epoch_num_samples // self.batch_size
+        return (self.epoch_num_samples + self.batch_size - 1) // self.batch_size
 
     def close(self) -> None:
         for mm in getattr(self, "_memmaps", []):
@@ -1256,11 +1359,13 @@ class GpuResidentDataLoader:
         self.gpu_targets = None
         self.gpu_plies = None
         self.gpu_masks = None
+        self.gpu_policy_targets = None
         self.ram_planes = None
         self.ram_moves = None
         self.ram_targets = None
         self.ram_plies = None
         self.ram_masks = None
+        self.ram_policy_targets = None
         self.sample_weights = None
         if hasattr(self, "device") and getattr(self.device, "type", None) == "cuda":
             import gc
@@ -1302,11 +1407,11 @@ class GpuResidentDataLoader:
                 gen.manual_seed(int(self.seed) + int(current_epoch))
                 weights_cpu = self.sample_weights.detach().to("cpu")
                 perm = torch.multinomial(
-                    weights_cpu, num_samples=self.num_samples, replacement=True, generator=gen
+                    weights_cpu, num_samples=self.epoch_num_samples, replacement=True, generator=gen
                 ).to(self.device)
             else:
                 perm = torch.multinomial(
-                    self.sample_weights, num_samples=self.num_samples, replacement=True
+                    self.sample_weights, num_samples=self.epoch_num_samples, replacement=True
                 )
         else:
             if self.seed is None:
@@ -1322,9 +1427,9 @@ class GpuResidentDataLoader:
                 perm = torch.randperm(self.num_samples, generator=gen).to(self.device)
 
         limit = (
-            (self.num_samples // self.batch_size) * self.batch_size
+            (self.epoch_num_samples // self.batch_size) * self.batch_size
             if self.drop_last
-            else self.num_samples
+            else self.epoch_num_samples
         )
 
         # Reusable mixed-tier staging buffers (avoid per-batch allocation).
@@ -1334,6 +1439,7 @@ class GpuResidentDataLoader:
             "targets": None,
             "plies": None,
             "masks": None,
+            "policy_targets": None,
         }
 
         def _staging(curr_bs: int) -> tuple[torch.Tensor, ...]:
@@ -1355,7 +1461,23 @@ class GpuResidentDataLoader:
                     if self.has_masks
                     else None
                 )
-                _buf.update({"planes": bp, "moves": bm, "targets": bt, "plies": bl, "masks": bmk})
+                bpt = (
+                    torch.empty(
+                        (self.batch_size, NUM_ACTIONS), dtype=self.storage_dtype, device=self.device
+                    )
+                    if self.has_policy_targets
+                    else None
+                )
+                _buf.update(
+                    {
+                        "planes": bp,
+                        "moves": bm,
+                        "targets": bt,
+                        "plies": bl,
+                        "masks": bmk,
+                        "policy_targets": bpt,
+                    }
+                )
             assert (
                 _buf["moves"] is not None
                 and _buf["targets"] is not None
@@ -1368,10 +1490,13 @@ class GpuResidentDataLoader:
                 _buf["targets"][:curr_bs].clone(),
                 _buf["plies"][:curr_bs].clone(),
                 _buf["masks"][:curr_bs].clone() if _buf["masks"] is not None else None,
+                _buf["policy_targets"][:curr_bs].clone()
+                if _buf["policy_targets"] is not None
+                else None,
             )
 
         for start in range(0, limit, self.batch_size):
-            end = min(start + self.batch_size, self.num_samples)
+            end = min(start + self.batch_size, self.epoch_num_samples)
             if self.drop_last and (end - start < self.batch_size):
                 break
             idx = perm[start:end]
@@ -1386,6 +1511,8 @@ class GpuResidentDataLoader:
                 }
                 if self.has_masks:
                     batch["legal_mask"] = decode_packed_masks(self.gpu_masks[idx])
+                if self.has_policy_targets:
+                    batch["policy_target"] = self.gpu_policy_targets[idx]
                 yield batch
             elif self.gpu_capacity == 0:
                 # 100% Host RAM resident
@@ -1402,6 +1529,10 @@ class GpuResidentDataLoader:
                     batch["legal_mask"] = decode_packed_masks(
                         self.ram_masks[idx_cpu].to(self.device, non_blocking=True)
                     )
+                if self.has_policy_targets:
+                    batch["policy_target"] = self.ram_policy_targets[idx_cpu].to(
+                        self.device, non_blocking=True
+                    )
                 yield batch
             else:
                 # Tiered storage: blend GPU VRAM + host RAM spillover
@@ -1415,6 +1546,8 @@ class GpuResidentDataLoader:
                     }
                     if self.has_masks:
                         batch["legal_mask"] = decode_packed_masks(self.gpu_masks[idx])
+                    if self.has_policy_targets:
+                        batch["policy_target"] = self.gpu_policy_targets[idx]
                     yield batch
                 elif (~mask_gpu).all():
                     idx_ram = (idx - self.gpu_capacity).cpu()
@@ -1432,10 +1565,14 @@ class GpuResidentDataLoader:
                         batch["legal_mask"] = decode_packed_masks(
                             self.ram_masks[idx_ram].to(self.device, non_blocking=True)
                         )
+                    if self.has_policy_targets:
+                        batch["policy_target"] = self.ram_policy_targets[idx_ram].to(
+                            self.device, non_blocking=True
+                        )
                     yield batch
                 else:
                     curr_bs = end - start
-                    b_planes, b_moves, b_targets, b_plies, b_masks = _staging(curr_bs)
+                    b_planes, b_moves, b_targets, b_plies, b_masks, b_policy_targets = _staging(curr_bs)
 
                     idx_gpu = idx[mask_gpu]
                     idx_ram = (idx[~mask_gpu] - self.gpu_capacity).cpu()
@@ -1468,4 +1605,10 @@ class GpuResidentDataLoader:
                             self.device, non_blocking=True
                         )
                         batch["legal_mask"] = decode_packed_masks(b_masks)
+                    if self.has_policy_targets and b_policy_targets is not None:
+                        b_policy_targets[mask_gpu] = self.gpu_policy_targets[idx_gpu]
+                        b_policy_targets[~mask_gpu] = self.ram_policy_targets[idx_ram].to(
+                            self.device, non_blocking=True
+                        )
+                        batch["policy_target"] = b_policy_targets
                     yield batch

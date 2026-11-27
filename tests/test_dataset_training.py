@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.data.dataset import BinaryChessDataset
 
 
@@ -72,20 +73,20 @@ def test_unified_dataset_training_integrity():
 
             # Inspect first sample
             sample0 = ds[0]
-            assert sample0["planes"].shape == (19, 8, 8)
+            assert sample0["planes"].shape == PLANES_SHAPE
             assert sample0["planes"].dtype == torch.float32
             assert 0 <= sample0["move"].item() < 4672
             assert sample0["value_target"].shape == (3,)
 
             # Inspect middle sample
             mid_sample = ds[len(ds) // 2]
-            assert mid_sample["planes"].shape == (19, 8, 8)
+            assert mid_sample["planes"].shape == PLANES_SHAPE
             assert 0 <= mid_sample["move"].item() < 4672
             assert mid_sample["value_target"].shape == (3,)
 
             # Inspect last sample
             last_sample = ds[len(ds) - 1]
-            assert last_sample["planes"].shape == (19, 8, 8)
+            assert last_sample["planes"].shape == PLANES_SHAPE
             assert 0 <= last_sample["move"].item() < 4672
             assert last_sample["value_target"].shape == (3,)
 
@@ -128,8 +129,10 @@ def test_tactical_value_masking_and_master_semantics():
 def test_syzygy_and_checkpoint_preservation():
     tb_dir = Path("data/syzygy")
     if tb_dir.is_dir():
-        tb_files = list(tb_dir.glob("*"))
-        assert len(tb_files) == 145, f"Expected 145 Syzygy files, found {len(tb_files)}"
+        rtbw_files = list(tb_dir.glob("*.rtbw"))
+        rtbz_files = list(tb_dir.glob("*.rtbz"))
+        assert len(rtbw_files) == 145, f"Expected 145 Syzygy .rtbw files, found {len(rtbw_files)}"
+        assert len(rtbz_files) == 145, f"Expected 145 Syzygy .rtbz files, found {len(rtbz_files)}"
 
     model_path = Path("models/checkpoints_scaled/best_model.pt")
     if not model_path.is_file():
@@ -197,7 +200,7 @@ def test_synthetic_binary_dataset_lifecycle(tmp_path):
 
     n = 10
     # 5 master positions (plies >= 10, outcomes 0/1/2) and 5 tactical positions (plies 0, outcomes 255)
-    planes = np.zeros((n, 19, 8, 8), dtype=np.float32)
+    planes = np.zeros((n, *PLANES_SHAPE), dtype=np.float32)
     moves = np.arange(n, dtype=np.int16)
     outcomes = np.array([1, 0, 2, 1, 0, 255, 255, 255, 255, 255], dtype=np.uint8)
     values = np.zeros((n, 3), dtype=np.float32)
@@ -241,7 +244,7 @@ def test_synthetic_dataset_corrupted_size_detection(tmp_path):
     ds_dir.mkdir()
 
     n = 10
-    planes = np.zeros((n, 19, 8, 8), dtype=np.uint8)
+    planes = np.zeros((n, *PLANES_SHAPE), dtype=np.uint8)
     moves = np.arange(n - 2, dtype=np.int16)  # Truncated!
 
     planes.tofile(ds_dir / "planes.bin")

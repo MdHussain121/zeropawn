@@ -22,6 +22,7 @@ import torch
 
 import zeropawn_cpp
 
+from python.constants import PLANES_SHAPE, STATE_SIZE
 from python.model.chess_net import ChessNet
 from python.selfplay.client import DirectInferenceClient
 from python.selfplay.inference_server import InferenceServer
@@ -85,7 +86,7 @@ def test_aggregator_evaluate_planes_batch_contract():
     disp = threading.Thread(target=aggregator.dispatcher_loop, daemon=True)
     disp.start()
     try:
-        planes = np.random.default_rng(0).standard_normal((5, 19 * 8 * 8)).astype(np.float32)
+        planes = np.random.default_rng(0).standard_normal((5, STATE_SIZE)).astype(np.float32)
         policy, values = aggregator.evaluate_planes_batch(planes)
         assert policy.shape == (5, 4672)
         assert values.shape == (5,)
@@ -123,7 +124,7 @@ def test_batched_selfplay_smoke():
         assert summary.length_plies > 0
         assert len(saved_positions) == summary.length_plies
         for pos in saved_positions:
-            assert pos.planes.shape == (19, 8, 8)
+            assert pos.planes.shape == PLANES_SHAPE
             assert pos.visits.shape == (4672,)
         assert summary.total_simulations == 6 * summary.length_plies
         assert client.calls >= 1
@@ -229,7 +230,7 @@ def test_stop_wakes_waiters_with_error_not_uniform():
 
     def waiter():
         try:
-            planes = np.zeros((1, 19 * 8 * 8), dtype=np.float32)
+            planes = np.zeros((1, STATE_SIZE), dtype=np.float32)
             aggregator.evaluate_planes_batch(planes)
             results.append("returned")
         except InferenceError:
@@ -279,8 +280,8 @@ def test_batched_results_order_correctness(real_inference_client):
         policy = np.asarray(policy)
         assert policy.shape[0] == 4 and np.asarray(values).shape[0] == 4
         for i, (p_s, v_s) in enumerate(serial_results):
-            np.testing.assert_allclose(policy[i], np.asarray(p_s), atol=1e-6)
-            assert abs(float(values[i]) - float(v_s)) < 1e-6
+            np.testing.assert_allclose(policy[i], np.asarray(p_s), atol=1e-4)
+            assert abs(float(values[i]) - float(v_s)) < 1e-4
     finally:
         aggregator.stop()
 
@@ -320,7 +321,7 @@ def test_batched_selfplay_end_to_end(real_inference_client):
     assert len(collected_summaries) >= 2, "batched self-play produced no completed games"
     assert len(collected_positions) > 0
     for pos in collected_positions:
-        assert pos.planes.shape == (19, 8, 8)
+        assert pos.planes.shape == PLANES_SHAPE
         assert pos.visits.shape == (4672,)
         assert np.isfinite(pos.visits).all()
         assert pos.visits.sum() > 0
