@@ -7,6 +7,7 @@ Precedence rules:
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -295,14 +296,14 @@ def save_user_presets(presets: Dict[str, Dict[str, Any]]) -> bool:
         "updated_at": datetime.now().isoformat(),
         "presets": presets,
     }
-    # Atomic write pattern
+    # Atomic write pattern: tmp + os.replace (audit 2026-11-28 §6, WP4 item 3),
+    # matching config.save_config_file. os.replace is atomic — a crash can no
+    # longer destroy the previous preset file between unlink and rename.
     tmp_path = PRESETS_FILE.with_suffix(".json.tmp")
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
-        if PRESETS_FILE.exists():
-            PRESETS_FILE.unlink()
-        tmp_path.rename(PRESETS_FILE)
+        os.replace(tmp_path, PRESETS_FILE)
         return True
     except Exception as e:
         if tmp_path.exists():

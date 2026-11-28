@@ -4,6 +4,9 @@ import os
 import json
 import pytest
 from pathlib import Path
+from python.hardware.calibration import (
+    AdaptiveBatchScheduler,  # the safe (ZC-239) canonical class, audit WP4 item 9
+)
 from python.hardware.profile import (
     PROFILE_SCHEMA_VERSION,
     HardwareProfile,
@@ -13,7 +16,6 @@ from python.hardware.profile import (
     load_profile,
     save_profile,
     resolve_batch_size,
-    AdaptiveBatchScheduler,
     get_profile_path,
 )
 

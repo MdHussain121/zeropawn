@@ -39,10 +39,18 @@ def sha256_file(path: Path) -> str:
 
 def git_head() -> str:
     try:
-        return subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True
-        ).stdout.strip()
-    except Exception:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        text = out.stdout.strip()
+        return text if text else "unknown"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Mirrors python.common.progress.git_commit (audit 2026-11-28 §6, WP4
+        # item 8): subprocess.SubprocessError covers TimeoutExpired, so a hung
+        # git degrades to "unknown" instead of blocking the baseline run.
         return "unknown"
 
 

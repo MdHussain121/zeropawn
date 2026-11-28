@@ -1647,7 +1647,7 @@ class RLTrainer:
         # Whole update (step checkpoint + latest mirror) under one lock so two
         # trainers sharing a directory cannot interleave their writes.
         with artifact_lock(ckpt_path, timeout=0.0, owner=f"rl-trainer step {self.step_num}"):
-            _atomic_torch_save(state, ckpt_path)
+            _atomic_torch_save(state, ckpt_path, ticket=self.artifact_ticket, arch=arch)
 
             # Single write, then byte-copy to latest_checkpoint.pt (candidate-selection
             # and crash-recovery paths resolve this stable name).
@@ -2138,7 +2138,12 @@ class RLTrainer:
                     arch=(int(num_blocks), int(num_filters)),
                     what="live weight-sync artifact",
                 )
-                _atomic_torch_save(payload, self.sync_weights_path)
+                _atomic_torch_save(
+                    payload,
+                    self.sync_weights_path,
+                    ticket=self.artifact_ticket,
+                    arch=(int(num_blocks), int(num_filters)),
+                )
             except ArtifactPathError as e:
                 # A refused destination is a configuration/authorization error,
                 # not a retryable push failure: it propagates with its own type

@@ -36,8 +36,9 @@ import torch
 import zeropawn_cpp
 from python.constants import BOARD_SIZE, NUM_ACTIONS, NUM_PLANES
 from python.model.chess_net import ChessNet
-from python.eval.stats import (
+from python.eval.stats import (  # noqa: F401 — elo_interval is a deliberate re-export (WP4 item 5)
     elo_confidence_interval,
+    elo_interval,
     paired_score_and_ci,
 )
 
@@ -329,22 +330,6 @@ def eval_config_hash(
     if entropy_bonus is not None:
         canonical += f"|ent={entropy_bonus}"
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
-
-
-def elo_interval(wins: int, draws: int, losses: int) -> dict[str, Optional[float]]:
-    """Elo difference (engine - opponent) from W/D/L with canonical Agresti-Caffo 95% interval.
-
-    Replaces the defective clamped-Wald variant with authoritative Agresti-Caffo (Audit F-03).
-    Prevents artificial finite bounds at shutouts while matching logistic difference.
-    Returns {"elo_diff": ..., "lo": ..., "hi": ..., "score": ...}.
-    """
-    res = elo_confidence_interval(wins, draws, losses, confidence=0.95, method="agresti_caffo")
-    return {
-        "elo_diff": res["elo_diff"],
-        "lo": res["lo"],
-        "hi": res["hi"],
-        "score": res["score"],
-    }
 
 
 def engine_identity(stockfish_path: Union[str, Path]) -> dict:

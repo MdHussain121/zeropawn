@@ -606,7 +606,7 @@ def test_rl22_serverless_disk_sync_failure_does_not_record_last_push_step(tmp_pa
 
     import python.train.train_rl as train_rl_module
 
-    def _boom(payload, destination):
+    def _boom(payload, destination, **_kwargs):
         raise OSError("simulated disk-sync write failure")
 
     monkeypatch.setattr(train_rl_module, "_atomic_torch_save", _boom)

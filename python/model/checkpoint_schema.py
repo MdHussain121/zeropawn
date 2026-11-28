@@ -31,12 +31,16 @@ The contract has three parts:
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Union
+
+# Single streaming SHA-256 implementation (audit 2026-11-28 §6, WP4 item 4):
+# the byte-identical twin that lived here is now a real re-export of
+# checkpoint_registry.compute_sha256, so both historical import paths work.
+from python.model.checkpoint_registry import compute_sha256 as compute_file_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -584,14 +588,6 @@ def checkpoint_identity(path: Union[str, Path], *, hash_file: bool = True) -> Di
     else:
         record["sha256"] = None
     return record
-
-
-def compute_file_sha256(path: Union[str, Path], chunk_size: int = 1 << 20) -> str:
-    sha = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(chunk_size), b""):
-            sha.update(chunk)
-    return sha.hexdigest()
 
 
 def summarize_schema_support() -> Dict[str, Any]:

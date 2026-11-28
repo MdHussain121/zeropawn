@@ -68,24 +68,28 @@ def format_progress_line(
     )
 
 
-def _flush_print(msg: str) -> None:
+def _flush_print_to(msg: str, stream: str) -> None:
+    """Flush-print to a named ``sys`` stream (audit 2026-11-28 §6, WP4 item 6).
+
+    Shared body of the historical ``_flush_print``/``_flush_print_stderr``
+    twins. On a broken pipe the named stream is rebound to devnull — the
+    fd-leak recovery dance, preserved verbatim.
+    """
     try:
-        print(ascii_safe(msg), flush=True)
+        print(ascii_safe(msg), flush=True, file=getattr(sys, stream))
     except (BrokenPipeError, IOError):
         try:
-            sys.stdout = open(os.devnull, "w")
+            setattr(sys, stream, open(os.devnull, "w"))
         except Exception:
             pass
+
+
+def _flush_print(msg: str) -> None:
+    _flush_print_to(msg, "stdout")
 
 
 def _flush_print_stderr(msg: str) -> None:
-    try:
-        print(ascii_safe(msg), flush=True, file=sys.stderr)
-    except (BrokenPipeError, IOError):
-        try:
-            sys.stderr = open(os.devnull, "w")
-        except Exception:
-            pass
+    _flush_print_to(msg, "stderr")
 
 
 # ---------------------------------------------------------------------------
@@ -410,8 +414,21 @@ def short_hash(path: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def emit_report(text: str, output_fn: Optional[Callable[[str], None]] = None) -> str:
-    """Emit report text to stdout or active output context; returns the sanitized text."""
+def _emit_message(
+    text: str,
+    output_fn: Optional[Callable[[str], None]],
+    *,
+    context_render: str,
+    stream: str,
+) -> str:
+    """Shared body of emit_report/emit_error (audit 2026-11-28 §6, WP4 item 6).
+
+    ``context_render`` names the OutputContext method used when an output
+    context is active ("render_report" / "render_error"); ``stream`` names the
+    ``sys`` attribute ("stdout" / "stderr") for the direct-print fallback and
+    the broken-pipe fd-leak recovery dance (preserved verbatim). Output bytes
+    are identical to the two functions this merges.
+    """
     clean = ascii_safe(text)
     try:
         if output_fn is not None:
@@ -421,37 +438,25 @@ def emit_report(text: str, output_fn: Optional[Callable[[str], None]] = None) ->
                 from python.cli.output_context import OutputContext
 
                 ctx = OutputContext.get_current()
-                ctx.render_report(clean)
+                getattr(ctx, context_render)(clean)
             except Exception:
-                _flush_print(clean)
+                _flush_print_to(clean, stream)
     except (BrokenPipeError, IOError):
         try:
-            sys.stdout = open(os.devnull, "w")
+            setattr(sys, stream, open(os.devnull, "w"))
         except Exception:
             pass
     return clean
+
+
+def emit_report(text: str, output_fn: Optional[Callable[[str], None]] = None) -> str:
+    """Emit report text to stdout or active output context; returns the sanitized text."""
+    return _emit_message(text, output_fn, context_render="render_report", stream="stdout")
 
 
 def emit_error(text: str, output_fn: Optional[Callable[[str], None]] = None) -> str:
     """Emit diagnostics to stderr or active output context; returns the sanitized text."""
-    clean = ascii_safe(text)
-    try:
-        if output_fn is not None:
-            output_fn(clean)
-        else:
-            try:
-                from python.cli.output_context import OutputContext
-
-                ctx = OutputContext.get_current()
-                ctx.render_error(clean)
-            except Exception:
-                _flush_print_stderr(clean)
-    except (BrokenPipeError, IOError):
-        try:
-            sys.stderr = open(os.devnull, "w")
-        except Exception:
-            pass
-    return clean
+    return _emit_message(text, output_fn, context_render="render_error", stream="stderr")
 
 
 class ProgressReporter:

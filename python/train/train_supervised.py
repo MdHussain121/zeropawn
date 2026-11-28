@@ -55,6 +55,7 @@ from python.common.progress import (
     run_context,
     summary_block,
 )
+from python.common.artifacts import atomic_torch_save
 from python.data.dataset import (
     BinaryChessDataset,
     GpuResidentDataLoader,
@@ -66,41 +67,13 @@ from python.model.chess_net import ChessNet
 logger = logging.getLogger(__name__)
 
 
-def _atomic_torch_save(state: dict[str, Any], path: Path) -> None:
-    """Write torch state atomically: tmp file, fsync file, replace, fsync dir.
-
-    Every artifact writer in the project funnels through this primitive. The
-    temp file's own fsync is the step that makes the "complete candidate" real
-    before the rename (audit CKP-03 requirement 5), so an interrupted write can
-    never publish a partially-flushed rename target.
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(path.name + ".tmp")
-    torch.save(state, tmp_path)
-    try:
-        fd = os.open(str(tmp_path), os.O_RDWR)
-    except OSError:
-        logger.debug("Could not open tmp checkpoint for fsync: %s", tmp_path)
-    else:
-        try:
-            os.fsync(fd)
-        except OSError:
-            logger.debug("fsync failed for %s", tmp_path)
-        finally:
-            os.close(fd)
-    os.replace(tmp_path, path)
-    try:
-        fd = os.open(str(path.parent), os.O_RDONLY)
-    except OSError:
-        logger.debug("Could not open dir for fsync: %s", path.parent)
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        logger.debug("fsync failed for dir %s", path.parent)
-    finally:
-        os.close(fd)
+# Single canonical torch-save primitive (audit 2026-11-28 §6, WP4 item 1):
+# the guarded, fsynced writer from python.common.artifacts (tmp + fsync file +
+# os.replace + fsync dir). The architecture guard is conditional — it fires
+# only when a caller passes ``arch`` — and callers writing production-guarded
+# destinations pass ``ticket``/``arch`` explicitly (see save_checkpoint and
+# train_rl's weight sync).
+_atomic_torch_save = atomic_torch_save
 
 
 def _safe_numpy_rng_state(state: Optional[tuple] = None) -> tuple:
@@ -674,7 +647,12 @@ def save_checkpoint(
         "cuda_rng_state": cuda_rng,
     }
     with artifact_lock(checkpoint_path, timeout=0.0, owner=f"supervised-save step {step}"):
-        _atomic_torch_save(state, checkpoint_path)
+        _atomic_torch_save(
+            state,
+            checkpoint_path,
+            ticket=artifact_ticket,
+            arch=(int(num_blocks), int(num_filters)),
+        )
         print(f"\n[CHECKPOINT] Saved step {step} state to {checkpoint_path}")
         if keep_last_n >= 0:
             try:
@@ -728,11 +706,33 @@ class _RunTelemetry:
         self._fh = open(self.telemetry_path, "a", encoding="utf-8")
 
     def _write_manifest(self) -> None:
+        # Same durable dance as artifacts.atomic_write_json / opening_run_manifest
+        # ._atomic_write_manifest (audit 2026-11-28 §6, WP4 item 2): tmp + flush +
+        # fsync file + os.replace (+ best-effort dir fsync). Deliberately NOT
+        # routed through the guarded artifacts writer: run_manifest.json is a
+        # protected artifact name, and atomic_write_json's ensure_ascii=False
+        # would not be byte-identical to this manifest's historical escaping.
         tmp = self.manifest_path.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.manifest, f, indent=2, sort_keys=True)
             f.write("\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                logger.debug("fsync failed for %s", tmp)
         tmp.replace(self.manifest_path)
+        try:
+            fd = os.open(str(self.manifest_path.parent), os.O_RDONLY)
+        except OSError:
+            logger.debug("Could not open dir for fsync: %s", self.manifest_path.parent)
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            logger.debug("fsync failed for dir %s", self.manifest_path.parent)
+        finally:
+            os.close(fd)
 
     def log(self, record: dict[str, Any]) -> None:
         record = {"run_id": self.run_id, "ts": time.time(), **record}

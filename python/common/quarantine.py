@@ -310,32 +310,15 @@ class QuarantineManager:
         return True, computed_sha256
 
     def is_file_locked_or_in_use(self, path: Path) -> bool:
-        """Check if a file or its companion lock file is currently locked by a running process (ZC-128)."""
-        path = Path(path)
-        if not path.is_file():
-            return False
-        from python.common.artifacts import _lock_file_handle, _unlock_file_handle
+        """Check if a file or its companion lock file is currently locked by a running process (ZC-128).
 
-        # 1. Check companion lock file (<path>.lock) used by artifact_lock and FileLock
-        lock_path = path.with_name(path.name + ".lock")
-        if lock_path.is_file():
-            try:
-                with open(lock_path, "a+b") as fh:
-                    if not _lock_file_handle(fh):
-                        return True
-                    _unlock_file_handle(fh)
-            except (PermissionError, OSError):
-                return True
+        Single shared implementation (audit 2026-11-28 §6, WP4 item 7): this
+        delegates to python.common.cleanup.is_file_locked_or_in_use, which is
+        behavior-identical to the copy that used to live here.
+        """
+        from python.common.cleanup import is_file_locked_or_in_use
 
-        # 2. Check the file itself for write/exclusive access
-        try:
-            with open(path, "r+b") as fh:
-                if not _lock_file_handle(fh):
-                    return True
-                _unlock_file_handle(fh)
-            return False
-        except (PermissionError, OSError):
-            return True
+        return is_file_locked_or_in_use(path)
 
     def _format_bytes(self, n: int) -> str:
         if n >= 1024**3:

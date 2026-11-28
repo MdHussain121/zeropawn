@@ -23,7 +23,15 @@ import time
 from typing import Any, Dict, Optional, Union
 
 
-from python.hardware.calibration import run_calibration
+# AdaptiveBatchScheduler lives in calibration (audit 2026-11-28 §6, WP4 item 9):
+# the thread-safe implementation (ZC-239 lock + clamped divisors) is canonical;
+# the unlocked, unclamped copy that used to live here is gone. Re-exported so
+# the historical ``python.hardware.profile.AdaptiveBatchScheduler`` import
+# path keeps resolving to the safe class.
+from python.hardware.calibration import (
+    AdaptiveBatchScheduler as AdaptiveBatchScheduler,  # noqa: F401 — re-export
+    run_calibration,
+)
 from python.hardware.detector import HardwareInfo, detect_hardware
 
 logger = logging.getLogger(__name__)
@@ -370,80 +378,3 @@ def resolve_batch_size(
         )
         return default
 
-
-class AdaptiveBatchScheduler:
-    """Runtime adaptive batch scheduler balancing throughput against queue latency."""
-
-    def __init__(
-        self,
-        min_batch_size: int = 4,
-        max_batch_size: int = 64,
-        min_wait_ms: float = 0.5,
-        max_wait_ms: float = 4.0,
-        target_latency_ms: float = 15.0,
-        adjustment_interval_sec: float = 2.0,
-    ) -> None:
-        self.min_batch_size = min_batch_size
-        self.max_batch_size = max_batch_size
-        self.min_wait_sec = min_wait_ms / 1000.0
-        self.max_wait_sec = max_wait_ms / 1000.0
-        self.target_latency_sec = target_latency_ms / 1000.0
-        self.adjustment_interval_sec = adjustment_interval_sec
-
-        self.current_batch_size = max(min_batch_size, min(32, max_batch_size))
-        self.current_wait_sec = (self.min_wait_sec + self.max_wait_sec) / 2.0
-        self.last_adjustment_time = time.perf_counter()
-
-        # Telemetry window
-        self.window_requests = 0
-        self.window_batches = 0
-        self.window_latency_sec = 0.0
-
-    def record_batch(self, batch_size: int, latency_sec: float) -> None:
-        """Record batch execution metrics for rolling adaptation."""
-        self.window_requests += batch_size
-        self.window_batches += 1
-        self.window_latency_sec += latency_sec
-
-        now = time.perf_counter()
-        if now - self.last_adjustment_time >= self.adjustment_interval_sec:
-            self._adapt(now)
-
-    def _adapt(self, now: float) -> None:
-        """Adjust batch size and wait time with hysteresis."""
-        if self.window_batches == 0:
-            self.last_adjustment_time = now
-            return
-
-        avg_batch = self.window_requests / self.window_batches
-        avg_latency = self.window_latency_sec / self.window_batches
-
-        # Latency is lower than target: can increase batch size or wait slightly
-        if avg_latency < self.target_latency_sec * 0.8:
-            if (
-                avg_batch >= self.current_batch_size * 0.9
-                and self.current_batch_size < self.max_batch_size
-            ):
-                self.current_batch_size = min(self.max_batch_size, self.current_batch_size + 4)
-                self.current_wait_sec = min(self.max_wait_sec, self.current_wait_sec * 1.1)
-        # Latency exceeds target: scale down batching delay to flush sooner
-        elif avg_latency > self.target_latency_sec * 1.2:
-            self.current_wait_sec = max(self.min_wait_sec, self.current_wait_sec * 0.85)
-            if avg_batch < self.current_batch_size * 0.6:
-                self.current_batch_size = max(self.min_batch_size, self.current_batch_size - 4)
-
-        # Reset window
-        self.window_requests = 0
-        self.window_batches = 0
-        self.window_latency_sec = 0.0
-        self.last_adjustment_time = now
-
-    def get_state(self) -> Dict[str, Any]:
-        """Return current scheduler state telemetry."""
-        return {
-            "current_batch_size": self.current_batch_size,
-            "wait_timeout_ms": self.current_wait_sec * 1000.0,
-            "target_latency_ms": self.target_latency_sec * 1000.0,
-            "min_batch_size": self.min_batch_size,
-            "max_batch_size": self.max_batch_size,
-        }
