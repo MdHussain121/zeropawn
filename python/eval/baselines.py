@@ -89,39 +89,23 @@ def get_baseline_for_model(
     file_exists = p.is_file()
     actual_sha = _file_sha256(p) if file_exists else ""
 
-    # 1. Match by SHA-256 if file exists
+    # 1. Match by SHA-256 (full or 8-char prefix) if file exists
     if file_exists and actual_sha:
-        # Full hash lookup
-        if actual_sha in baselines:
-            val = baselines[actual_sha]
-            if isinstance(val, dict):
-                rate_val = val.get("policy_rate")
-                if rate_val is not None:
-                    try:
-                        return float(rate_val)
-                    except (ValueError, TypeError):
-                        pass
-                return default
-            try:
-                return float(val)
-            except (ValueError, TypeError):
-                pass
-        # Short hash lookup (first 8 chars)
-        short = actual_sha[:8]
-        if short in baselines:
-            val = baselines[short]
-            if isinstance(val, dict):
-                rate_val = val.get("policy_rate")
-                if rate_val is not None:
-                    try:
-                        return float(rate_val)
-                    except (ValueError, TypeError):
-                        pass
-                return default
-            try:
-                return float(val)
-            except (ValueError, TypeError):
-                pass
+        for hash_key in (actual_sha, actual_sha[:8]):
+            if hash_key in baselines:
+                val = baselines[hash_key]
+                if isinstance(val, dict):
+                    rate_val = val.get("policy_rate")
+                    if rate_val is not None:
+                        try:
+                            return float(rate_val)
+                        except (ValueError, TypeError):
+                            pass
+                    return default
+                try:
+                    return float(val)
+                except (ValueError, TypeError):
+                    pass
 
     name = p.name
     stem = p.stem

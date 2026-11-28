@@ -92,11 +92,6 @@ def _flush_print_stderr(msg: str) -> None:
     _flush_print_to(msg, "stderr")
 
 
-# ---------------------------------------------------------------------------
-# Terminal capability helpers
-# ---------------------------------------------------------------------------
-
-
 def is_tty(stream: Optional[IO[str]] = None) -> bool:
     """Return True if *stream* (default stdout) is an interactive terminal."""
     if stream is None:
@@ -150,11 +145,6 @@ def format_time(timestamp: Optional[float] = None) -> str:
     """Local-time ``HH:MM:SS`` stamp for progress lines."""
     ts = datetime.now() if timestamp is None else datetime.fromtimestamp(timestamp)
     return ts.strftime("%H:%M:%S")
-
-
-# ---------------------------------------------------------------------------
-# Rate limiting (time-based, thread-safe — safe to call from hot loops)
-# ---------------------------------------------------------------------------
 
 
 class RateLimiter:
@@ -220,11 +210,6 @@ class Heartbeat:
             ts = self._limiter._time_fn() if current_time is None else current_time
             return heartbeat_line(state, timestamp=ts if timestamp is None else timestamp)
         return None
-
-
-# ---------------------------------------------------------------------------
-# Line / block formatters (pure functions returning str — no I/O)
-# ---------------------------------------------------------------------------
 
 
 def format_kv_line(
@@ -367,11 +352,6 @@ def error_block(
     return "\n".join(ascii_safe(line) for line in lines)
 
 
-# ---------------------------------------------------------------------------
-# Run context (call once per run — never in a hot loop)
-# ---------------------------------------------------------------------------
-
-
 def git_commit(short: bool = True) -> str:
     """Short HEAD hash, or ``"unknown"`` when git is unavailable."""
     from python.common.hashio import git_commit as _git_commit
@@ -394,11 +374,6 @@ def short_hash(path: str) -> str:
     """First 8 hex chars of a file's sha256, ``"missing"`` if unreadable."""
     _, _, sha = file_record(path)
     return sha[:8] if sha not in ("missing", "") else "missing"
-
-
-# ---------------------------------------------------------------------------
-# Emit helpers (thin I/O wrappers — formatting stays in the pure functions)
-# ---------------------------------------------------------------------------
 
 
 def _emit_message(
@@ -476,10 +451,7 @@ class ProgressReporter:
 
             dt = now - self.last_sims_time
             d_sims = total_sims - self.last_sims_count
-            if dt > 0.0 and d_sims >= 0:
-                sims_per_sec = d_sims / dt
-            else:
-                sims_per_sec = 0.0
+            sims_per_sec = d_sims / dt if dt > 0.0 and d_sims >= 0 else 0.0
 
             self.last_sims_time = now
             self.last_sims_count = total_sims

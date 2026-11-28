@@ -76,13 +76,7 @@ def _stream_reader(
                         err_console.print(f"[bold red]{line}[/bold red]")
                     else:
                         console.print(line)
-            elif output_ctx.mode == OutputMode.PROTOCOL:
-                # Protocol mode: keep stdout clean, stderr for diagnostics
-                target = sys.stderr if is_stderr else sys.stdout
-                target.write(line + "\n")
-                target.flush()
             else:
-                # Plain text mode
                 target = sys.stderr if is_stderr else sys.stdout
                 target.write(line + "\n")
                 target.flush()

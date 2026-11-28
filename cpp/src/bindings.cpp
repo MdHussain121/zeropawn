@@ -40,6 +40,48 @@ void validate_finite_value(const char* what, float value) {
     }
 }
 
+zeropawn::AbortFn make_abort_fn(const py::object& abort_fn_obj) {
+    if (abort_fn_obj.is_none()) {
+        return nullptr;
+    }
+    py::function afn = abort_fn_obj.cast<py::function>();
+    return [afn]() -> bool {
+        py::gil_scoped_acquire acquire;
+        return afn().cast<bool>();
+    };
+}
+
+std::vector<float> extract_1d_policy(py::handle obj, int num_actions, bool strict_float32) {
+    std::vector<float> policy;
+    if (py::isinstance<py::array>(obj)) {
+        py::array_t<float> arr;
+        if (strict_float32) {
+            auto raw_arr = obj.cast<py::array>();
+            if (!raw_arr.dtype().is(py::dtype::of<float>())) {
+                throw py::type_error("Expected float32 numpy array");
+            }
+            arr = raw_arr.cast<py::array_t<float, py::array::c_style>>();
+        } else {
+            arr = obj.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+        }
+        auto info = arr.request();
+        if (info.ndim != 1 || static_cast<int>(info.shape[0]) != num_actions) {
+            throw std::runtime_error("evaluator policy size must equal game.num_actions()");
+        }
+        if (info.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
+            throw std::runtime_error("evaluator policy array must be contiguous");
+        }
+        const float* ptr = static_cast<const float*>(info.ptr);
+        policy.assign(ptr, ptr + arr.size());
+    } else {
+        policy = obj.cast<std::vector<float>>();
+        if (static_cast<int>(policy.size()) != num_actions) {
+            throw std::runtime_error("evaluator policy size must equal game.num_actions()");
+        }
+    }
+    return policy;
+}
+
 }  // namespace
 
 py::array_t<float> py_encode_state(const zeropawn::ChessGame& game) {
@@ -196,14 +238,7 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
             // than serial on no-op evaluators); pass batch_evaluator for
             // real batched inference or prefer the serial path /
             // search_batched in production.
-            zeropawn::AbortFn abort = nullptr;
-            if (!abort_fn_obj.is_none()) {
-                py::function afn = abort_fn_obj.cast<py::function>();
-                abort = [afn]() -> bool {
-                    py::gil_scoped_acquire acquire;
-                    return afn().cast<bool>();
-                };
-            }
+            zeropawn::AbortFn abort = make_abort_fn(abort_fn_obj);
             zeropawn::Evaluator evaluator = [&eval_fn, &game](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
                 py::gil_scoped_acquire acquire;
                 py::object res = eval_fn(&g);
@@ -211,28 +246,8 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                 if (tuple.size() != 2) {
                     throw std::runtime_error("evaluator must return a (policy, value) tuple of len 2");
                 }
-                std::vector<float> policy;
-                if (py::isinstance<py::array_t<float>>(tuple[0])) {
-                    auto arr = tuple[0].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
-                    auto info = arr.request();
-                    if (info.ndim != 1 || static_cast<int>(info.shape[0]) != g.num_actions()) {
-                        throw std::runtime_error("evaluator policy size must equal game.num_actions()");
-                    }
-                    if (info.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
-                        throw std::runtime_error("evaluator policy array must be contiguous");
-                    }
-                    const float* ptr = static_cast<const float*>(info.ptr);
-                    policy.assign(ptr, ptr + arr.size());
-                } else {
-                    policy = tuple[0].cast<std::vector<float>>();
-                    if (static_cast<int>(policy.size()) != g.num_actions()) {
-                        throw std::runtime_error("evaluator policy size must equal game.num_actions()");
-                    }
-                }
+                std::vector<float> policy = extract_1d_policy(tuple[0], g.num_actions(), false);
                 float val = tuple[1].cast<float>();
-                // Audit NB-3: this single-evaluator path previously checked only
-                // the value — a NaN policy silently became uniform priors via the
-                // mask fallback. Shared helper validates both.
                 validate_finite_policy("evaluator", policy);
                 validate_finite_value("evaluator", val);
                 return {std::move(policy), val};
@@ -259,34 +274,8 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                         if (tuple.size() != 2) {
                             throw std::runtime_error("batch_evaluator element must be (policy, value) tuple");
                         }
-                        std::vector<float> policy;
-                        const auto* g = states[i];
-                        if (py::isinstance<py::array>(tuple[0])) {
-                            auto raw_arr = tuple[0].cast<py::array>();
-                            if (!raw_arr.dtype().is(py::dtype::of<float>())) {
-                                throw py::type_error("Expected float32 numpy array");
-                            }
-                            auto arr = raw_arr.cast<py::array_t<float, py::array::c_style>>();
-                            auto info = arr.request();
-                            if (info.ndim != 1 || static_cast<int>(info.shape[0]) != g->num_actions()) {
-                                throw std::runtime_error("evaluator policy size must equal game.num_actions()");
-                            }
-                            if (info.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
-                                throw std::runtime_error("evaluator policy array must be contiguous");
-                            }
-                            const float* ptr = static_cast<const float*>(info.ptr);
-                            policy.assign(ptr, ptr + arr.size());
-                        } else {
-                            policy = tuple[0].cast<std::vector<float>>();
-                            if (static_cast<int>(policy.size()) != g->num_actions()) {
-                                throw std::runtime_error("evaluator policy size must equal game.num_actions()");
-                            }
-                        }
+                        std::vector<float> policy = extract_1d_policy(tuple[0], states[i]->num_actions(), true);
                         float val = tuple[1].cast<float>();
-                        // Audit NB-3: the BatchEvaluator path previously checked
-                        // neither policy nor value — a NaN value flowed into
-                        // leaf_val -> backup -> total_values, corrupting Q and
-                        // root_value. Shared helper validates both.
                         validate_finite_policy("batch_evaluator element", policy);
                         validate_finite_value("batch_evaluator element", val);
                         out.emplace_back(std::move(policy), val);
@@ -333,14 +322,7 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                     "path instead: set MCTSConfig.batch_size > 1 and call search() with the same "
                     "MCTS instance.");
             }
-            zeropawn::AbortFn abort = nullptr;
-            if (!abort_fn_obj.is_none()) {
-                py::function afn = abort_fn_obj.cast<py::function>();
-                abort = [afn]() -> bool {
-                    py::gil_scoped_acquire acquire;
-                    return afn().cast<bool>();
-                };
-            }
+            zeropawn::AbortFn abort = make_abort_fn(abort_fn_obj);
             py::function batch_fn;
             int batch_size = 16;
             // Accept anything integer-like: numpy integer scalars implement

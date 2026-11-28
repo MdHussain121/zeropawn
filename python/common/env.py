@@ -8,12 +8,19 @@ from __future__ import annotations
 
 import os
 import warnings
-from typing import Optional, Set
 
-_WARNED_VARS: Set[str] = set()
+_WARNED_VARS: set[str] = set()
 
 
-def get_env(key: str, default: Optional[str] = None) -> Optional[str]:
+def _env_suffix(key: str) -> str:
+    if key.startswith("ZEROPAWN_"):
+        return key[len("ZEROPAWN_") :]
+    if key.startswith("CHESSRL_"):
+        return key[len("CHESSRL_") :]
+    return key
+
+
+def get_env(key: str, default: str | None = None) -> str | None:
     """Retrieve environment variable, checking ZEROPAWN_* first, then CHESSRL_*.
 
     Args:
@@ -23,12 +30,7 @@ def get_env(key: str, default: Optional[str] = None) -> Optional[str]:
     Returns:
         The environment variable value or default.
     """
-    suffix = key
-    if suffix.startswith("ZEROPAWN_"):
-        suffix = suffix[len("ZEROPAWN_") :]
-    elif suffix.startswith("CHESSRL_"):
-        suffix = suffix[len("CHESSRL_") :]
-
+    suffix = _env_suffix(key)
     primary = f"ZEROPAWN_{suffix}"
     fallback = f"CHESSRL_{suffix}"
 
@@ -50,11 +52,6 @@ def get_env(key: str, default: Optional[str] = None) -> Optional[str]:
 
 def set_env(key: str, value: str) -> None:
     """Set both ZEROPAWN_* and legacy CHESSRL_* variables for full backward compatibility."""
-    suffix = key
-    if suffix.startswith("ZEROPAWN_"):
-        suffix = suffix[len("ZEROPAWN_") :]
-    elif suffix.startswith("CHESSRL_"):
-        suffix = suffix[len("CHESSRL_") :]
-
+    suffix = _env_suffix(key)
     os.environ[f"ZEROPAWN_{suffix}"] = value
     os.environ[f"CHESSRL_{suffix}"] = value

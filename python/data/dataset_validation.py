@@ -347,7 +347,7 @@ def validate_split(
     moves = np.fromfile(split_dir / "moves.bin", dtype=np.int16)
     plies = np.fromfile(split_dir / "plies.bin", dtype=np.int16)
 
-    valid_outcomes = resolved_role.valid_outcomes if resolved_role else tuple(range(0, 256))
+    valid_outcomes = resolved_role.valid_outcomes if resolved_role else tuple(range(256))
     bad_outcomes = np.sort(np.unique(outcomes[~np.isin(outcomes, valid_outcomes)]))
     report.add(
         CheckResult(

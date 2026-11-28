@@ -230,11 +230,7 @@ def finalize_run_manifest(
     outputs: Dict[str, Any] = {}
     if out_dir.is_dir():
         for p in sorted(out_dir.iterdir()):
-            if not p.is_file():
-                continue
-            if p.name not in TRAINER_OUTPUT_ARTIFACT_NAMES and not (
-                p.name.startswith(PERIODIC_CHECKPOINT_PREFIX) and p.name.endswith(".pt")
-            ):
+            if not p.is_file() or not is_trainer_output_artifact(p):
                 continue
             try:
                 outputs[p.name] = {
@@ -264,11 +260,6 @@ def _atomic_write_manifest(manifest_path: Path, manifest: Dict[str, Any]) -> Pat
             logger.debug("fsync failed for %s", tmp)
     os.replace(tmp, manifest_path)
     return manifest_path
-
-
-# ---------------------------------------------------------------------------
-# Resume-side validation
-# ---------------------------------------------------------------------------
 
 
 def resolve_resume_checkpoint(

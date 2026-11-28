@@ -237,32 +237,24 @@ class QuarantineManager:
     def is_protected(self, path: Path | str) -> Tuple[bool, str]:
         """Check if a path is strictly protected against modification or deletion."""
         p = Path(path)
-        if not p.is_absolute():
-            p = (self.repo_root / p).resolve()
-        else:
-            p = p.resolve()
+        p = (self.repo_root / p if not p.is_absolute() else p).resolve()
 
         try:
             rel = p.relative_to(self.repo_root).as_posix()
         except ValueError:
-            # Path escapes repository root
             return True, "Path escapes repository root"
 
-        # Check active live weights
         if p.name in ("live_weights.pt", "live_weights.pt.tmp"):
             return True, f"Active live_weights sync artifact: {rel}"
 
-        # Check direct protected files
         if rel in self.PROTECTED_REL_PATHS:
             return True, f"Explicit protected asset: {rel}"
 
-        # Check registered checkpoints from checkpoint_registry.json
         if rel in self.registered_checkpoints or any(
             rel.endswith("/" + Path(cp).name) or rel == cp for cp in self.registered_checkpoints
         ):
             return True, f"Registered checkpoint in checkpoint_registry.json: {rel}"
 
-        # Check protected directory prefixes
         for prefix in self.PROTECTED_DIR_PREFIXES:
             if rel == prefix or rel.startswith(prefix + "/"):
                 return True, f"Protected directory tree: {prefix}"
@@ -305,6 +297,19 @@ class QuarantineManager:
         from python.common.cleanup import is_file_locked_or_in_use
 
         return is_file_locked_or_in_use(path)
+
+    @staticmethod
+    def _dir_size_and_count(root: Path) -> tuple[int, int]:
+        total_bytes = 0
+        count = 0
+        for dirpath, _, files in os.walk(root):
+            for f in files:
+                count += 1
+                try:
+                    total_bytes += (Path(dirpath) / f).stat().st_size
+                except OSError:
+                    pass
+        return total_bytes, count
 
     def _format_bytes(self, n: int) -> str:
         if n >= 1024**3:
@@ -393,9 +398,9 @@ class QuarantineManager:
                             run_ownership=rel_root.split("/")[1]
                             if len(rel_root.split("/")) > 1
                             else "phase4_rl",
-                            compute_hash=False
-                            if file_path.suffix == ".bin" and file_path.stat().st_size > 1024**3
-                            else True,
+                            compute_hash=not (
+                                file_path.suffix == ".bin" and file_path.stat().st_size > 1024**3
+                            ),
                         )
                     elif f.startswith("events.out.tfevents."):
                         _add_candidate(
@@ -543,7 +548,7 @@ class QuarantineManager:
             baseline_model_verified=baseline_ok,
             baseline_model_hash=baseline_hash,
             items_by_category=items_by_cat,
-            protected_paths_excluded=sorted(list(self.PROTECTED_REL_PATHS)),
+            protected_paths_excluded=sorted(self.PROTECTED_REL_PATHS),
             items=[asdict(c) for c in candidates],
             execution_status="dry_run",
         )
@@ -563,11 +568,9 @@ class QuarantineManager:
         json_path = r_dir / f"cleanup_dry_run_{timestamp}.json"
         md_path = r_dir / f"cleanup_dry_run_{timestamp}.md"
 
-        # 1. Write JSON
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(asdict(manifest), f, indent=2)
 
-        # 2. Write Markdown Report
         md_lines = [
             "# ZeroPawn Workspace Cleanup Dry-Run Report",
             "",
@@ -675,19 +678,8 @@ class QuarantineManager:
 
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
 
-        # Exclusive cross-process lock (audit 2026-11-28 w5 NB-2): the old
-        # check-mtime-then-write .cleanup.lock had no OS-level mutual exclusion
-        # — two concurrent processes could both pass the 1-hour staleness check
-        # and run destructive moves concurrently, and the finally block
-        # unconditionally unlinked a lock file this process might not own
-        # (removing another process's lock mid-run in the race case). Use the
-        # repo's own artifact_lock primitive instead: OS-enforced exclusion
-        # that is released by the OS even if the process dies, so no
-        # stale-lock takeover heuristic is needed. Documented semantic change:
-        # a lock left behind by a dead process no longer blocks for an hour,
-        # because the OS has already released it; brief contention raises
-        # ArtifactLockError immediately (timeout=0) — two concurrent
-        # quarantines on one repo are a configuration error that must be loud.
+        # OS-enforced mutual exclusion: released automatically if a writer dies,
+        # and timeout=0 fails loudly if another quarantine is already active.
         from python.common.artifacts import ArtifactLockError, artifact_lock
 
         try:
@@ -814,16 +806,7 @@ class QuarantineManager:
                     except Exception:
                         pass
                 else:
-                    # Walk directory to measure size
-                    tot = 0
-                    cnt = 0
-                    for root, _, files in os.walk(d):
-                        for f in files:
-                            cnt += 1
-                            try:
-                                tot += (Path(root) / f).stat().st_size
-                            except OSError:
-                                pass
+                    tot, cnt = self._dir_size_and_count(d)
                     archive_info["file_count"] = cnt
                     archive_info["total_bytes"] = tot
                     archive_info["total_formatted"] = self._format_bytes(tot)
@@ -897,14 +880,7 @@ class QuarantineManager:
         if not archive_dir.is_dir():
             raise FileNotFoundError(f"Quarantine archive '{archive_name}' not found.")
 
-        # Measure reclaimed physical space
-        tot_bytes = 0
-        for root, _, files in os.walk(archive_dir):
-            for f in files:
-                try:
-                    tot_bytes += (Path(root) / f).stat().st_size
-                except OSError:
-                    pass
+        tot_bytes, _ = self._dir_size_and_count(archive_dir)
 
         shutil.rmtree(archive_dir)
         return {

@@ -256,44 +256,7 @@ class TablebaseAdjudicator:
                 # If halfmove_clock > 0, decisive outcome cannot be guaranteed before the 50-move limit
                 # without DTZ tables. Ineligible decisive positions return None (do not fabricate draw).
                 if raw_wdl in (2, -2):
-                    if halfmove_clock == 0:
-                        outcome = 1 if raw_wdl == 2 else -1
-                        self.probes_decisive += 1
-                    elif self.has_dtz():
-                        try:
-                            raw_dtz = self.tablebase.probe_dtz(board)
-                            if raw_dtz is not None and halfmove_clock + abs(raw_dtz) <= 100:
-                                outcome = 1 if raw_wdl == 2 else -1
-                                self.probes_decisive += 1
-                            else:
-                                self.probes_halfmove_ineligible += 1
-                                t_probe = time.perf_counter() - t_probe_start
-                                self.total_probe_time_sec += t_probe
-                                return None, {
-                                    "qualified": True,
-                                    "piece_count": pc,
-                                    "raw_wdl": raw_wdl,
-                                    "halfmove_ineligible": True,
-                                    "halfmove_clock": halfmove_clock,
-                                    "filter_time_us": t_filter * 1e6,
-                                    "probe_time_us": t_probe * 1e6,
-                                    "lock_wait_us": lock_wait * 1e6,
-                                }
-                        except (KeyError, chess.syzygy.MissingTableError):
-                            self.probes_halfmove_ineligible += 1
-                            t_probe = time.perf_counter() - t_probe_start
-                            self.total_probe_time_sec += t_probe
-                            return None, {
-                                "qualified": True,
-                                "piece_count": pc,
-                                "raw_wdl": raw_wdl,
-                                "halfmove_ineligible": True,
-                                "halfmove_clock": halfmove_clock,
-                                "filter_time_us": t_filter * 1e6,
-                                "probe_time_us": t_probe * 1e6,
-                                "lock_wait_us": lock_wait * 1e6,
-                            }
-                    else:
+                    def _halfmove_ineligible() -> Tuple[None, Dict[str, Any]]:
                         self.probes_halfmove_ineligible += 1
                         t_probe = time.perf_counter() - t_probe_start
                         self.total_probe_time_sec += t_probe
@@ -307,6 +270,22 @@ class TablebaseAdjudicator:
                             "probe_time_us": t_probe * 1e6,
                             "lock_wait_us": lock_wait * 1e6,
                         }
+
+                    if halfmove_clock == 0:
+                        outcome = 1 if raw_wdl == 2 else -1
+                        self.probes_decisive += 1
+                    elif self.has_dtz():
+                        try:
+                            raw_dtz = self.tablebase.probe_dtz(board)
+                            if raw_dtz is not None and halfmove_clock + abs(raw_dtz) <= 100:
+                                outcome = 1 if raw_wdl == 2 else -1
+                                self.probes_decisive += 1
+                            else:
+                                return _halfmove_ineligible()
+                        except (KeyError, chess.syzygy.MissingTableError):
+                            return _halfmove_ineligible()
+                    else:
+                        return _halfmove_ineligible()
                 else:
                     # raw_wdl in (1, 0, -1):
                     # 0 is a theoretical draw.

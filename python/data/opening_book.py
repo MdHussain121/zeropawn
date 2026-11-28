@@ -34,6 +34,25 @@ DEFAULT_BOOK_PATH = Path("data/openings/curated_book.json")
 _BOOK_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Any], Dict[str, Any]]] = {}
 
 
+def _resolve_book_path(book_path: Union[str, Path]) -> Path:
+    path = Path(book_path)
+    if not path.is_file() and not path.is_absolute():
+        try:
+            from python.cli.common import REPO_ROOT
+
+            if (REPO_ROOT / path).is_file():
+                return REPO_ROOT / path
+        except Exception:
+            pass
+    return path
+
+
+def _is_non_chess_game(board_or_fen: Any) -> bool:
+    return type(board_or_fen).__name__ == "Connect4" or (
+        hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
+    )
+
+
 class OpeningBook:
     """In-memory opening book index with configurable move selection."""
 
@@ -46,15 +65,7 @@ class OpeningBook:
         seed: Optional[int] = None,
         enabled: bool = True,
     ) -> None:
-        self.book_path = Path(book_path)
-        if not self.book_path.is_file() and not self.book_path.is_absolute():
-            try:
-                from python.cli.common import REPO_ROOT
-
-                if (REPO_ROOT / self.book_path).is_file():
-                    self.book_path = REPO_ROOT / self.book_path
-            except Exception:
-                pass
+        self.book_path = _resolve_book_path(book_path)
         self.policy = policy.lower()
         self.max_depth_plies = max_depth_plies
         self.temperature = max(1e-4, float(temperature))
@@ -77,15 +88,7 @@ class OpeningBook:
         and the `lines` / line-catalog schema (list of opening sequences indexed
         by replaying from the initial position).
         """
-        self.book_path = Path(book_path)
-        if not self.book_path.is_file() and not self.book_path.is_absolute():
-            try:
-                from python.cli.common import REPO_ROOT
-
-                if (REPO_ROOT / self.book_path).is_file():
-                    self.book_path = REPO_ROOT / self.book_path
-            except Exception:
-                pass
+        self.book_path = _resolve_book_path(book_path)
         if self.book_path.is_file():
             try:
                 cache_key = (str(self.book_path.resolve()), self.book_path.stat().st_mtime)
@@ -165,31 +168,15 @@ class OpeningBook:
 
     def is_in_book(self, board_or_fen: Union[chess.Board, str, Any]) -> bool:
         """Check whether the given position exists in the book."""
-        if not self.enabled:
-            return False
-        # ZC-169: Guard against non-chess game states (e.g. Connect4)
-        if type(board_or_fen).__name__ == "Connect4" or (
-            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
-        ):
+        if not self.enabled or _is_non_chess_game(board_or_fen):
             return False
         key = self._canonical_key(board_or_fen)
         return key in self.positions and bool(self.positions[key].get("moves"))
 
     def _canonical_key(self, board_or_fen: Union[chess.Board, str, Any]) -> str:
         """Extract canonical position key from chess.Board, FEN string, or C++ ChessGame."""
-        if isinstance(board_or_fen, chess.Board):
-            return board_or_fen.epd(en_passant="pawns")
-        if isinstance(board_or_fen, str):
-            board = chess.Board(board_or_fen)
-            return board.epd(en_passant="pawns")
-        if hasattr(board_or_fen, "get_fen"):
-            board = chess.Board(board_or_fen.get_fen())
-            return board.epd(en_passant="pawns")
-        if type(board_or_fen).__name__ == "Connect4" or (
-            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
-        ):
-            raise ValueError(f"Opening book does not support {type(board_or_fen).__name__} game states")
-        raise TypeError(f"Unsupported board representation: {type(board_or_fen)}")
+        board, _ = self._get_board_and_ply(board_or_fen)
+        return board.epd(en_passant="pawns")
 
     def _get_board_and_ply(
         self, board_or_fen: Union[chess.Board, str, Any]
@@ -202,12 +189,9 @@ class OpeningBook:
             return board, board.ply()
         if hasattr(board_or_fen, "get_fen"):
             board = chess.Board(board_or_fen.get_fen())
-            # For C++ ChessGame, attempt history length if available
             ply = getattr(board_or_fen, "history_len", lambda: board.ply())()
             return board, ply
-        if type(board_or_fen).__name__ == "Connect4" or (
-            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
-        ):
+        if _is_non_chess_game(board_or_fen):
             raise ValueError(f"Opening book does not support {type(board_or_fen).__name__} game states")
         raise TypeError(f"Unsupported board representation: {type(board_or_fen)}")
 
@@ -234,13 +218,7 @@ class OpeningBook:
         Returns:
             (best_move_uci, metadata) or None if no book move qualifies.
         """
-        if not self.enabled or not self.positions:
-            return None
-
-        # ZC-169: Guard against non-chess game states (e.g. Connect4)
-        if type(board_or_fen).__name__ == "Connect4" or (
-            hasattr(board_or_fen, "encode_state") and not hasattr(board_or_fen, "get_fen")
-        ):
+        if not self.enabled or not self.positions or _is_non_chess_game(board_or_fen):
             return None
 
         board, ply = self._get_board_and_ply(board_or_fen)

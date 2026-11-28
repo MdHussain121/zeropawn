@@ -305,61 +305,36 @@ int MCTS::select_action(const Node& node, float parent_q) const {
     return best_idx;
 }
 
-bool MCTS::advance_root(int my_action, int opp_action, const Game& new_state) {
-    if (!config_.reuse_tree || !root_) {
-        reset_root();
-        return false;
-    }
-
-    // 1. Locate my_action in root
-    int my_idx = -1;
-    for (size_t i = 0; i < root_->legal_actions.size(); ++i) {
-        if (root_->legal_actions[i] == my_action) {
-            my_idx = static_cast<int>(i);
-            break;
+int MCTS::find_action_index(const Node& node, int action) {
+    for (size_t i = 0; i < node.legal_actions.size(); ++i) {
+        if (node.legal_actions[i] == action) {
+            return static_cast<int>(i);
         }
     }
-    if (my_idx < 0 || !root_->children[my_idx]) {
+    return -1;
+}
+
+bool MCTS::promote_and_reroot(std::unique_ptr<Node>& target_slot, const Game& new_state) {
+    if (!target_slot) {
         reset_root();
         return false;
     }
-    Node* child = root_->children[my_idx].get();
-
-    // 2. Locate opp_action in child
-    int opp_idx = -1;
-    for (size_t i = 0; i < child->legal_actions.size(); ++i) {
-        if (child->legal_actions[i] == opp_action) {
-            opp_idx = static_cast<int>(i);
-            break;
-        }
-    }
-    if (opp_idx < 0 || !child->children[opp_idx]) {
+    Node* target = target_slot.get();
+    if (target->state_hash != MCTS::cache_key(new_state) ||
+        target->is_terminal != new_state.is_terminal() ||
+        target->legal_actions != new_state.legal_actions()) {
         reset_root();
         return false;
     }
-    Node* grandchild = child->children[opp_idx].get();
-
-    // 3. Verify state integrity
-    if (grandchild->state_hash != MCTS::cache_key(new_state) ||
-        grandchild->is_terminal != new_state.is_terminal() ||
-        grandchild->legal_actions != new_state.legal_actions()) {
+    if (count_nodes(target) > config_.max_nodes) {
         reset_root();
         return false;
     }
 
-    // 4. Verify node cap
-    size_t subtree_nodes = count_nodes(grandchild);
-    if (subtree_nodes > config_.max_nodes) {
-        reset_root();
-        return false;
-    }
-
-    // 5. Safe re-rooting: extract grandchild and safely release unreachable tree
-    std::unique_ptr<Node> new_root = std::move(child->children[opp_idx]);
+    std::unique_ptr<Node> new_root = std::move(target_slot);
     std::fill(new_root->virtual_losses.begin(), new_root->virtual_losses.end(), 0);
-    
-    // Apply noise to new root if needed (ZC-044)
-    if (config_.add_noise && new_root->legal_actions.size() > 0) {
+
+    if (config_.add_noise && !new_root->legal_actions.empty()) {
         std::vector<float> noise;
         sample_dirichlet(static_cast<int>(new_root->legal_actions.size()), config_.dirichlet_alpha, noise);
         float eps = config_.dirichlet_weight;
@@ -378,59 +353,39 @@ bool MCTS::advance_root(int my_action, int opp_action, const Game& new_state) {
     return true;
 }
 
+bool MCTS::advance_root(int my_action, int opp_action, const Game& new_state) {
+    if (!config_.reuse_tree || !root_) {
+        reset_root();
+        return false;
+    }
+
+    int my_idx = find_action_index(*root_, my_action);
+    if (my_idx < 0 || !root_->children[my_idx]) {
+        reset_root();
+        return false;
+    }
+    Node* child = root_->children[my_idx].get();
+
+    int opp_idx = find_action_index(*child, opp_action);
+    if (opp_idx < 0) {
+        reset_root();
+        return false;
+    }
+    return promote_and_reroot(child->children[opp_idx], new_state);
+}
+
 bool MCTS::advance_root(int action, const Game& new_state) {
     if (!config_.reuse_tree || !root_) {
         reset_root();
         return false;
     }
 
-    int idx = -1;
-    for (size_t i = 0; i < root_->legal_actions.size(); ++i) {
-        if (root_->legal_actions[i] == action) {
-            idx = static_cast<int>(i);
-            break;
-        }
-    }
-    if (idx < 0 || !root_->children[idx]) {
+    int idx = find_action_index(*root_, action);
+    if (idx < 0) {
         reset_root();
         return false;
     }
-    Node* child = root_->children[idx].get();
-
-    if (child->state_hash != MCTS::cache_key(new_state) ||
-        child->is_terminal != new_state.is_terminal() ||
-        child->legal_actions != new_state.legal_actions()) {
-        reset_root();
-        return false;
-    }
-
-    size_t subtree_nodes = count_nodes(child);
-    if (subtree_nodes > config_.max_nodes) {
-        reset_root();
-        return false;
-    }
-
-    std::unique_ptr<Node> new_root = std::move(root_->children[idx]);
-    std::fill(new_root->virtual_losses.begin(), new_root->virtual_losses.end(), 0);
-
-    // Apply noise to new root if needed (ZC-044)
-    if (config_.add_noise && new_root->legal_actions.size() > 0) {
-        std::vector<float> noise;
-        sample_dirichlet(static_cast<int>(new_root->legal_actions.size()), config_.dirichlet_alpha, noise);
-        float eps = config_.dirichlet_weight;
-        for (size_t i = 0; i < new_root->priors.size(); ++i) {
-            new_root->priors[i] = (1.0f - eps) * new_root->priors[i] + eps * noise[i];
-        }
-    }
-
-    safe_delete_tree(root_);
-    root_ = std::move(new_root);
-    int retained = 0;
-    for (int n : root_->visit_counts) {
-        retained += n;
-    }
-    last_retained_visits_ = retained;
-    return true;
+    return promote_and_reroot(root_->children[idx], new_state);
 }
 
 SearchResult MCTS::search(const Game& root_state, int num_simulations, const Evaluator& evaluator, const BatchEvaluator& batch_evaluator, const AbortFn& abort_fn) {

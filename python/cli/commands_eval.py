@@ -86,11 +86,17 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     p_c4.set_defaults(func=run_connect4)
 
 
-def run_baseline(args: argparse.Namespace) -> int:
+def _resolve_ckpt_or_error(args: argparse.Namespace) -> str | None:
     try:
-        ckpt = args.checkpoint or str(get_default_model_path())
+        return args.checkpoint or str(get_default_model_path())
     except DefaultCheckpointError as e:
         print_error(str(e))
+        return None
+
+
+def run_baseline(args: argparse.Namespace) -> int:
+    ckpt = _resolve_ckpt_or_error(args)
+    if ckpt is None:
         return 1
     openings = (
         max(1, args.games // 2) if getattr(args, "games", None) is not None else args.openings
@@ -130,10 +136,8 @@ def run_all_baseline(args: argparse.Namespace) -> int:
 
 
 def run_heldout(args: argparse.Namespace) -> int:
-    try:
-        ckpt = args.checkpoint or str(get_default_model_path())
-    except DefaultCheckpointError as e:
-        print_error(str(e))
+    ckpt = _resolve_ckpt_or_error(args)
+    if ckpt is None:
         return 1
     cmd_args = [
         "--checkpoint",
@@ -154,10 +158,8 @@ def run_heldout(args: argparse.Namespace) -> int:
 
 
 def run_reliability(args: argparse.Namespace) -> int:
-    try:
-        ckpt = args.checkpoint or str(get_default_model_path())
-    except DefaultCheckpointError as e:
-        print_error(str(e))
+    ckpt = _resolve_ckpt_or_error(args)
+    if ckpt is None:
         return 1
     cmd_args = ["--checkpoint", ckpt]
     if getattr(args, "val_dir", None):

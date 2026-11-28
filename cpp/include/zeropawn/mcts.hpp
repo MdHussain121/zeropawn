@@ -169,6 +169,8 @@ private:
     SearchResult aggregate(const Node& root, int num_legal, int num_actions) const;
     void sample_dirichlet(int k, float alpha, std::vector<float>& out_noise);
     int select_action(const Node& node, float parent_q) const;
+    static int find_action_index(const Node& node, int action);
+    bool promote_and_reroot(std::unique_ptr<Node>& target_slot, const Game& new_state);
 };
 
 } // namespace zeropawn

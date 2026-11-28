@@ -14,7 +14,7 @@ import csv
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 import numpy as np
 import torch
 from python.model.chess_net import ChessNet
@@ -94,6 +94,20 @@ def select_puzzle_subset(
     sorted_puzzles = sorted(puzzles, key=lambda p: (p.rating, p.puzzle_id))
     step = len(sorted_puzzles) / float(max_puzzles)
     return [sorted_puzzles[int(i * step)] for i in range(max_puzzles)]
+
+
+def _select_best_legal_move(game: Any, probs: np.ndarray) -> Optional[str]:
+    legal_moves = game.legal_moves_uci()
+    best_move = None
+    best_prob = -1.0
+    for m in legal_moves:
+        idx = zeropawn_cpp.move_to_index(game, m)
+        if 0 <= idx < NUM_ACTIONS:
+            prob = probs[idx]
+            if prob > best_prob:
+                best_prob = prob
+                best_move = m
+    return best_move
 
 
 class PuzzleEvaluator:
@@ -177,20 +191,9 @@ class PuzzleEvaluator:
             policy_probs = torch.softmax(policy_logits.float(), dim=-1).cpu().numpy()
 
             for j, (g, p) in enumerate(zip(games, valid_puzzles)):
-                legal_moves = g.legal_moves_uci()
-                if not legal_moves:
+                best_move = _select_best_legal_move(g, policy_probs[j])
+                if best_move is None:
                     continue
-
-                best_move = None
-                best_prob = -1.0
-
-                for m in legal_moves:
-                    idx = zeropawn_cpp.move_to_index(g, m)
-                    if 0 <= idx < NUM_ACTIONS:
-                        prob = policy_probs[j, idx]
-                        if prob > best_prob:
-                            best_prob = prob
-                            best_move = m
 
                 puzzle_moves = (
                     p.moves if getattr(p, "moves", None) else [p.opponent_move, p.solution_move]
@@ -218,8 +221,7 @@ class PuzzleEvaluator:
                         break
                     expected_m = puzzle_moves[ply_idx + 1]
 
-                    curr_legals = curr_g.legal_moves_uci()
-                    if not curr_legals:
+                    if not curr_g.legal_moves_uci():
                         multi_solved = False
                         break
 
@@ -231,15 +233,10 @@ class PuzzleEvaluator:
                         lgt, _ = self.model(t)
                     probs = torch.softmax(lgt.float(), dim=-1).squeeze(0).cpu().numpy()
 
-                    cand_best = None
-                    cand_best_prob = -1.0
-                    for m in curr_legals:
-                        idx = zeropawn_cpp.move_to_index(curr_g, m)
-                        if 0 <= idx < NUM_ACTIONS:
-                            prob = probs[idx]
-                            if prob > cand_best_prob:
-                                cand_best_prob = prob
-                                cand_best = m
+                    cand_best = _select_best_legal_move(curr_g, probs)
+                    if cand_best is None:
+                        multi_solved = False
+                        break
 
                     if cand_best != expected_m:
                         multi_solved = False

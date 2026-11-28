@@ -1592,7 +1592,7 @@ class RLTrainer:
             "_optimizer_type": type(self.optimizer).__name__,
             "model": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
-            "scheduler": getattr(self.scheduler, "state_dict", lambda: {})(),
+            "scheduler": getattr(self.scheduler, "state_dict", dict)(),
             "step": self.step_num,
             "model_version": int(
                 getattr(

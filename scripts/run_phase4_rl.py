@@ -119,7 +119,6 @@ def eval_elo_columns(engine_wins: int, engine_draws: int, engine_losses: int) ->
 class SafetyTriggerException(Exception):
     """Raised when an automated safety guardrail is breached."""
 
-    pass
 
 
 from python.selfplay.pacing_regulator import PacingRegulator, pacing_target_step

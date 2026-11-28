@@ -308,58 +308,26 @@ def load_state_dict_weights(
     if not isinstance(weights, dict):
         raise TypeError(f"Extracted weights payload is {type(weights).__name__}, not a dict")
 
-    # 1. Metadata check: in_channels (ZC-175)
-    arch_in_channels = state_dict.get("arch_in_channels", state_dict.get("in_channels"))
-    if arch_in_channels is not None and int(arch_in_channels) != model.in_channels:
-        raise ValueError(
-            f"Architecture mismatch: checkpoint metadata specifies arch_in_channels={arch_in_channels}, "
-            f"but target model has in_channels={model.in_channels}."
-        )
-
-    # 2. Metadata check: arch_blocks / num_blocks
-    arch_blocks = state_dict.get("arch_blocks", state_dict.get("num_blocks"))
-    if arch_blocks is not None and int(arch_blocks) != model.num_blocks:
-        raise ValueError(
-            f"Architecture mismatch: checkpoint metadata specifies arch_blocks={arch_blocks}, "
-            f"but target model has num_blocks={model.num_blocks}."
-        )
-
-    # 3. Metadata check: arch_filters / num_filters
-    arch_filters = state_dict.get("arch_filters", state_dict.get("num_filters"))
-    if arch_filters is not None and int(arch_filters) != model.num_filters:
-        raise ValueError(
-            f"Architecture mismatch: checkpoint metadata specifies arch_filters={arch_filters}, "
-            f"but target model has num_filters={model.num_filters}."
-        )
-
-    # 4. Metadata checks: se_reduction, policy_head_type, value_hidden_dim
-    arch_se = state_dict.get("arch_se_reduction", state_dict.get("se_reduction"))
-    if arch_se is not None and int(arch_se) != model.se_reduction:
-        raise ValueError(
-            f"Architecture mismatch: checkpoint metadata specifies se_reduction={arch_se}, "
-            f"but target model has se_reduction={model.se_reduction}."
-        )
-
-    arch_policy = state_dict.get("arch_policy_head_type", state_dict.get("policy_head_type"))
-    if arch_policy is not None and str(arch_policy) != model.policy_head_type:
-        raise ValueError(
-            f"Architecture mismatch: checkpoint metadata specifies policy_head_type={arch_policy!r}, "
-            f"but target model has policy_head_type={model.policy_head_type!r}."
-        )
-
-    arch_val_dim = state_dict.get("arch_value_hidden_dim", state_dict.get("value_hidden_dim"))
-    if arch_val_dim is not None and int(arch_val_dim) != model.value_hidden_dim:
-        raise ValueError(
-            f"Architecture mismatch: checkpoint metadata specifies value_hidden_dim={arch_val_dim}, "
-            f"but target model has value_hidden_dim={model.value_hidden_dim}."
-        )
-
-    arch_num_actions = state_dict.get("arch_num_actions", state_dict.get("num_actions"))
-    if arch_num_actions is not None and int(arch_num_actions) != model.num_actions:
-        raise ValueError(
-            f"Architecture mismatch: checkpoint metadata specifies num_actions={arch_num_actions}, "
-            f"but target model has num_actions={model.num_actions}."
-        )
+    # 1. Metadata checks against target model architecture
+    _meta_checks = (
+        ("arch_in_channels", "in_channels", "in_channels", int, "arch_in_channels"),
+        ("arch_blocks", "num_blocks", "num_blocks", int, "arch_blocks"),
+        ("arch_filters", "num_filters", "num_filters", int, "arch_filters"),
+        ("arch_se_reduction", "se_reduction", "se_reduction", int, "se_reduction"),
+        ("arch_policy_head_type", "policy_head_type", "policy_head_type", str, "policy_head_type"),
+        ("arch_value_hidden_dim", "value_hidden_dim", "value_hidden_dim", int, "value_hidden_dim"),
+        ("arch_num_actions", "num_actions", "num_actions", int, "num_actions"),
+    )
+    for primary_key, alt_key, attr, cast, label in _meta_checks:
+        val = state_dict.get(primary_key, state_dict.get(alt_key))
+        expected = getattr(model, attr)
+        if val is not None and cast(val) != expected:
+            val_repr = repr(val) if cast is str else val
+            exp_repr = repr(expected) if cast is str else expected
+            raise ValueError(
+                f"Architecture mismatch: checkpoint metadata specifies {label}={val_repr}, "
+                f"but target model has {attr}={exp_repr}."
+            )
 
     # 5. Shape/structure inference validation from weights tensors
     block_indices = [
@@ -401,39 +369,20 @@ def load_state_dict_weights(
             f"but target model has policy_head_type={model.policy_head_type!r}."
         )
 
-    policy_conv2_w = weights.get("policy_conv2.weight")
-    if policy_conv2_w is not None and hasattr(policy_conv2_w, "shape") and len(policy_conv2_w.shape) == 4:
-        inferred_actions = int(policy_conv2_w.shape[0]) * 64
-        if inferred_actions != model.num_actions:
-            raise ValueError(
-                f"Architecture mismatch: weights specify policy_conv2 with {inferred_actions} actions, "
-                f"but target model has num_actions={model.num_actions}."
-            )
-    policy_conv2_b = weights.get("policy_conv2.bias")
-    if policy_conv2_b is not None and hasattr(policy_conv2_b, "shape") and len(policy_conv2_b.shape) == 1:
-        inferred_actions = int(policy_conv2_b.shape[0]) * 64
-        if inferred_actions != model.num_actions:
-            raise ValueError(
-                f"Architecture mismatch: weights specify policy_conv2 bias with {inferred_actions} actions, "
-                f"but target model has num_actions={model.num_actions}."
-            )
-
-    policy_fc_w = weights.get("policy_fc.weight")
-    if policy_fc_w is not None and hasattr(policy_fc_w, "shape") and len(policy_fc_w.shape) == 2:
-        inferred_actions = int(policy_fc_w.shape[0])
-        if inferred_actions != model.num_actions:
-            raise ValueError(
-                f"Architecture mismatch: weights specify policy_fc with {inferred_actions} actions, "
-                f"but target model has num_actions={model.num_actions}."
-            )
-    policy_fc_b = weights.get("policy_fc.bias")
-    if policy_fc_b is not None and hasattr(policy_fc_b, "shape") and len(policy_fc_b.shape) == 1:
-        inferred_actions = int(policy_fc_b.shape[0])
-        if inferred_actions != model.num_actions:
-            raise ValueError(
-                f"Architecture mismatch: weights specify policy_fc bias with {inferred_actions} actions, "
-                f"but target model has num_actions={model.num_actions}."
-            )
+    for key, ndim, mult, desc in (
+        ("policy_conv2.weight", 4, 64, "policy_conv2"),
+        ("policy_conv2.bias", 1, 64, "policy_conv2 bias"),
+        ("policy_fc.weight", 2, 1, "policy_fc"),
+        ("policy_fc.bias", 1, 1, "policy_fc bias"),
+    ):
+        tensor = weights.get(key)
+        if tensor is not None and hasattr(tensor, "shape") and len(tensor.shape) == ndim:
+            inferred_actions = int(tensor.shape[0]) * mult
+            if inferred_actions != model.num_actions:
+                raise ValueError(
+                    f"Architecture mismatch: weights specify {desc} with {inferred_actions} actions, "
+                    f"but target model has num_actions={model.num_actions}."
+                )
 
     value_fc1_w = weights.get("value_fc1.weight")
     if value_fc1_w is not None and hasattr(value_fc1_w, "shape") and len(value_fc1_w.shape) == 2:

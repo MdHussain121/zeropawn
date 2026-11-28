@@ -15,7 +15,6 @@ warnings.warn(
     stacklevel=2,
 )
 
-# Import zeropawn_cpp (or load fallback during transition)
 try:
     import zeropawn_cpp as _impl
 except ImportError:
@@ -71,6 +70,5 @@ for _k, _v in _impl.__dict__.items():
         globals()[_k] = _v
 
 
-# Delegate attribute access
 def __getattr__(name: str):
     return getattr(_impl, name)

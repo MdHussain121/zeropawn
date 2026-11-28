@@ -34,29 +34,15 @@ def decode_planes_to_fen(
     piece_names = ["P", "N", "B", "R", "Q", "K"]
     board = [["." for _ in range(8)] for _ in range(8)]
 
-    if is_white_to_move:
-        # Own pieces are White (uppercase), Opponent pieces are Black (lowercase)
+    own_char = str.upper if is_white_to_move else str.lower
+    opp_char = str.lower if is_white_to_move else str.upper
+    for offset, char_fn in ((0, own_char), (6, opp_char)):
         for p_idx in range(6):
-            r_idx, c_idx = np.where(planes[p_idx] > 0.5)
+            r_idx, c_idx = np.where(planes[offset + p_idx] > 0.5)
+            ch = char_fn(piece_names[p_idx])
             for r, c in zip(r_idx, c_idx):
-                board[r][c] = piece_names[p_idx]
-        for p_idx in range(6):
-            r_idx, c_idx = np.where(planes[6 + p_idx] > 0.5)
-            for r, c in zip(r_idx, c_idx):
-                board[r][c] = piece_names[p_idx].lower()
-    else:
-        # Own pieces are Black (lowercase), Opponent pieces are White (uppercase)
-        # Black board is vertically flipped: row 0 in planes is rank 7 (rank 8 in chess)
-        for p_idx in range(6):
-            r_idx, c_idx = np.where(planes[p_idx] > 0.5)
-            for r, c in zip(r_idx, c_idx):
-                actual_r = 7 - r
-                board[actual_r][c] = piece_names[p_idx].lower()
-        for p_idx in range(6):
-            r_idx, c_idx = np.where(planes[6 + p_idx] > 0.5)
-            for r, c in zip(r_idx, c_idx):
-                actual_r = 7 - r
-                board[actual_r][c] = piece_names[p_idx]
+                actual_r = r if is_white_to_move else 7 - r
+                board[actual_r][c] = ch
 
     # Build piece placement string (Rank 8 down to Rank 1)
     fen_ranks = []

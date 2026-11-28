@@ -335,11 +335,9 @@ class UCIEngine:
         stop_event = self._stop_event
 
         def abort() -> bool:
-            if stop_event.is_set():
-                return True
-            if deadline_ms is not None and time.perf_counter() >= deadline_ms:
-                return True
-            return False
+            return stop_event.is_set() or (
+                deadline_ms is not None and time.perf_counter() >= deadline_ms
+            )
 
         return abort
 
@@ -403,6 +401,15 @@ class UCIEngine:
         self._search_stalled = False
         return True
 
+    def _reset_search_state(self) -> None:
+        if hasattr(self, "mcts") and self.mcts is not None:
+            self.mcts.clear()
+        self.last_engine_action = None
+        self.last_engine_move = None
+        self.prev_moves_at_search = None
+        if hasattr(self, "time_manager") and self.time_manager is not None:
+            self.time_manager.reset_throughput()
+
     def _load_model(self, path: Union[str, Path]) -> bool:
         try:
             new_model, new_info = load_engine_model(path, device=self.device)
@@ -412,13 +419,6 @@ class UCIEngine:
             self.checkpoint_path = path
             self._init_done = True
             self._init_error = None
-            if hasattr(self, "mcts") and self.mcts is not None:
-                self.mcts.clear()
-            self.last_engine_action = None
-            self.last_engine_move = None
-            self.prev_moves_at_search = None
-            if hasattr(self, "time_manager") and self.time_manager is not None:
-                self.time_manager.reset_throughput()
             logger.info("Loaded checkpoint %s on %s", path, self.device)
             return True
         except Exception as e:
@@ -430,15 +430,10 @@ class UCIEngine:
             self.checkpoint_path = path
             self.model = None
             self.model_info = {}
-            if hasattr(self, "mcts") and self.mcts is not None:
-                self.mcts.clear()
-            self.last_engine_action = None
-            self.last_engine_move = None
-            self.prev_moves_at_search = None
-            if hasattr(self, "time_manager") and self.time_manager is not None:
-                self.time_manager.reset_throughput()
             logger.error("Failed to load model from %s: %s", path, e)
             return False
+        finally:
+            self._reset_search_state()
 
     def _ensure_initialized(self, context: str) -> bool:
         """Guarantee required initialization completed before readiness.
@@ -569,18 +564,7 @@ class UCIEngine:
         start = time.perf_counter()
         abort_fn = self._make_abort_fn(deadline_ms)
 
-        if self.game.is_game_over():
-            self._last_search_ran = False
-            self.mcts.reset_root()
-            self.last_engine_action = None
-            self.last_engine_move = None
-            self.prev_moves_at_search = None
-            self._wait_for_ponder()
-            self._write_stdout("bestmove 0000\n")
-            self._bestmove_emitted = True
-            return "0000"
-
-        legal_moves = self.game.legal_moves_uci()
+        legal_moves = [] if self.game.is_game_over() else self.game.legal_moves_uci()
         if not legal_moves:
             self._last_search_ran = False
             self.mcts.reset_root()
@@ -782,6 +766,14 @@ class UCIEngine:
             self._broken_pipe = True
             self._stop_event.set()
             return False
+
+    def _stop_search_thread(self, timeout: float = 2.0) -> None:
+        self._is_pondering = False
+        self._stop_event.set()
+        self._ponder_event.set()
+        thread = self._search_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
 
     def _rebuild_mcts(self) -> None:
         self.mcts = self.zeropawn_cpp.MCTS(self.mcts_config)
@@ -1145,12 +1137,7 @@ class UCIEngine:
             self._ponder_event.set()
 
         elif cmd == "quit":
-            self._is_pondering = False
-            self._stop_event.set()
-            self._ponder_event.set()
-            thread = self._search_thread
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=2.0)
+            self._stop_search_thread()
             return False
 
         return True
@@ -1166,13 +1153,7 @@ class UCIEngine:
                     break
             except (EOFError, KeyboardInterrupt, BrokenPipeError):
                 break
-        # Clean shutdown: don't leave a search thread writing to a dead pipe.
-        self._is_pondering = False
-        self._stop_event.set()
-        self._ponder_event.set()
-        thread = self._search_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        self._stop_search_thread()
 
 
 def main() -> int:

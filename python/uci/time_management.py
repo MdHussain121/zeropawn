@@ -175,10 +175,7 @@ class SearchTimeManager:
         if rate > _MAX_PLAUSIBLE_RATE:
             return
         prev = self._ewma.get(key)
-        if prev is None:
-            self._ewma[key] = rate
-        else:
-            self._ewma[key] = prev + _EWMA_ALPHA * (rate - prev)
+        self._ewma[key] = rate if prev is None else prev + _EWMA_ALPHA * (rate - prev)
         self._samples[key] = self._samples.get(key, 0) + 1
 
     def observed_rate(self, key: ThroughputKey) -> Optional[float]:

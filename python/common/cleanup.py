@@ -116,11 +116,10 @@ def cleanup_buffer(buffer_dir: str | Path) -> dict[str, int]:
         p = buf / name
         if p.is_file():
             # Check for active process locks / lockfiles before deleting buffer metadata (ZC-237)
-            if name in ("meta.json", "meta.tmp"):
-                if buffer_active or is_file_locked_or_in_use(p):
-                    logger.debug("cleanup_buffer: skipping in-use metadata %s", p)
-                    stats["failed"] += 1
-                    continue
+            if name in ("meta.json", "meta.tmp") and (buffer_active or is_file_locked_or_in_use(p)):
+                logger.debug("cleanup_buffer: skipping in-use metadata %s", p)
+                stats["failed"] += 1
+                continue
             try:
                 stats["freed_bytes"] += p.stat().st_size
             except OSError:
