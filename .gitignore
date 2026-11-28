@@ -114,6 +114,7 @@ graphify-out/
 audit-reports/
 audit-results/
 audits/
+audit-fixes/repro-20261128/
 docs/audits/
 *.audit
 *audit_report*
