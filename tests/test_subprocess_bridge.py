@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from python.cli.output_context import OutputContext, OutputMode
-from python.cli.runner import SubprocessOutputBridge, execute_subcommand, terminate_process_tree
+from python.cli.runner import SubprocessOutputBridge, terminate_process_tree
 
 
 def test_subprocess_bridge_exit_code_and_capture():

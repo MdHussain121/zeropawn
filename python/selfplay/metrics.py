@@ -74,11 +74,10 @@ def query_gpu_metrics() -> Tuple[float, float, float]:
         if not lines:
             raise ValueError("Empty output from nvidia-smi")
         device_idx = 0
-        if torch.cuda.is_available():
-            try:
-                device_idx = torch.cuda.current_device()
-            except (RuntimeError, ValueError):
-                device_idx = 0
+        try:
+            device_idx = torch.cuda.current_device()
+        except (RuntimeError, ValueError):
+            device_idx = 0
         target_line = lines[device_idx] if 0 <= device_idx < len(lines) else lines[0]
         parts = [float(x.strip()) for x in target_line.split(",")[:3]]
         if len(parts) < 3:

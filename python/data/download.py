@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional, TextIO, Union
+from typing import Optional
 import urllib.request
 import urllib.error
 
@@ -112,18 +112,6 @@ def check_size_limit(size_bytes: int, max_bytes: int = MAX_ALLOWED_BYTES_DEFAULT
     return True
 
 
-def open_text_file(
-    path: Union[str, Path],
-    mode: str = "r",
-    encoding: str = "utf-8-sig",
-    errors: str = "replace",
-    **kwargs: Any,
-) -> TextIO:
-    """Open text files using utf-8-sig to automatically strip UTF-8 BOM (ZC-274)."""
-    return open(Path(path), mode=mode, encoding=encoding, errors=errors, **kwargs)
-
-
-
 def download_file(
     url: str,
     destination: Path,
@@ -178,7 +166,7 @@ def download_file(
         if remote_size > 0 and existing_size == remote_size:
             if sidecar.is_file():
                 expected_hash = sidecar.read_text(encoding="utf-8-sig").split()[0].strip()
-                actual_hash = _hash_file(destination)
+                actual_hash = sha256_file(destination)
                 if actual_hash != expected_hash:
                     print(
                         f"Existing file hash mismatch ({actual_hash[:12]}… != {expected_hash[:12]}…); "
@@ -320,14 +308,6 @@ def download_file(
         f"\nDownload finished and verified: {total_downloaded / 1e6:.1f} MB published to {destination}"
     )
     return destination
-
-
-def _hash_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(chunk_size):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def main() -> None:

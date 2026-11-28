@@ -1,4 +1,8 @@
-"""Unit tests for WP-L05 remediation (ZC-269, ZC-287, ZC-288, ZC-289, ZC-290, ZC-298)."""
+"""Unit tests for WP-L05 remediation (ZC-287, ZC-288, ZC-289, ZC-290, ZC-298).
+
+ZC-269 retired (audit 2026-11-28 §8 item 38): eval/batched.py was deleted as a
+dead module, so its constant-import-hygiene test no longer applies.
+"""
 
 from __future__ import annotations
 
@@ -14,8 +18,6 @@ import numpy as np
 import pytest
 import torch
 
-from python import constants
-import python.eval.batched as batched
 from python.eval.stats import (
     agresti_caffo_elo_ci,
     delta_method_elo_ci,
@@ -26,34 +28,6 @@ from python.uci.time_management import SearchTimeManager, ThroughputKey
 from python.uci.uci_engine import UCIEngine
 from python.train.learn_from_mistakes import MistakeLearner
 from python.model.chess_net import ChessNet
-
-
-# ============================================================================
-# ZC-269: Local constant redefinitions in batched.py
-# ============================================================================
-
-
-def test_zc269_batched_constants_imported_from_constants():
-    """batched.py must import constants from python.constants rather than redefining."""
-    assert batched.NUM_PLANES == constants.NUM_PLANES
-    assert batched.STATE_SIZE == constants.STATE_SIZE
-    assert batched.NUM_ACTIONS == constants.NUM_ACTIONS
-    assert batched.BOARD_HW == constants.BOARD_SIZE
-
-    # Inspect source AST to verify import from python.constants
-    src_path = Path(batched.__file__)
-    tree = ast.parse(src_path.read_text(encoding="utf-8"))
-
-    imported_constants = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "python.constants":
-            for alias in node.names:
-                imported_constants.add(alias.name)
-
-    expected = {"NUM_PLANES", "BOARD_SIZE", "STATE_SIZE", "NUM_ACTIONS"}
-    assert expected.issubset(imported_constants), (
-        f"batched.py must import {expected} from python.constants, got {imported_constants}"
-    )
 
 
 # ============================================================================

@@ -121,7 +121,6 @@ class PositionData:
     )
 
     # NUM_ACTIONS actions packed into bits: ceil(NUM_ACTIONS/8) bytes per position.
-    MASK_NUM_ACTIONS = NUM_ACTIONS
     MASK_PACKED_BYTES = (NUM_ACTIONS + 7) // 8
 
     def __init__(

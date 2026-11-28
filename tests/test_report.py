@@ -12,7 +12,6 @@ from python.common.progress import (
     RateLimiter,
     artifacts_list,
     banner,
-    color_enabled,
     error_block,
     event_line,
     file_record,
@@ -132,7 +131,7 @@ def test_file_record_hash_and_missing(tmp_path):
     assert size2 == -1 and sha2 == "missing"
 
 
-def test_no_color_and_non_tty_behavior(monkeypatch):
+def test_no_color_and_non_tty_behavior():
     class Tty:
         def isatty(self):
             return True
@@ -144,12 +143,6 @@ def test_no_color_and_non_tty_behavior(monkeypatch):
     assert is_tty(Tty()) is True
     assert is_tty(Pipe()) is False
     assert is_tty(None) in (True, False)  # environment-dependent, must not raise
-
-    monkeypatch.delenv("NO_COLOR", raising=False)
-    assert color_enabled(Tty()) is True
-    assert color_enabled(Pipe()) is False
-    monkeypatch.setenv("NO_COLOR", "1")
-    assert color_enabled(Tty()) is False
 
 
 def test_rate_limiter_time_gate():

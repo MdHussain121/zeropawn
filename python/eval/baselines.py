@@ -8,14 +8,11 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Union
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASELINE: Optional[float] = None
-
-# Cache for file sha256: (resolved_path_str, mtime_ns, size) -> sha256_hex
-_SHA256_CACHE: Dict[Tuple[str, int, int], str] = {}
 
 
 def get_baselines_file_path() -> Path:
@@ -38,9 +35,7 @@ def _file_sha256(path: Path) -> str:
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 h.update(chunk)
-        digest = h.hexdigest()
-        _SHA256_CACHE[str(path.resolve())] = digest
-        return digest
+        return h.hexdigest()
     except Exception as e:
         logger.debug("Failed to compute SHA-256 for %s: %s", path, e)
         return ""

@@ -316,13 +316,6 @@ class CombinationEngine:
     def __init__(self, catalog: Optional[CommandCatalog] = None) -> None:
         self.catalog = catalog or get_command_catalog()
 
-    def get_command_combination_space_size(self, node: CommandNode) -> Tuple[int, int, int]:
-        """Compute (total_combinations, estimated_valid, estimated_invalid) for a command."""
-        combos = list(self.enumerate_combinations(node, max_limit=10000, include_invalid=True))
-        valid_count = sum(1 for c in combos if c.is_valid)
-        invalid_count = len(combos) - valid_count
-        return len(combos), valid_count, invalid_count
-
     def enumerate_combinations(
         self,
         node: CommandNode,

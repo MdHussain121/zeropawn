@@ -1665,8 +1665,6 @@ class Phase4Orchestrator:
                 False,
                 f"engine score {score:.3f} < required {self.promotion_min_score:.3f}",
             )
-        if match_res.get("interrupted"):
-            return (False, "match interrupted before completion (record incomplete)")
         if match_res.get("completed_games", games) < games:
             return (
                 False,

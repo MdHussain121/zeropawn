@@ -123,10 +123,7 @@ def detect_family(ckpt: Mapping[str, Any]) -> str:
     """Classify a checkpoint payload by its declared stamps and field shape."""
     declared = ckpt.get("checkpoint_type")
     if isinstance(declared, str) and declared:
-        normalized = declared.strip().lower()
-        if normalized in ("rl", "supervised"):
-            return normalized
-        return normalized
+        return declared.strip().lower()
     # Legacy artifacts predate the stamps; classify structurally, conservatively.
     if "optimizer" in ckpt and "scheduler" in ckpt and "epoch" in ckpt:
         return "supervised"
@@ -514,14 +511,6 @@ def describe_run_status(ledger: Optional[Mapping[str, Any]]) -> str:
         f"state={ledger.get('run_state')} step={ledger.get('step')}"
         + (f" reason={ledger['failure_reason']}" if ledger.get("failure_reason") else "")
     )
-
-
-def is_completed_checkpoint(ckpt: Mapping[str, Any]) -> Optional[bool]:
-    """True/False for a ledger-bearing checkpoint; None when no ledger exists."""
-    ledger = ckpt.get("run_metadata")
-    if not isinstance(ledger, Mapping) or not ledger:
-        return None
-    return ledger.get("run_state") == RUN_STATE_COMPLETED
 
 
 # ── Provenance ───────────────────────────────────────────────────────────────

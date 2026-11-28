@@ -103,18 +103,6 @@ def is_tty(stream: Optional[IO[str]] = None) -> bool:
         return False
 
 
-def color_enabled(stream: Optional[IO[str]] = None) -> bool:
-    """Return True if color output is allowed for *stream*.
-
-    Color is allowed only when the stream is a TTY and NO_COLOR is unset.
-    (The reporter itself never emits ANSI codes today; this gate exists so a
-    future TTY-only color path cannot leak into pipes or respect NO_COLOR.)
-    """
-    if os.environ.get("NO_COLOR"):
-        return False
-    return is_tty(stream)
-
-
 def ascii_safe(text: str) -> str:
     """Return *text* with every non-cp437 character replaced.
 
@@ -477,7 +465,6 @@ class ProgressReporter:
     ) -> None:
         self.interval_sec = interval_sec
         self.output_fn = output_fn
-        self.last_report_time: float = 0.0
         self.last_sims_count: int = 0
         self.last_sims_time: float = 0.0
         self._limiter = RateLimiter(interval_sec)
@@ -541,7 +528,6 @@ class ProgressReporter:
             model_version=model_version,
             timestamp=now,
         )
-        self.last_report_time = now
         self._limiter.notify(current_time=now)
         try:
             self.output_fn(line)

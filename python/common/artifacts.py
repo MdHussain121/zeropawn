@@ -151,14 +151,6 @@ def to_repo_relative(path: Union[str, Path]) -> str:
         return str(path).replace("\\", "/")
 
 
-def resolve_repo_relative(path: Union[str, Path]) -> Path:
-    """Resolve a repo-relative path back to an absolute Path against repo_root() (ZC-126)."""
-    p = Path(path)
-    if p.is_absolute():
-        return p
-    return repo_root() / p
-
-
 def is_production_artifact(path: Union[str, Path]) -> bool:
     """True when ``path`` lies inside the production artifact root."""
     try:
@@ -329,9 +321,6 @@ def atomic_torch_save(
     os.replace(tmp_path, resolved)
     _fsync_dir(resolved.parent)
     return resolved
-
-
-_atomic_torch_save = atomic_torch_save
 
 
 def _fsync_dir(directory: Path) -> None:

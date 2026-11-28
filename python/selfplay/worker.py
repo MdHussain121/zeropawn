@@ -240,9 +240,7 @@ class WorkerBatchAggregator:
                 if not self.pending:
                     self.first_arrival_time = None
                 else:
-                    self.first_arrival_time = (
-                        self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
-                    )
+                    self.first_arrival_time = self.pending[0][3]
             elif len(self.pending) == 1:
                 # Notify dispatcher so it can compute remaining wait time
                 self.cond.notify()
@@ -325,9 +323,7 @@ class WorkerBatchAggregator:
             if not self.pending:
                 self.first_arrival_time = None
             else:
-                self.first_arrival_time = (
-                    self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
-                )
+                self.first_arrival_time = self.pending[0][3]
         self._flush_batch(batch)
 
     @staticmethod
@@ -493,9 +489,7 @@ class WorkerBatchAggregator:
                         if not self.pending:
                             self.first_arrival_time = None
                         else:
-                            self.first_arrival_time = (
-                                self.pending[0][3] if len(self.pending[0]) > 3 else time.perf_counter()
-                            )
+                            self.first_arrival_time = self.pending[0][3]
 
             if needs_flush:
                 with self._window_lock:
@@ -610,9 +604,7 @@ class WorkerBatchAggregator:
                     if not self.pending:
                         self.first_arrival_time = None
                     else:
-                        self.first_arrival_time = (
-                            self.pending[0][3] if len(self.pending[0]) > 3 else arr_time
-                        )
+                        self.first_arrival_time = self.pending[0][3]
             if self.pending:
                 self.cond.notify()
 

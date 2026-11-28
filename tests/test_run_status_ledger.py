@@ -29,7 +29,6 @@ from python.model.checkpoint_schema import (
     advance_run_state_inplace,
     build_run_metadata,
     describe_run_status,
-    is_completed_checkpoint,
     stamp_run_state,
     validate_run_metadata,
 )
@@ -180,7 +179,7 @@ def test_rl_checkpoint_embeds_the_ledger_and_transitions_to_running(tmp_path):
     assert ledger["run_type"] == "rl"
     assert saved["provenance"]["run_id"] == ledger["run_id"]
     assert validate_run_metadata(ledger, path=ckpt_path) == []
-    assert is_completed_checkpoint(saved) is False
+    assert saved["run_metadata"]["run_state"] == RUN_STATE_RUNNING
 
 
 def test_completed_run_writes_completed_metadata(tmp_path):
@@ -189,7 +188,7 @@ def test_completed_run_writes_completed_metadata(tmp_path):
     advance_run_state_inplace(trainer.run_metadata, RUN_STATE_COMPLETED, step=trainer.step_num)
     ckpt_path = trainer.save_checkpoint(tmp_path / "final.pt", keep_last_n=-1)
     saved = torch.load(ckpt_path, weights_only=False)
-    assert is_completed_checkpoint(saved) is True
+    assert saved["run_metadata"]["run_state"] == RUN_STATE_COMPLETED
     assert saved["run_metadata"]["completed_at"] is not None
 
 
@@ -201,7 +200,6 @@ def test_failed_run_metadata_survives_the_save(tmp_path):
     )
     ckpt_path = trainer.save_checkpoint(tmp_path / "failed.pt", keep_last_n=-1)
     saved = torch.load(ckpt_path, weights_only=False)
-    assert is_completed_checkpoint(saved) is False
     assert saved["run_metadata"]["run_state"] == RUN_STATE_FAILED
     assert "division by zero" in saved["run_metadata"]["failure_reason"]
 
@@ -214,7 +212,7 @@ def test_interrupted_run_cannot_be_misread_as_completed(tmp_path):
     )
     ckpt_path = trainer.save_checkpoint(tmp_path / "int.pt", keep_last_n=-1)
     saved = torch.load(ckpt_path, weights_only=False)
-    assert is_completed_checkpoint(saved) is False
+    assert saved["run_metadata"]["run_state"] == RUN_STATE_INTERRUPTED
     # And a *reload* keeps the original state (no reconstruction as completed).
     trainer2 = _make_trainer(tmp_path, "int2")
     trainer2.load_checkpoint(ckpt_path, reset_buffer=True)

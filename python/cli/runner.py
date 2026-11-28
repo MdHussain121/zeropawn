@@ -381,39 +381,3 @@ def execute_script_with_monitoring(
                 )
 
     return exit_code
-
-
-def execute_subcommand(
-    cmd: Sequence[str],
-    op_name: str,
-    description: str,
-    parameters: Optional[Dict[str, Any]] = None,
-    cwd: Optional[Path] = None,
-    timeout: Optional[float] = None,
-) -> int:
-    """Execute an arbitrary subprocess command with live output streaming and Rich summary."""
-    output_ctx = OutputContext.get_current()
-    output_ctx.render_header(op_name=op_name, description=description, parameters=parameters)
-    t0 = time.time()
-    bridge = SubprocessOutputBridge(cmd=cmd, op_name=op_name, output_context=output_ctx, cwd=cwd)
-    status = "SUCCESS"
-    exit_code = 0
-    try:
-        exit_code = bridge.run(timeout=timeout)
-        if exit_code != 0:
-            status = "FAILED"
-    except KeyboardInterrupt:
-        status = "CANCELLED"
-        exit_code = 130
-        bridge.cancel()
-    except subprocess.TimeoutExpired:
-        status = "FAILED"
-        exit_code = 124
-    except Exception:
-        status = "FAILED"
-        exit_code = 1
-    finally:
-        output_ctx.render_summary(
-            op_name=op_name, status=status, duration_sec=time.time() - t0, exit_code=exit_code
-        )
-    return exit_code

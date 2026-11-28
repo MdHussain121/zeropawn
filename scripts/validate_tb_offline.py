@@ -177,10 +177,14 @@ def audit_dataset(
                     # Won position converted to draw
                     conversion_failures += 1
                     status = "CONVERSION FAILURE (TB win -> played out to Draw)"
-                elif orig_winner != tb_winner:
-                    # Won position converted to Loss!
-                    conversion_failures += 1
-                    status = "CONVERSION BLUNDER (TB win -> played out to Loss!)"
+                # NOTE (audit 2026-11-28 §8, item 22): a nested
+                # `elif orig_winner != tb_winner:` "CONVERSION BLUNDER (TB win
+                # -> Loss)" branch previously lived here, but it was
+                # tautological (its condition repeats the enclosing `if`) and
+                # could never execute. Whether a TB-win -> realized-loss
+                # outcome should be counted separately from the draw conversion
+                # is an open semantic question flagged for review; if so, the
+                # branch belongs at this level (`else:` under the None check).
             else:
                 status = "CONVERTED (TB win -> Win)"
         else:

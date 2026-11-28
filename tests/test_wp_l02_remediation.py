@@ -31,9 +31,8 @@ from python.data.dataset_contract import (
 )
 from python.data.build_puzzle_dataset import _write_dataset_split
 from python.data.dataset import GpuResidentDataLoader
-from python.data.download import open_text_file
 from python.data.filter import is_rating_above_threshold, open_input_stream
-from python.data.opening_corpus import OpeningCorpus
+from python.data.opening_corpus import OpeningCorpus, canonical_position_key
 from python.train.opening_run_manifest import _record_source_manifest as manifest_record_source
 
 
@@ -222,13 +221,7 @@ def test_zc_274_utf8_bom_handling(tmp_path: Path):
         assert first_line.startswith("[Event")
         assert not first_line.startswith("\ufeff")
 
-    # 2. Test open_text_file helper in download.py
-    with open_text_file(bom_file) as stream:
-        first_line = stream.readline()
-        assert first_line.startswith("[Event")
-        assert "\ufeff" not in first_line
-
-    # 3. Test filter stream processing with BOM file
+    # 2. Test filter stream processing with BOM file
     from python.data.filter import stream_pgn_raw_games
     with open_input_stream(str(bom_file)) as stream:
         raw_games = list(stream_pgn_raw_games(stream))
@@ -286,7 +279,7 @@ def test_zc_276_frequency_accumulates_via_sum():
     corpus = OpeningCorpus()
     # Ingest same move with count 5 from collection A
     corpus.add_position_move(board, move, game_id="game_1", source="coll_A", count=5)
-    ev = corpus.positions[corpus.canonical_key(board)].moves["e2e4"]
+    ev = corpus.positions[canonical_position_key(board)].moves["e2e4"]
     assert ev.frequency == 5
 
     # Ingest same move with count 3 from collection B
@@ -299,7 +292,7 @@ def test_zc_276_frequency_accumulates_via_sum():
     corpus2.add_position_move(board, move, game_id="game_3", source="coll_C", count=10)
 
     corpus.merge_corpus(corpus2)
-    ev_merged = corpus.positions[corpus.canonical_key(board)].moves["e2e4"]
+    ev_merged = corpus.positions[canonical_position_key(board)].moves["e2e4"]
     # 8 + 10 = 18
     assert ev_merged.frequency == 18
     assert "coll_A" in ev_merged.sources

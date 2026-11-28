@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
-import time
 
 from rich import box
 from rich.table import Table
@@ -131,7 +130,6 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def run_dry_run(args: argparse.Namespace) -> int:
     """Generate dry-run cleanup manifest and print summary."""
-    time.time()
     mgr = QuarantineManager(REPO_ROOT)
 
     # 1. Verify baseline checkpoint integrity

@@ -24,7 +24,7 @@ from python.cli.config import (
     resolve_configuration,
     propagate_resolved_to_args,
 )
-from python.common.artifacts import to_repo_relative, resolve_repo_relative
+from python.common.artifacts import to_repo_relative
 from python.common.cleanup import sweep_stale_lock_files
 from python.common.progress import ProgressReporter, emit_report, emit_error
 from python.common.quarantine import QuarantineManager
@@ -347,7 +347,9 @@ def test_zc126_repo_relative_paths():
     assert not os.path.isabs(rel_str)
     assert "checkpoints" in rel_str
 
-    resolved = resolve_repo_relative(rel_str)
+    # A repo-relative stored path resolves back to the same absolute location
+    # when joined with the repository root.
+    resolved = REPO_ROOT / rel_str
     assert resolved == abs_path
 
 

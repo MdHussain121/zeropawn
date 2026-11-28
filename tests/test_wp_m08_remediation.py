@@ -133,8 +133,13 @@ class SimpleMockModel(nn.Module):
         return self.fc_pol(h), self.fc_wdl(h)
 
 
-def test_zc207_train_step_scales_gradients_on_partial_remainder():
-    """Verify train_step applies grad_scale when step_optimizer=True on partial remainder."""
+def test_zc207_train_step_grad_diag_on_optimizer_step():
+    """Verify train_step returns grad_diag (and no skip) when step_optimizer=True.
+
+    Retargeted (audit 2026-11-28 §8 item 32): the vestigial grad_scale/v_total
+    parameters were removed (grad_scale was permanently 1.0 since SL-P1), so
+    this now pins the optimizer-step contract those arguments used to gate.
+    """
     from python.train.train_supervised import train_step
 
     model = SimpleMockModel()
@@ -148,7 +153,6 @@ def test_zc207_train_step_scales_gradients_on_partial_remainder():
         "ply": torch.tensor([15, 15]),
     }
 
-    # Step with grad_scale = 0.5 (representing half window remainder)
     res = train_step(
         model=model,
         batch=batch,
@@ -158,8 +162,6 @@ def test_zc207_train_step_scales_gradients_on_partial_remainder():
         accum_steps=2,
         step_optimizer=True,
         zero_grad=True,
-        v_total=2,
-        grad_scale=0.5,
     )
 
     assert res[6] is False  # not skipped

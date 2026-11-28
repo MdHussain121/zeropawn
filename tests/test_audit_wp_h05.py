@@ -157,41 +157,10 @@ def test_zc073_opening_book_thread_safe_seeded_rng(tmp_path: Path):
 # ─────────────────────────────────────────────────────────────────────────────
 # ZC-074: Train/val split partitions by opening line/ECO code
 # ─────────────────────────────────────────────────────────────────────────────
-
-def test_zc074_opening_corpus_partition_by_opening_line():
-    """Verify OpeningCorpus partitions entire opening lines without cross-split leakage."""
-    corpus = OpeningCorpus()
-
-    # Create 3 positions in Ruy Lopez line (ECO C60)
-    b1 = chess.Board()
-    b1.push_san("e4")
-    b1.push_san("e5")
-    p1 = corpus.get_or_create_position(b1, ply=2, eco="C60", name="Ruy Lopez")
-    corpus.add_position_move(b1, chess.Move.from_uci("g1f3"), game_id="g1", source="test")
-
-    b2 = b1.copy()
-    b2.push_san("Nf3")
-    b2.push_san("Nc6")
-    p2 = corpus.get_or_create_position(b2, ply=4, eco="C60", name="Ruy Lopez")
-    corpus.add_position_move(b2, chess.Move.from_uci("f1b5"), game_id="g1", source="test")
-
-    # Create 2 positions in Sicilian line (ECO B20)
-    b3 = chess.Board()
-    b3.push_san("e4")
-    b3.push_san("c5")
-    p3 = corpus.get_or_create_position(b3, ply=2, eco="B20", name="Sicilian")
-    corpus.add_position_move(b3, chess.Move.from_uci("g1f3"), game_id="g2", source="test")
-
-    train_keys, val_keys = corpus.partition_by_opening_line(val_ratio=0.5, seed=42)
-
-    # All C60 positions must be in the same partition!
-    c60_in_train = p1.canonical_key in train_keys and p2.canonical_key in train_keys
-    c60_in_val = p1.canonical_key in val_keys and p2.canonical_key in val_keys
-    assert c60_in_train or c60_in_val, "All positions of ECO C60 must be in the same split!"
-
-    # Neither partition should leak plies of the same line
-    assert not (p1.canonical_key in train_keys and p2.canonical_key in val_keys)
-    assert not (p1.canonical_key in val_keys and p2.canonical_key in train_keys)
+# Retired (audit 2026-11-28 §8 item 39): OpeningCorpus.partition_by_opening_line
+# was production-dead (the split logic lives in build_opening_dataset) and was
+# removed; the live behavior is covered by
+# test_zc074_build_opening_dataset_partitions_by_eco below.
 
 
 def test_zc074_build_opening_dataset_partitions_by_eco(tmp_path: Path):

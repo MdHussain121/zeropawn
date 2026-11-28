@@ -11,7 +11,6 @@ Contract Specifications:
 
 from __future__ import annotations
 
-from pathlib import Path
 import threading
 from typing import Any
 
@@ -292,75 +291,6 @@ class ChessNet(nn.Module):
 def log_softmax_fp32(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Execute log_softmax in float32 to prevent underflow in autocast bfloat16/float16 (ZC-176)."""
     return F.log_softmax(logits.float(), dim=dim)
-
-
-def _validate_arch(
-    checkpoint: dict[str, Any],
-    model: ChessNet | nn.Module,
-    num_blocks: int,
-    num_filters: int,
-    path: str | Path = "",
-    in_channels: int | None = None,
-) -> None:
-    """Validate checkpoint architecture against target model specifications (ZC-175)."""
-    expected_in_channels = in_channels if in_channels is not None else getattr(model, "in_channels", None)
-    ckpt_in_channels = checkpoint.get("in_channels", checkpoint.get("arch_in_channels"))
-    if ckpt_in_channels is not None and expected_in_channels is not None:
-        if int(ckpt_in_channels) != int(expected_in_channels):
-            raise ValueError(
-                f"Architecture mismatch loading '{path}': checkpoint in_channels={ckpt_in_channels} "
-                f"!= expected in_channels={expected_in_channels}."
-            )
-    ckpt_blocks = checkpoint.get("arch_blocks", checkpoint.get("num_blocks"))
-    if ckpt_blocks is not None and int(ckpt_blocks) != int(num_blocks):
-        raise ValueError(
-            f"Architecture mismatch loading '{path}': checkpoint num_blocks={ckpt_blocks} "
-            f"!= requested num_blocks={num_blocks}."
-        )
-    ckpt_filters = checkpoint.get("arch_filters", checkpoint.get("num_filters"))
-    if ckpt_filters is not None and int(ckpt_filters) != int(num_filters):
-        raise ValueError(
-            f"Architecture mismatch loading '{path}': checkpoint num_filters={ckpt_filters} "
-            f"!= requested num_filters={num_filters}."
-        )
-    weights = checkpoint.get("model", checkpoint.get("state_dict", checkpoint))
-    if isinstance(weights, dict):
-        stem_w = weights.get("stem_conv.weight")
-        if stem_w is not None and hasattr(stem_w, "shape") and len(stem_w.shape) == 4:
-            if expected_in_channels is not None and int(stem_w.shape[1]) != int(expected_in_channels):
-                raise ValueError(
-                    f"Architecture mismatch loading '{path}': checkpoint stem_conv has "
-                    f"{stem_w.shape[1]} input channels != expected {expected_in_channels}."
-                )
-            if int(stem_w.shape[0]) != int(num_filters):
-                raise ValueError(
-                    f"Architecture mismatch loading '{path}': checkpoint stem_conv has "
-                    f"{stem_w.shape[0]} filters != expected {num_filters}."
-                )
-
-    expected_se = getattr(model, "se_reduction", None)
-    ckpt_se = checkpoint.get("se_reduction", checkpoint.get("arch_se_reduction"))
-    if ckpt_se is not None and expected_se is not None and int(ckpt_se) != int(expected_se):
-        raise ValueError(
-            f"Architecture mismatch loading '{path}': checkpoint se_reduction={ckpt_se} "
-            f"!= expected se_reduction={expected_se}."
-        )
-
-    expected_policy = getattr(model, "policy_head_type", None)
-    ckpt_policy = checkpoint.get("policy_head_type", checkpoint.get("arch_policy_head_type"))
-    if ckpt_policy is not None and expected_policy is not None and str(ckpt_policy) != str(expected_policy):
-        raise ValueError(
-            f"Architecture mismatch loading '{path}': checkpoint policy_head_type={ckpt_policy!r} "
-            f"!= expected policy_head_type={expected_policy!r}."
-        )
-
-    expected_val_dim = getattr(model, "value_hidden_dim", None)
-    ckpt_val_dim = checkpoint.get("value_hidden_dim", checkpoint.get("arch_value_hidden_dim"))
-    if ckpt_val_dim is not None and expected_val_dim is not None and int(ckpt_val_dim) != int(expected_val_dim):
-        raise ValueError(
-            f"Architecture mismatch loading '{path}': checkpoint value_hidden_dim={ckpt_val_dim} "
-            f"!= expected value_hidden_dim={expected_val_dim}."
-        )
 
 
 def load_state_dict_weights(

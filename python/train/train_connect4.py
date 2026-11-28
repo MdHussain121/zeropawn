@@ -43,21 +43,6 @@ import zeropawn_cpp
 from python.model.connect4_net import Connect4Net
 
 
-def estimate_connect4_sample_bytes() -> int:
-    """Calculate sample byte size dynamically from Connect4 game shape (ZC-170).
-
-    Connect4 uses:
-      - 3 planes of 6x7 float32: 3 * 6 * 7 * 4 = 504 bytes
-      - 7 action visits float32: 7 * 4 = 28 bytes
-      - outcome (int64): 8 bytes
-      - full_search (bool): 1 byte
-      - version (int32): 4 bytes
-      - game_id (uint64): 8 bytes
-    Total = 553 bytes (compared to chess's 23,573 bytes, avoiding ~42x RAM overestimation).
-    """
-    return (3 * 6 * 7 * 4) + (7 * 4) + 8 + 1 + 4 + 8
-
-
 def play_selfplay_game(
     model: Connect4Net,
     mcts_sims: int = 30,

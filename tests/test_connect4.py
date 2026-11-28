@@ -99,16 +99,25 @@ def test_connect4_opening_book_lookup_guarded():
 
 
 def test_connect4_dynamic_sample_bytes_and_replay_buffer(tmp_path):
-    """ZC-170: Buffer RAM calculation must compute sample bytes dynamically from game shape."""
-    from python.train.train_connect4 import estimate_connect4_sample_bytes
-    from python.selfplay.replay_buffer import ReplayBuffer
+    """ZC-170: Buffer RAM calculation must compute sample bytes dynamically from game shape.
 
-    c4_sample_bytes = estimate_connect4_sample_bytes()
-    # Connect4: (3 * 6 * 7 * 4) + (7 * 4) + 8 + 1 + 4 + 8 = 553 bytes
-    assert c4_sample_bytes == 553
-    # Compare with hardcoded chess byte count of 23,573 bytes
-    chess_bytes = (19 * 8 * 8 * 4) + (4672 * 4) + 8 + 1 + 4 + 8
-    assert chess_bytes == 23573
+    Retargeted (audit 2026-11-28 §8 item 37): the deleted estimate_connect4_sample_bytes
+    stub duplicated arithmetic to assert on itself; the live estimator is
+    GpuResidentReplayCache.estimate_sample_bytes.
+    """
+    from python.selfplay.replay_buffer import GpuResidentReplayCache, ReplayBuffer
+    from python.constants import NUM_ACTIONS, NUM_PLANES
+
+    # Real estimator: Connect4 shape must be far smaller than the chess shape.
+    # c4 = 504 + 28 + 8 + 1 + 4 + 8 + 1 = 554; chess = 8192 + 18688 + 22 = 26902.
+    c4_sample_bytes = GpuResidentReplayCache.estimate_sample_bytes(
+        in_channels=3, height=6, width=7, num_actions=7
+    )
+    chess_bytes = GpuResidentReplayCache.estimate_sample_bytes(
+        in_channels=NUM_PLANES, height=8, width=8, num_actions=NUM_ACTIONS
+    )
+    assert c4_sample_bytes == 554
+    assert chess_bytes == 26902
     assert c4_sample_bytes < chess_bytes / 40
 
     # Test ReplayBuffer with Connect4 shape

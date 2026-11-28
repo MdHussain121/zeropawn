@@ -154,11 +154,6 @@ class SyzygySupervisionGenerator:
             logger.debug("Syzygy DTZ probe error: %s", e)
             return None
 
-    def probe_dtm(self, board: chess.Board) -> Optional[int]:
-        """DTM probing is not provided by python-chess syzygy Tablebase interface."""
-        logger.debug("probe_dtm is unavailable in current python-chess syzygy bindings.")
-        return None
-
     def probe_wdl(self, board: chess.Board) -> Optional[int]:
         """Probe raw Syzygy WDL: +2 (win), +1 (cursed win), 0 (draw), -1 (blessed loss), -2 (loss).
 

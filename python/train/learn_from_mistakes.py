@@ -337,23 +337,6 @@ def load_puzzle_items(
     return puzzles
 
 
-def get_validation_sampler(
-    dataset: Union[torch.utils.data.Dataset, list[Any]],
-    replacement: bool = False,
-    generator: Optional[torch.Generator] = None,
-) -> torch.utils.data.Sampler:
-    """Return a non-replacement sampler for evaluation/validation (ZC-214).
-
-    Validation and evaluation must never sample with replacement to prevent
-    duplicated evaluations and biased benchmark metrics.
-    """
-    if replacement:
-        raise ValueError("Validation sampler must use replacement=False (ZC-214)")
-    from torch.utils.data import SequentialSampler
-
-    return SequentialSampler(dataset)
-
-
 class MistakeLearner:
     """Mines mistakes from puzzle positions and executes live backprop fine-tuning."""
 
@@ -462,29 +445,6 @@ class MistakeLearner:
         is_correct = best_move == puzzle.solution_move
         return is_correct, (best_move or ""), best_prob
 
-    def evaluate_validation(
-        self,
-        val_puzzles: list[PuzzleItem],
-        sampler: Optional[torch.utils.data.Sampler] = None,
-    ) -> dict[str, Any]:
-        """Evaluate the model on a validation puzzle set using non-replacement sampling (ZC-214)."""
-        if sampler is not None and getattr(sampler, "replacement", False):
-            raise ValueError("Validation evaluation must use non-replacement sampling (ZC-214)")
-        solved_count = 0
-        total = len(val_puzzles)
-        results = []
-        for p in val_puzzles:
-            is_solved, chosen_move, prob = self.evaluate_puzzle(p)
-            if is_solved:
-                solved_count += 1
-            results.append((p.puzzle_id, is_solved, chosen_move, prob))
-        return {
-            "total": total,
-            "solved": solved_count,
-            "solve_rate": solved_count / total if total > 0 else 0.0,
-            "results": results,
-        }
-
     def train_on_mistakes(
         self,
         mistakes: list[tuple[np.ndarray, int, PuzzleItem]],
@@ -555,11 +515,11 @@ class MistakeLearner:
             planes_t = planes_t.to(memory_format=torch.channels_last)
 
         # Value targets: masked (unknown real outcome) — no synthetic Win label.
-        # Uses ignore_index=-100 so masked samples contribute zero gradient.
-        # Real WDL supervision requires a separate supervised dataset path.
-        wdl_targets_t = torch.full(
-            (len(training_samples),), -100, dtype=torch.long, device=self.device
-        )
+        # Real WDL supervision requires a separate supervised dataset path; until
+        # that path exists every sample would carry the ignore_index (-100), so
+        # the WDL/value-loss branch is dead and is not built here (audit
+        # 2026-11-28 §8 item 33). ``value_loss_weight`` is retained as a knob but
+        # is currently inert via this always-ignored-index path.
 
         # Build legal_mask from each sample's puzzle state (post-opponent-move)
         # This fixes the train/inference mismatch identified in audit §5.2 (§326 unmasked 4672-way CE).
@@ -569,9 +529,6 @@ class MistakeLearner:
             g = zeropawn_cpp.ChessGame(puzzle_item.fen)
             if g.is_legal(puzzle_item.opponent_move):
                 g.make_move_uci(puzzle_item.opponent_move)
-            else:
-                # Fallback: assume all moves illegal except target (should not happen for valid data)
-                legal_moves_uci = []
             legal_moves_uci = g.legal_moves_uci()
             mask = torch.zeros(NUM_ACTIONS, dtype=torch.bool)
             for mv in legal_moves_uci:
@@ -592,7 +549,7 @@ class MistakeLearner:
             self.optimizer.zero_grad()
             if self.device == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    policy_logits, wdl_logits = self.model(planes_t, legal_mask=legal_mask_t)
+                    policy_logits, _wdl_logits = self.model(planes_t, legal_mask=legal_mask_t)
                     # Guard cross_entropy against all-masked (-100) targets returning tensor(nan) (ZC-027)
                     valid_targets = (targets_t != -100).sum() > 0
                     if valid_targets:
@@ -602,14 +559,8 @@ class MistakeLearner:
                     else:
                         policy_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
 
-                    valid_wdl = (wdl_targets_t != -100).sum() > 0
-                    if valid_wdl and self.value_loss_weight > 0.0:
-                        value_loss_raw = F.cross_entropy(
-                            wdl_logits.float(), wdl_targets_t, ignore_index=-100
-                        )
-                        value_loss = value_loss_raw * self.value_loss_weight
-                    else:
-                        value_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+                    # WDL/value loss is not wired (see note above); knob inert.
+                    value_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
 
                     total_loss = policy_loss + value_loss
                     # Parameter-space anchor: small L2 pull toward pre-training weights
@@ -622,19 +573,15 @@ class MistakeLearner:
                                 anchor_penalty += (param - ref_param).pow(2).sum()
                         total_loss += self.reference_anchor_weight * anchor_penalty
             else:
-                policy_logits, wdl_logits = self.model(planes_t, legal_mask=legal_mask_t)
+                policy_logits, _wdl_logits = self.model(planes_t, legal_mask=legal_mask_t)
                 valid_targets = (targets_t != -100).sum() > 0
                 if valid_targets:
                     policy_loss = F.cross_entropy(policy_logits, targets_t, ignore_index=-100)
                 else:
                     policy_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
 
-                valid_wdl = (wdl_targets_t != -100).sum() > 0
-                if valid_wdl and self.value_loss_weight > 0.0:
-                    value_loss_raw = F.cross_entropy(wdl_logits, wdl_targets_t, ignore_index=-100)
-                    value_loss = value_loss_raw * self.value_loss_weight
-                else:
-                    value_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+                # WDL/value loss is not wired (see note above); knob inert.
+                value_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
 
                 total_loss = policy_loss + value_loss
                 if self.reference_anchor_weight > 0.0:

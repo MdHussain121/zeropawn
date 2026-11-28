@@ -982,9 +982,6 @@ for cf in CONFIG_REGISTRY.values():
             # Skip the duplicate alias to prevent collision; keep first entry.
             continue
     ALIAS_MAP[cf.alias] = cf
-    # Also register disambiguated alias for fields that had collisions
-    if cf.alias in _duplicate_aliases:
-        ALIAS_MAP[cf.alias + "_disambiguated"] = cf
 
 # Map simulations and sims to eval.mcts_sims for short alias and env compatibility (ZC-120)
 if "eval.mcts_sims" in CONFIG_REGISTRY:

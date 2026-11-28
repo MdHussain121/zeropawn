@@ -62,7 +62,7 @@ def test_recommend_configuration_cuda_system():
         native_cpp_available=True,
     )
 
-    rec = recommend_configuration(synthetic_hw, workload="rl")
+    rec = recommend_configuration(synthetic_hw)
     assert isinstance(rec, RecommendedConfig)
     assert rec.train_device == "cuda"
     assert rec.infer_device == "cuda"
@@ -100,7 +100,7 @@ def test_recommend_configuration_cpu_only_system():
         native_cpp_available=True,
     )
 
-    rec = recommend_configuration(synthetic_hw, workload="rl")
+    rec = recommend_configuration(synthetic_hw)
     assert rec.train_device == "cpu"
     assert rec.infer_device == "cpu"
     assert rec.search_device == "cpu"

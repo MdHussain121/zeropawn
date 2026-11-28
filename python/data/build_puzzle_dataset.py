@@ -54,14 +54,10 @@ def build_puzzle_dataset(
     cannot produce train and val splits fails explicitly.
     """
     from python.data.build_dataset import (
-        DEFAULT_TEST_RATIO,
-        DEFAULT_VAL_RATIO,
         OUTCOME_UNAVAILABLE,
         hash_game_id,
     )
     from python.data.dataset_contract import BuildRecord, detect_git_commit, sha256_file
-
-    del DEFAULT_VAL_RATIO, DEFAULT_TEST_RATIO  # documented canonical defaults (0.02 / 0.01)
 
     csv_path = Path(csv_path)
     output_dir = Path(output_dir)

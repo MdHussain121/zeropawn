@@ -84,8 +84,7 @@ class ShmInferenceClient:
             # 2. Increment request counter, initialize slot req_ids, and put request to server
             self.req_counter += 1
             current_req_id = self.req_counter
-            if hasattr(self.shm_pool, "req_ids"):
-                self.shm_pool.req_ids[assigned_slots] = 0
+            self.shm_pool.req_ids[assigned_slots] = 0
 
             self.completion_event.clear()
             put_timeout = min(5.0, timeout)
@@ -107,20 +106,19 @@ class ShmInferenceClient:
 
                 self.completion_event.clear()
 
-                if hasattr(self.shm_pool, "req_ids"):
-                    resp_req_id = int(self.shm_pool.req_ids[assigned_slots[0]])
-                    if resp_req_id != current_req_id:
-                        logger.warning(
-                            "Worker %s discarding mismatched response req_id %d (expected %d)",
-                            self.worker_id,
-                            resp_req_id,
-                            current_req_id,
+                resp_req_id = int(self.shm_pool.req_ids[assigned_slots[0]])
+                if resp_req_id != current_req_id:
+                    logger.warning(
+                        "Worker %s discarding mismatched response req_id %d (expected %d)",
+                        self.worker_id,
+                        resp_req_id,
+                        current_req_id,
+                    )
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for inference completion for req_id {current_req_id} after {timeout}s"
                         )
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(
-                                f"Timed out waiting for inference completion for req_id {current_req_id} after {timeout}s"
-                            )
-                        continue
+                    continue
 
                 break
 

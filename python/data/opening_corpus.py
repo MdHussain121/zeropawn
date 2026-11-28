@@ -24,8 +24,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-import random
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Union
 
 import chess
 import chess.pgn
@@ -98,11 +97,6 @@ class PositionRecord:
 
 class OpeningCorpus:
     """Curated corpus of opening positions, candidate moves, and evidence."""
-
-    @staticmethod
-    def canonical_key(board: chess.Board) -> str:
-        """Compute canonical key for board state."""
-        return canonical_position_key(board)
 
     def __init__(
         self, min_game_frequency: int = 5, sf_soundness_threshold_cp: float = -30.0
@@ -548,58 +542,3 @@ class OpeningCorpus:
             len(export_data["positions"]),
         )
         return output_path
-
-    def partition_by_opening_line(
-        self, val_ratio: float = 0.1, seed: int = 42
-    ) -> Tuple[List[str], List[str]]:
-        """Partition position keys into train and val splits by opening line / ECO code.
-
-        Groups positions by ECO code (or opening name / root game identifier) so that
-        entire opening lines are assigned to either train or val, preventing
-        cross-split leakage of continuations and transpositions (ZC-074).
-
-        Returns:
-            (train_keys, val_keys)
-        """
-        groups: Dict[str, List[str]] = {}
-        for key, pos in self.positions.items():
-            line_key = pos.eco or pos.opening_name
-            if not line_key:
-                game_ids = set()
-                for ev in pos.moves.values():
-                    game_ids.update(ev.distinct_game_ids)
-                if game_ids:
-                    line_key = f"game_{sorted(game_ids)[0]}"
-                else:
-                    line_key = key
-            groups.setdefault(line_key, []).append(key)
-
-        train_keys: List[str] = []
-        val_keys: List[str] = []
-        sorted_line_keys = sorted(groups.keys())
-
-        if len(sorted_line_keys) <= 1:
-            all_keys = list(self.positions.keys())
-            if val_ratio > 0.0 and len(all_keys) > 1:
-                num_val = max(1, int(len(all_keys) * val_ratio))
-                perm_rng = random.Random(seed)
-                shuffled = list(all_keys)
-                perm_rng.shuffle(shuffled)
-                return shuffled[num_val:], shuffled[:num_val]
-            return all_keys, []
-
-        for lk in sorted_line_keys:
-            h = int(hashlib.sha256(f"{lk}:{seed}".encode("utf-8")).hexdigest()[:8], 16)
-            if (h % 100) < int(val_ratio * 100):
-                val_keys.extend(groups[lk])
-            else:
-                train_keys.extend(groups[lk])
-
-        if not train_keys and val_keys:
-            sorted_by_size = sorted(sorted_line_keys, key=lambda k: len(groups[k]), reverse=True)
-            t_key = sorted_by_size[0]
-            t_items = groups[t_key]
-            train_keys.extend(t_items)
-            val_keys = [k for k in val_keys if k not in t_items]
-
-        return train_keys, val_keys

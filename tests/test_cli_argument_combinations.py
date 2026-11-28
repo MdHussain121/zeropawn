@@ -143,7 +143,9 @@ class TestArgumentInventoryCompleteness:
 
     def test_argument_counts_and_attributes(self):
         catalog = get_command_catalog()
-        total_args = catalog.total_arguments_count()
+        # Retargeted (audit 2026-11-28 §8 item 41): CommandCatalog.total_arguments_count
+        # was removed as test-only dead code; sum the same inventory inline.
+        total_args = sum(len(node.arguments) for node in catalog.all_leaf_commands())
         assert total_args >= 800, (
             f"Expected at least 800 total argument instances across commands, found {total_args}"
         )
@@ -288,14 +290,22 @@ class TestCombinationEnumeration:
         catalog = get_command_catalog()
         engine = get_combination_engine()
 
+        # Retargeted (audit 2026-11-28 §8 item 41): CombinationEngine
+        # .get_command_combination_space_size was removed as test-only dead
+        # code; count the same space inline via enumerate_combinations.
         status_node = catalog.get_command("status")
-        total, valid, invalid = engine.get_command_combination_space_size(status_node)
+        combos = list(engine.enumerate_combinations(status_node, max_limit=10000, include_invalid=True))
+        total = len(combos)
+        valid = sum(1 for c in combos if c.is_valid)
+        invalid = total - valid
         assert total == 1
         assert valid == 1
         assert invalid == 0
 
         eval_node = catalog.get_command("eval baseline")
-        total_e, valid_e, invalid_e = engine.get_command_combination_space_size(eval_node)
+        combos_e = list(engine.enumerate_combinations(eval_node, max_limit=10000, include_invalid=True))
+        total_e = len(combos_e)
+        valid_e = sum(1 for c in combos_e if c.is_valid)
         assert total_e >= 100
         assert valid_e >= 100
 

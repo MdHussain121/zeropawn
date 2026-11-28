@@ -62,7 +62,7 @@ def _validate_puzzle_numerics(args: argparse.Namespace) -> Optional[str]:
                     return "--mcts-batch-size must be in 1..256 or 'auto'."
             except ValueError:
                 return "--mcts-batch-size must be an integer (1..256) or 'auto'."
-    if getattr(args, "limit", None) is not None and args.limit is not None and args.limit < 1:
+    if getattr(args, "limit", None) is not None and args.limit < 1:
         return "--limit must be >= 1."
     for attr in ("min_rating", "max_rating"):
         v = getattr(args, attr, None)
@@ -1013,15 +1013,6 @@ def run_solve_puzzles(args: argparse.Namespace) -> int:
     if puzzle_path is None or not puzzle_path.exists():
         requested = getattr(args, "puzzles_file", None) or getattr(args, "puzzles", "<unspecified>")
         print_error(f"Puzzle file/dir not found: {requested}")
-        return 1
-
-    try:
-        import zeropawn_cpp
-    except ImportError:
-        print_error(
-            "zeropawn_cpp extension module is not installed or compiled. "
-            "Compile it first using 'python cli.py build compile' or 'cmake --build build'."
-        )
         return 1
 
     puzzles = load_puzzles(puzzle_path)

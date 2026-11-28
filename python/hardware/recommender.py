@@ -83,7 +83,6 @@ class RecommendedConfig:
 def recommend_configuration(
     hw: HardwareInfo,
     calib: Optional[CalibrationReport] = None,
-    workload: str = "rl",
     force_device: Optional[str] = None,
 ) -> RecommendedConfig:
     """Formulate safe, device-specific execution recommendations.

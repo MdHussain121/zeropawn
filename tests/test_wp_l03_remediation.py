@@ -67,19 +67,15 @@ def test_zc277_gpu_resident_cache_context_manager_frees_game_ids():
     assert cache.gpu_game_ids is None
 
 
-def test_zc277_replay_buffer_close_cleans_gpu_game_ids(tmp_path: Path):
-    """Verify ReplayBuffer.close() cleans gpu_cache and gpu_game_ids."""
+def test_zc277_replay_buffer_close_cleans_gpu_cache(tmp_path: Path):
+    """Verify ReplayBuffer.close() releases the GpuResidentReplayCache (incl. gpu_game_ids)."""
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf_zc277", capacity=100, create_new=True)
     cache = buf.enable_gpu_cache(capacity=32, device="cpu")
     assert cache.gpu_game_ids is not None
 
-    # Also test if buffer itself has gpu_game_ids attribute
-    buf.gpu_game_ids = torch.zeros(32, dtype=torch.int64)
-
     buf.close()
 
     assert cache.gpu_game_ids is None
-    assert buf.gpu_game_ids is None
     assert buf.gpu_cache is None
 
 
@@ -339,13 +335,6 @@ def test_zc280_atexit_cleanup_unlinks_surviving_pools():
 # ---------------------------------------------------------------------------
 # ZC-281: Cumulative telemetry updates executed outside locks in predict_batch
 # ---------------------------------------------------------------------------
-
-def test_zc281_inference_server_telemetry_lock_alias():
-    """Verify InferenceServer._telemetry_lock exists and aliases _window_lock."""
-    server = InferenceServer(checkpoint_path="", device="cpu")
-    assert hasattr(server, "_telemetry_lock")
-    assert server._telemetry_lock is server._window_lock
-
 
 def test_zc281_predict_batch_cumulative_counters_thread_safety():
     """Verify concurrent predict_batch calls update cumulative counters without race conditions."""

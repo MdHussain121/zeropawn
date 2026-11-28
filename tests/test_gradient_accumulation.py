@@ -86,7 +86,7 @@ def test_gradient_accumulation_uniform_equivalence():
         zero_grad=True,
     )
 
-    # Run accumulated micro-batches (accum_steps=2, v_total=8)
+    # Run accumulated micro-batches (accum_steps=2)
     model_accum = copy.deepcopy(model_single)
     opt_accum = torch.optim.SGD(model_accum.parameters(), lr=0.01)
     opt_accum.zero_grad()
@@ -100,7 +100,6 @@ def test_gradient_accumulation_uniform_equivalence():
         accum_steps=2,
         step_optimizer=False,
         zero_grad=False,
-        v_total=8,
     )
     train_step(
         model=model_accum,
@@ -111,7 +110,6 @@ def test_gradient_accumulation_uniform_equivalence():
         accum_steps=2,
         step_optimizer=False,
         zero_grad=False,
-        v_total=8,
     )
 
     # Gradients must match exactly
@@ -151,7 +149,7 @@ def test_gradient_accumulation_uneven_valid_counts():
         zero_grad=True,
     )
 
-    # Accumulated micro-batches with v_total = 5
+    # Accumulated micro-batches
     model_accum = copy.deepcopy(model_single)
     opt_accum = torch.optim.SGD(model_accum.parameters(), lr=0.01)
     opt_accum.zero_grad()
@@ -165,7 +163,6 @@ def test_gradient_accumulation_uneven_valid_counts():
         accum_steps=2,
         step_optimizer=False,
         zero_grad=False,
-        v_total=5,
     )
     train_step(
         model=model_accum,
@@ -176,7 +173,6 @@ def test_gradient_accumulation_uneven_valid_counts():
         accum_steps=2,
         step_optimizer=False,
         zero_grad=False,
-        v_total=5,
     )
 
     _assert_gradients_match(model_single, model_accum)
@@ -219,7 +215,7 @@ def test_gradient_accumulation_zero_valid_micro_batch():
         zero_grad=True,
     )
 
-    # Accumulated micro-batches with v_total = 4
+    # Accumulated micro-batches
     model_accum = copy.deepcopy(model_single)
     opt_accum = torch.optim.SGD(model_accum.parameters(), lr=0.01)
     opt_accum.zero_grad()
@@ -233,7 +229,6 @@ def test_gradient_accumulation_zero_valid_micro_batch():
         accum_steps=2,
         step_optimizer=False,
         zero_grad=False,
-        v_total=4,
     )
     assert wdl1 == 0.0  # Zero valid samples in micro1 -> 0 WDL loss
 
@@ -246,7 +241,6 @@ def test_gradient_accumulation_zero_valid_micro_batch():
         accum_steps=2,
         step_optimizer=False,
         zero_grad=False,
-        v_total=4,
     )
     assert wdl2 > 0.0
 

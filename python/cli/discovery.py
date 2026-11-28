@@ -40,17 +40,6 @@ class ArgumentMetadata:
             return "/".join(self.flags)
         return f"<{self.name}>"
 
-    def format_help(self) -> str:
-        """Formatted help string with default and constraints."""
-        parts = [self.help.strip()] if self.help else []
-        if self.choices:
-            parts.append(f"Choices: [{', '.join(str(c) for c in self.choices)}]")
-        if self.default is not None and self.default != argparse.SUPPRESS:
-            parts.append(f"Default: {self.default}")
-        if self.required:
-            parts.append("(REQUIRED)")
-        return " | ".join(parts)
-
 
 @dataclass
 class ConstraintRule:
@@ -539,12 +528,6 @@ class CommandCatalog:
         if not self._initialized:
             self.build_from_parser()
         return list(self.commands.values())
-
-    def total_arguments_count(self) -> int:
-        """Count total unique argument definitions across all commands."""
-        if not self._initialized:
-            self.build_from_parser()
-        return sum(len(node.arguments) for node in self.commands.values())
 
 
 # Singleton instance for quick access

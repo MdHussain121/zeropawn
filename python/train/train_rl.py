@@ -466,8 +466,8 @@ class RLTrainer:
                 torch.cuda.manual_seed_all(self.seed)
 
         # Run provenance written into every checkpoint and by the orchestrator
-        # (run_id, warm-start record, run_status, termination time, ...).
-        self.run_metadata: Dict[str, Any] = {}
+        # (run_id, warm-start record, run_status, termination time, ...);
+        # initialized below via build_run_metadata.
         # Sampling provenance of the most recent batch (set in train_step).
         self._last_sampling_stats: Dict[str, Any] = {
             "sample_source": "none",

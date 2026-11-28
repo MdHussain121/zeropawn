@@ -3354,8 +3354,8 @@ class ReplayBuffer:
                 self._tactical_cache_size = 0
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            if hasattr(self, "gpu_game_ids"):
-                self.gpu_game_ids = None
+            # gpu_game_ids lives on GpuResidentReplayCache and is released via
+            # self.gpu_cache.close() above; ReplayBuffer itself never owns it.
 
     def __del__(self) -> None:
         try:

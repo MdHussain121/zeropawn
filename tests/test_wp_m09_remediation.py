@@ -31,7 +31,6 @@ from python.model.chess_net import ChessNet
 from python.train.learn_from_mistakes import (
     MistakeLearner,
     PuzzleItem,
-    get_validation_sampler,
     load_puzzle_items,
 )
 
@@ -104,41 +103,9 @@ def test_zc213_load_puzzle_items_skips_illegal_moves(tmp_path: Path):
 # ===========================================================================
 # ZC-214: WeightedRandomSampler with replacement in validation
 # ===========================================================================
-
-
-def test_zc214_validation_sampler_rejects_replacement():
-    """ZC-214: get_validation_sampler disallows replacement=True."""
-    dummy_data = list(range(50))
-    with pytest.raises(ValueError, match="replacement=False"):
-        get_validation_sampler(dummy_data, replacement=True)
-
-    sampler = get_validation_sampler(dummy_data, replacement=False)
-    assert isinstance(sampler, torch.utils.data.SequentialSampler)
-    assert list(sampler) == list(range(50))
-
-
-def test_zc214_evaluate_validation_non_replacement():
-    """ZC-214: evaluate_validation executes non-replacement evaluation on puzzles."""
-    model = ChessNet(num_blocks=2, num_filters=32)
-    learner = MistakeLearner(model=model, device="cpu")
-
-    puzzles = [
-        PuzzleItem("p1", chess.STARTING_FEN, "e2e4", "e7e5", 1500),
-        PuzzleItem("p2", chess.STARTING_FEN, "d2d4", "d7d5", 1500),
-    ]
-
-    # Rejects sampler with replacement=True
-    replacement_sampler = torch.utils.data.WeightedRandomSampler(
-        weights=[1.0, 1.0], num_samples=2, replacement=True
-    )
-    with pytest.raises(ValueError, match="non-replacement"):
-        learner.evaluate_validation(puzzles, sampler=replacement_sampler)
-
-    # Succeeds with non-replacement evaluation
-    res = learner.evaluate_validation(puzzles)
-    assert res["total"] == 2
-    assert "solve_rate" in res
-    assert len(res["results"]) == 2
+# Retired (audit 2026-11-28 §8 item 36): get_validation_sampler and
+# MistakeLearner.evaluate_validation were test-only dead code and were removed;
+# their ZC-214 guard tests exercised only those dead symbols.
 
 
 # ===========================================================================

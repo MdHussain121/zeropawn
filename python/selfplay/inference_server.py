@@ -145,7 +145,6 @@ class InferenceServer:
         self.total_batch_size_sum = 0
         self.total_inference_time_sec = 0.0
         self._window_lock = threading.Lock()
-        self._telemetry_lock = self._window_lock  # ZC-281: Lock protecting cumulative & window telemetry
         self._window_evaluations = 0
         self._window_batches = 0
         self._window_time_sec = 0.0
@@ -729,16 +728,14 @@ def run_inference_server_process(
                         s_idx = req["slot_indices"]
                         r_id = req["req_id"]
                         shm_pool.versions[s_idx] = -1
-                        if hasattr(shm_pool, "req_ids"):
-                            shm_pool.req_ids[s_idx] = r_id
+                        shm_pool.req_ids[s_idx] = r_id
                         if w_id in worker_events:
                             worker_events[w_id].set()
 
                     for w_id, s_indices, r_id in drained_from_queue:
                         s_list = list(s_indices)
                         shm_pool.versions[s_list] = -1
-                        if hasattr(shm_pool, "req_ids"):
-                            shm_pool.req_ids[s_list] = r_id
+                        shm_pool.req_ids[s_list] = r_id
                         if w_id in worker_events:
                             worker_events[w_id].set()
 
@@ -758,8 +755,7 @@ def run_inference_server_process(
                     req["unprocessed_slots"] = req["unprocessed_slots"][slots_count:]
                     if not req["unprocessed_slots"]:
                         # All slots for this request have been evaluated
-                        if hasattr(shm_pool, "req_ids"):
-                            shm_pool.req_ids[req["slot_indices"]] = req["req_id"]
+                        shm_pool.req_ids[req["slot_indices"]] = req["req_id"]
                         w_id = req["worker_id"]
                         if w_id in worker_events:
                             worker_events[w_id].set()
@@ -777,8 +773,7 @@ def run_inference_server_process(
                 s_idx = req["slot_indices"]
                 r_id = req["req_id"]
                 shm_pool.versions[s_idx] = -1
-                if hasattr(shm_pool, "req_ids"):
-                    shm_pool.req_ids[s_idx] = r_id
+                shm_pool.req_ids[s_idx] = r_id
                 if w_id in worker_events:
                     worker_events[w_id].set()
             except Exception:

@@ -263,8 +263,13 @@ def test_wdl_logits_to_value_bfloat16_precision():
 
 
 def test_validate_arch_in_channels():
-    """ZC-175: _validate_arch and load_state_dict_weights validate in_channels."""
-    from python.model.chess_net import _validate_arch, load_state_dict_weights
+    """ZC-175: load_state_dict_weights and train_supervised._validate_arch validate in_channels.
+
+    Retargeted (audit 2026-11-28 §8 item 34): the duplicate chess_net._validate_arch
+    copy was removed; the live validators are load_state_dict_weights and
+    train_supervised._validate_arch.
+    """
+    from python.model.chess_net import load_state_dict_weights
     from python.train.train_supervised import _validate_arch as _validate_arch_sl
 
     model = ChessNet(in_channels=NUM_PLANES, num_blocks=4, num_filters=64)
@@ -283,9 +288,6 @@ def test_validate_arch_in_channels():
     with pytest.raises(ValueError, match="Architecture mismatch.*in_channels=3.*32"):
         load_state_dict_weights(model, ckpt_mismatch)
 
-    with pytest.raises(ValueError, match="in_channels"):
-        _validate_arch(ckpt_mismatch, model, 4, 64)
-
     with pytest.raises(RuntimeError, match="in_channels"):
         _validate_arch_sl(ckpt_mismatch, model, 4, 64, "dummy_path")
 
@@ -295,9 +297,6 @@ def test_validate_arch_in_channels():
 
     with pytest.raises(ValueError, match="Architecture mismatch.*3 input channels.*32"):
         load_state_dict_weights(model, sd_wrong_stem)
-
-    with pytest.raises(ValueError, match="input channels"):
-        _validate_arch({"model": sd_wrong_stem}, model, 4, 64)
 
     with pytest.raises(RuntimeError, match="input channels"):
         _validate_arch_sl({"model": sd_wrong_stem}, model, 4, 64, "dummy_path")

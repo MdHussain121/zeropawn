@@ -1612,7 +1612,6 @@ def run_training(args: argparse.Namespace) -> int:
     rec = recommend_configuration(
         hw,
         calib=calib,
-        workload="rl",
         force_device=getattr(args, "device", None),
     )
 

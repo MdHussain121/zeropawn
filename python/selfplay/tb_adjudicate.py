@@ -130,8 +130,7 @@ class TablebaseAdjudicator:
                 cls._instance = cls(tablebase_path=resolved_path, max_pieces=max_pieces)
             elif resolved_path is not None and cls._instance.tablebase_path != resolved_path:
                 # Update tablebase path if changed: safely close old handles to prevent leaks (SY-05)
-                if cls._instance is not None:
-                    cls._instance.close()
+                cls._instance.close()
                 cls._instance = cls(tablebase_path=resolved_path, max_pieces=max_pieces)
             return cls._instance
 
@@ -401,12 +400,10 @@ class TablebaseAdjudicator:
                     board.pop()
             if best_move is None:
                 return None
-            if cpp_game is None:
-                import zeropawn_cpp
-
-                cpp_game = zeropawn_cpp.ChessGame(fen)
             import zeropawn_cpp
 
+            if cpp_game is None:
+                cpp_game = zeropawn_cpp.ChessGame(fen)
             idx = zeropawn_cpp.move_to_index(cpp_game, best_move.uci())
             if 0 <= idx < 4672:
                 return idx

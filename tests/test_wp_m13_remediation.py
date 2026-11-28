@@ -234,7 +234,7 @@ def test_zc240_recommender_bases_batch_on_free_vram():
 
     with mock.patch("torch.cuda.is_available", return_value=False):
         # Falls back to hw.gpu_free_vram_mb
-        rec = recommend_configuration(hw, workload="rl")
+        rec = recommend_configuration(hw)
         assert rec.inference_max_batch_size == 64
         assert "Constrained available VRAM" in rec.rationale["inference_max_batch_size"]
 
@@ -270,7 +270,7 @@ def test_zc240_recommender_live_mem_get_info_query():
             return_value=(int(3000 * 1024 * 1024), int(24576 * 1024 * 1024)),
         ),
     ):
-        rec = recommend_configuration(hw, workload="rl")
+        rec = recommend_configuration(hw)
         assert rec.inference_max_batch_size == 64
         assert "3000 MB free" in rec.rationale["inference_max_batch_size"]
 
@@ -283,7 +283,7 @@ def test_zc240_recommender_live_mem_get_info_query():
             return_value=(int(16000 * 1024 * 1024), int(24576 * 1024 * 1024)),
         ),
     ):
-        rec = recommend_configuration(hw, workload="rl")
+        rec = recommend_configuration(hw)
         assert rec.inference_max_batch_size == 256
         assert "16000 MB free" in rec.rationale["inference_max_batch_size"]
 

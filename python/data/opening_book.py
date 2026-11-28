@@ -149,12 +149,8 @@ class OpeningBook:
                             existing["stockfish_cp"] = item["stockfish_cp"]
                     board.push(move)
             self.metadata = data.get("summary", {})
-        elif "positions" in data:
-            self.metadata = data.get("summary", {})
-            self.positions = data.get("positions", {})
         else:
-            # Unknown schema — attempt to interpret dict keys as position keys
-            # if they contain FEN-like strings.
+            # "positions" schema (or unknown schema — same defaults apply).
             self.metadata = data.get("summary", {})
             self.positions = data.get("positions", {})
 

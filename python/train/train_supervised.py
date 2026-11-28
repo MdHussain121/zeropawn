@@ -389,8 +389,6 @@ def train_step(
     accum_steps: int = 1,
     step_optimizer: bool = True,
     zero_grad: bool = True,
-    v_total: Optional[int] = None,
-    grad_scale: float = 1.0,
 ) -> tuple[float, float, float, float, float, float, bool, Optional[dict[str, float]]]:
     """Single optimization step or accumulation micro-step.
 
@@ -480,10 +478,6 @@ def train_step(
 
     grad_diag: Optional[dict[str, float]] = None
     if step_optimizer:
-        if grad_scale != 1.0:
-            for p in model.parameters():
-                if p.grad is not None:
-                    p.grad.data.mul_(grad_scale)
         total_norm, value_norm = _grad_norms(model, device)
         grad_diag = {"total_grad_norm": total_norm, "value_grad_norm": value_norm}
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1604,8 +1598,8 @@ def train_supervised(
                 # loss is already divided by the actual window size w_size (including
                 # remainder windows where w_size < accum_target). Do not downscale
                 # gradients by w_size / accum_target, which would under-weight
-                # remainder-window updates.
-                grad_scale = 1.0
+                # remainder-window updates. (The former grad_scale / v_total
+                # train_step parameters were removed — audit 2026-11-28 §8 W1.)
 
                 # Calculate total valid WDL samples across this effective window
                 v_total = 0
@@ -1630,8 +1624,6 @@ def train_supervised(
                         accum_steps=w_size,
                         step_optimizer=is_last,
                         zero_grad=is_first,
-                        v_total=v_total,
-                        grad_scale=grad_scale,
                     )
                     mb_size = b["planes"].shape[0]
                     if not skip:
@@ -1695,26 +1687,25 @@ def train_supervised(
                 # including the value-head gradient diagnostics proving WDL
                 # supervision reaches the value head. Short runs and interrupted
                 # runs keep a complete step-level record.
-                if True:
-                    telemetry.log(
-                        {
-                            "event": "train_step",
-                            "step": global_step,
-                            "epoch": epoch,
-                            "loss": avg_tot,
-                            "policy_loss": avg_pol,
-                            "wdl_loss": avg_wdl,
-                            "top1": avg_top1,
-                            "top3": avg_top3,
-                            "entropy": avg_ent,
-                            "lr": lr,
-                            "samples_per_sec": sps,
-                            "window_valid_wdl": v_total,
-                            "window_size": w_size,
-                            "window_skipped": window_skip,
-                            "grad": window_grad_diag,
-                        }
-                    )
+                telemetry.log(
+                    {
+                        "event": "train_step",
+                        "step": global_step,
+                        "epoch": epoch,
+                        "loss": avg_tot,
+                        "policy_loss": avg_pol,
+                        "wdl_loss": avg_wdl,
+                        "top1": avg_top1,
+                        "top3": avg_top3,
+                        "entropy": avg_ent,
+                        "lr": lr,
+                        "samples_per_sec": sps,
+                        "window_valid_wdl": v_total,
+                        "window_size": w_size,
+                        "window_skipped": window_skip,
+                        "grad": window_grad_diag,
+                    }
+                )
 
                 if global_step % 100 == 0:
                     emit_report(

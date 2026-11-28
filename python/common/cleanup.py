@@ -51,17 +51,8 @@ PROTECTED_CHECKPOINTS = frozenset(
 
 def _rm_file(path: Path) -> bool:
     try:
-        path.unlink(missing_ok=True)  # type: ignore[call-arg]
+        path.unlink(missing_ok=True)
         return True
-    except TypeError:
-        # Python < 3.8 fallback (repo targets 3.10+, defensive only).
-        try:
-            if path.is_file() or path.is_symlink():
-                path.unlink()
-                return True
-        except OSError:
-            logger.debug("cleanup: could not delete %s", path, exc_info=True)
-        return False
     except OSError:
         # Locked (memmapped buffer of a live run) or permission error.
         logger.debug("cleanup: could not delete %s", path, exc_info=True)

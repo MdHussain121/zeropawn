@@ -603,7 +603,8 @@ def test_legacy_ipc_paths_are_retained_carriers_outside_production_dispatch():
        loop, worker runtime) and are called from nowhere outside their
        defining module.
     3. Both retained entry points stay explicitly documented as LEGACY.
-    4. ``eval/batched.py`` (the other SR-17 dead path) gains no importers.
+    4. ``eval/batched.py`` (the other SR-17 dead path) stays retired: the file is
+       gone (audit 2026-11-28 §8 item 38) and no module may re-import it.
     """
     # -- 1) exact production import surface of python/selfplay/ipc.py --------
     importers: Dict[str, str] = {}
@@ -712,13 +713,15 @@ def test_legacy_ipc_paths_are_retained_carriers_outside_production_dispatch():
     worker_marker = worker_text.split("def run_worker_process")[1][:1500]
     assert "LEGACY" in worker_marker, "run_worker_process must stay explicitly marked as legacy"
 
-    # -- 4) eval/batched.py keeps its zero-importer (dead) status ------------
+    # -- 4) eval/batched.py stays retired (SR-17) ----------------------------
+    assert not (_REPO_ROOT / "python" / "eval" / "batched.py").exists(), (
+        "eval/batched.py was retired as dead code (audit 2026-11-28 §8 item 38) "
+        "but the file reappeared — delete it or deliberately re-own this contract"
+    )
     batched_importers = []
     for base in ("python", "scripts"):
         for py in sorted((_REPO_ROOT / base).rglob("*.py")):
-            if py.name == "batched.py" and py.parent.name == "eval":
-                continue
             targets = _ast_import_targets(py)
             if any(t == "eval.batched" or t.endswith(".eval.batched") for t in targets):
                 batched_importers.append(py.relative_to(_REPO_ROOT).as_posix())
-    assert batched_importers == [], f"eval/batched.py gained importers: {batched_importers}"
+    assert batched_importers == [], f"retired eval.batched gained importers: {batched_importers}"

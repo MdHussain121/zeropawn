@@ -61,9 +61,8 @@ def get_default_stockfish_path() -> Path:
     if which_sf:
         return Path(which_sf).resolve()
 
-    # Fallback to modern then avx2
-    if (tools_dir / "stockfish-windows-x86-64-modern.exe").is_file():
-        return tools_dir / "stockfish-windows-x86-64-modern.exe"
+    # Nothing found: return the preferred candidate without an existence check;
+    # callers (e.g. StockfishEvaluator) verify and raise FileNotFoundError.
     return tools_dir / "stockfish-windows-x86-64-avx2.exe"
 
 
