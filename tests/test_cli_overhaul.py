@@ -507,3 +507,48 @@ def test_configuration_wizard_rendering():
         for op in OPERATIONS_REGISTRY:
             res = run_configuration_wizard(op)
             assert res is None
+
+
+def test_runs_interrupted_is_per_run(tmp_path, monkeypatch):
+    """NEW-BUG (audit 2026-11-28 w4a-2): `runs interrupted` must judge each run
+    dir by ITS OWN run_summary.json final status, not by the single global
+    models/checkpoints_rl/phase4_final_checkpoint.pt whose existence used to
+    flip every run's verdict at once.
+    """
+    import argparse
+
+    import python.cli.commands_runs as runs_cli
+    from python.cli.ui import console
+
+    monkeypatch.setattr(runs_cli, "REPO_ROOT", tmp_path)
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+
+    done = runs_root / "run_done"
+    done.mkdir()
+    (done / "phase4_telemetry.csv").write_text("step\n1\n", encoding="utf-8")
+    (done / "run_summary.json").write_text(json.dumps({"status": "SUCCESS"}), encoding="utf-8")
+
+    bad = runs_root / "run_interrupted"
+    bad.mkdir()
+    (bad / "phase4_telemetry.csv").write_text("step\n1\n2\n", encoding="utf-8")
+    (bad / "run_summary.json").write_text(json.dumps({"status": "INTERRUPTED"}), encoding="utf-8")
+
+    legacy = runs_root / "run_legacy"
+    legacy.mkdir()
+    (legacy / "phase4_telemetry.csv").write_text("step\n9\n", encoding="utf-8")
+
+    # The global final checkpoint exists: under the old globally-keyed logic
+    # every run was reported clean; the per-run logic must still flag the
+    # interrupted run and must not flag the completed one.
+    global_dir = tmp_path / "models" / "checkpoints_rl"
+    global_dir.mkdir(parents=True)
+    (global_dir / "phase4_final_checkpoint.pt").write_bytes(b"x")
+
+    with console.capture() as cap:
+        rc = runs_cli.run_runs_interrupted(argparse.Namespace())
+    out = cap.get()
+    assert rc == 0
+    assert "run_interrupted" in out
+    assert "run_legacy" in out
+    assert "run_done" not in out

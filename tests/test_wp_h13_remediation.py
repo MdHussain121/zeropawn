@@ -462,3 +462,14 @@ def test_zc129_sweep_stale_lock_files_preserves_locks(tmp_path):
     assert lock_file.exists(), ".lock file was erroneously unlinked!"
     # Owner sidecar should have been cleaned up
     assert not owner_file.exists(), ".lock.owner sidecar was not swept!"
+
+
+def test_finetune_standalone_main_parses():
+    """NEW-BUG (audit 2026-11-28 w4b-2): `python -m python.cli.commands_finetune`
+    must not crash with AttributeError. register_parser expects a subparsers
+    action; the standalone main() used to pass a bare ArgumentParser."""
+    from python.cli import commands_finetune
+
+    with patch.object(sys, "argv", ["finetune"]):
+        rc = commands_finetune.main()  # AttributeError before the fix
+    assert rc == 1, "no subcommand dispatched -> help + exit code 1"

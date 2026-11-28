@@ -507,6 +507,12 @@ def verify_selfplay_invariants(num_games: int = 20) -> None:
 
     completed_summaries = [None] * num_games
     all_positions_by_slot = [None] * num_games
+    # Derived illegal-move counter (audit 2026-11-28 w7 NEW-BUG-6): the report
+    # used to print "Illegal moves encountered: 0" as fixed text. Any illegal
+    # or undecodable action raises from Game.apply_action inside play_game, so
+    # a slot failure IS the observable illegal-move event — record the slot
+    # errors and report the real count instead of a constant.
+    slot_errors: Dict[int, str] = {}
 
     def run_slot(slot_idx: int):
         slot_seed = 5000 + slot_idx
@@ -523,7 +529,11 @@ def verify_selfplay_invariants(num_games: int = 20) -> None:
             max_plies=150,
             seed=slot_seed,
         )
-        positions, summary = game.play_game()
+        try:
+            positions, summary = game.play_game()
+        except Exception as exc:  # noqa: BLE001 - guardrail records any failure
+            slot_errors[slot_idx] = f"{type(exc).__name__}: {exc}"
+            return
         completed_summaries[slot_idx] = summary
         all_positions_by_slot[slot_idx] = positions
 
@@ -553,7 +563,22 @@ def verify_selfplay_invariants(num_games: int = 20) -> None:
     print(f"Total positions generated:     {len(all_positions)}")
     print(f"Mean game plies:               {np.mean(game_plies):.1f}")
     print(f"Tablebase adjudicated games:  {tb_count} / {num_games}")
-    print(f"Illegal moves encountered:    0")
+    illegal_count = len(slot_errors)
+    for slot, err in sorted(slot_errors.items()):
+        print(f"  Slot {slot} failed: {err}")
+    print(
+        f"Illegal moves encountered:    {illegal_count} "
+        "(one per failed game slot; apply_action raises on any illegal/undecodable move)"
+    )
+    if illegal_count > 0:
+        print(
+            ">>> GUARDRAIL 3 SMOKE CHECK FAILED: game slot failures (illegal/undecodable "
+            "moves or game errors) were encountered."
+        )
+        raise SystemExit(1)
+    if any(s is None for s in completed_summaries):
+        print(">>> GUARDRAIL 3 SMOKE CHECK FAILED: not every game slot completed.")
+        raise SystemExit(1)
     print(
         ">>> GUARDRAIL 3 SMOKE CHECK PASSED: Zero illegal moves, zero NaNs, exact adjudication integrity (20 games smoke check, not proof)."
     )

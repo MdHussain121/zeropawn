@@ -521,6 +521,33 @@ class TestSY07ToolingAndProvenance:
             cat = probe_syzygy_wdl("8/8/8/8/8/5K2/4R3/7k w - - 0 1")
             assert cat is None, "Network failure must return None"
 
+    def test_validate_tb_offline_realization_classification(self):
+        """NEW-BUG (audit 2026-11-28 w7-3): the TB-win discrepancy case must be
+        split into draw conversion vs flipped-winner (loss) outcomes. The
+        original nested `elif orig_winner != tb_winner:` was tautological and
+        its removal left the flipped case with no status at all."""
+        from scripts.validate_tb_offline import classify_realization
+
+        # TB win converted to win: clean.
+        assert classify_realization("white", "1-0") == ("CONVERTED (TB win -> Win)", "converted")
+        # TB win played out to draw: conversion failure.
+        assert classify_realization("white", "1/2-1/2") == (
+            "CONVERSION FAILURE (TB win -> played out to Draw)",
+            "draw_conversion",
+        )
+        # TB win played out to LOSS (winner flipped): the distinct, previously
+        # collapsed case — must be classified and counted separately.
+        status, kind = classify_realization("white", "0-1")
+        assert kind == "loss_conversion"
+        assert "Loss" in status
+        assert classify_realization("black", "1-0")[1] == "loss_conversion"
+        # TB draw realized as decisive: opponent blunder; as draw: held.
+        assert classify_realization(None, "1-0")[1] == "blunder"
+        assert classify_realization(None, "1/2-1/2") == (
+            "DRAW HELD (TB draw -> Draw)",
+            "draw_held",
+        )
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SY-08: Build record provenance and schema versioning

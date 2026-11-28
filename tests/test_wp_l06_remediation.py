@@ -296,3 +296,116 @@ def test_zc301_build_wheel_no_duplicate_native_extension():
     assert doc is not None
     assert "ZC-301" in doc
     assert "disabled by default" in doc
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NEW-BUG (audit 2026-11-28 w7): soak sink admission guard + honest summary
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _build_soak_orchestrator(tmp_path, mock_buf, mock_trainer):
+    """Construct a SoakTestOrchestrator with all heavy deps patched (ZC-299
+    pattern) and return it together with the worker-class mock."""
+    from python.selfplay.worker import SelfPlayWorker as RealSelfPlayWorker
+
+    with (
+        patch("scripts.soak_test_runner.ReplayBuffer", return_value=mock_buf),
+        patch("scripts.soak_test_runner.InferenceServer"),
+        patch("scripts.soak_test_runner.DirectInferenceClient"),
+        patch("scripts.soak_test_runner.SelfPlayWorker") as mock_worker_cls,
+        patch("scripts.soak_test_runner.ChessNet"),
+        patch("scripts.soak_test_runner.RLTrainer", return_value=mock_trainer),
+        patch("scripts.soak_test_runner.MetricsTracker"),
+    ):
+        # The sink closure must use the REAL admission guard even though the
+        # worker class itself is patched out of the test.
+        mock_worker_cls.accepts_for_sink = staticmethod(RealSelfPlayWorker.accepts_for_sink)
+        orch = SoakTestOrchestrator(
+            max_hours=0.01,
+            log_interval_sec=1.0,
+            num_concurrent_games=2,
+            log_dir=tmp_path / "logs",
+            checkpoint_dir=tmp_path / "ckpts",
+        )
+    return orch, mock_worker_cls
+
+
+def _make_game_summary(**overrides):
+    from python.selfplay.worker import GameSummary
+
+    payload = dict(
+        game_id=1,
+        length_plies=42,
+        result="1/2-1/2",
+        resigned=False,
+        resigned_side_white=None,
+        would_have_resigned=False,
+        is_false_resign=False,
+        duration_sec=1.0,
+        total_simulations=100,
+        model_version=0,
+        aborted=False,
+    )
+    payload.update(overrides)
+    return GameSummary(**payload)
+
+
+def test_soak_sink_refuses_aborted_game(tmp_path):
+    """NEW-BUG (audit 2026-11-28 w7-4): the soak sink must apply the SR-01
+    admission guard — an aborted game (shutdown mid-game) must never be
+    inserted as experience."""
+    mock_buf = MagicMock()
+    mock_buf.__len__.return_value = 300
+    mock_buf.total_added = 100_000
+    mock_trainer = MagicMock()
+    mock_trainer.batch_size = 256
+    mock_trainer.step_num = 0
+    orch, mock_worker_cls = _build_soak_orchestrator(tmp_path, mock_buf, mock_trainer)
+
+    sink = mock_worker_cls.call_args.kwargs["position_sink"]
+    positions = [MagicMock()]
+
+    # Aborted game: refused, nothing inserted.
+    sink(positions, _make_game_summary(aborted=True))
+    mock_buf.add_positions.assert_not_called()
+    assert orch.aborted_games_seen == 1
+
+    # Completed game: accepted exactly once.
+    sink(positions, _make_game_summary(aborted=False))
+    assert mock_buf.add_positions.call_count == 1
+
+
+def test_soak_run_reports_interrupted_and_failed_honestly(tmp_path, monkeypatch):
+    """NEW-BUG (audit 2026-11-28 w7-5): run() must not print SUCCESS from the
+    finally block unconditionally — Ctrl+C reports INTERRUPTED and an error
+    reports FAILED before propagating."""
+    emitted: list[str] = []
+    monkeypatch.setattr("scripts.soak_test_runner.emit_report", lambda text: emitted.append(text))
+
+    # 1. Keyboard interrupt during the soak loop -> INTERRUPTED, no raise.
+    mock_buf = MagicMock()
+    mock_buf.__len__.return_value = 300
+    mock_buf.total_added = 100_000
+    mock_trainer = MagicMock()
+    mock_trainer.batch_size = 256
+    mock_trainer.step_num = 0
+    mock_trainer.train_step.side_effect = KeyboardInterrupt
+    orch, _ = _build_soak_orchestrator(tmp_path, mock_buf, mock_trainer)
+    orch.run()
+    assert any("STATUS: INTERRUPTED" in e for e in emitted), emitted[-5:]
+    assert not any("STATUS: SUCCESS" in e for e in emitted)
+
+    # 2. Unexpected failure during the soak loop -> FAILED, then re-raise.
+    emitted.clear()
+    mock_buf2 = MagicMock()
+    mock_buf2.__len__.return_value = 300
+    mock_buf2.total_added = 100_000
+    mock_trainer2 = MagicMock()
+    mock_trainer2.batch_size = 256
+    mock_trainer2.step_num = 0
+    mock_trainer2.train_step.side_effect = RuntimeError("boom")
+    orch2, _ = _build_soak_orchestrator(tmp_path, mock_buf2, mock_trainer2)
+    with pytest.raises(RuntimeError, match="boom"):
+        orch2.run()
+    assert any("STATUS: FAILED" in e for e in emitted), emitted[-5:]
+    assert not any("STATUS: SUCCESS" in e for e in emitted)

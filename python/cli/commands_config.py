@@ -184,11 +184,19 @@ def run_config_list(args: argparse.Namespace) -> int:
     for key, cf in sorted(CONFIG_REGISTRY.items()):
         if domain_filter and not key.startswith(domain_filter.lower()):
             continue
-        range_str = (
-            f"[{cf.min_val}..{cf.max_val}]"
-            if cf.min_val is not None
-            else (f"{cf.choices}" if cf.choices else cf.type_name)
-        )
+        # Bounds rendering must not require BOTH bounds (audit 2026-11-28 w4a
+        # NEW-BUG-4): a max-only field used to fall through to the bare type
+        # name, hiding its bound.
+        if cf.min_val is not None and cf.max_val is not None:
+            range_str = f"[{cf.min_val}..{cf.max_val}]"
+        elif cf.min_val is not None:
+            range_str = f">= {cf.min_val}"
+        elif cf.max_val is not None:
+            range_str = f"<= {cf.max_val}"
+        elif cf.choices:
+            range_str = f"{cf.choices}"
+        else:
+            range_str = cf.type_name
         table.add_row(
             cf.key,
             cf.alias,

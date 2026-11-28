@@ -107,3 +107,20 @@ def test_set_output_mode_helper():
     set_output_mode(OutputMode.PLAIN)
     assert OutputContext.get_current().mode == OutputMode.PLAIN
     assert os.environ.get("ZEROPAWN_OUTPUT_MODE") == "plain"
+
+
+def test_git_commit_timeout_degrades_to_unknown(monkeypatch):
+    """NEW-BUG (audit 2026-11-28 w5 NB-1): a hung `git rev-parse` raises
+    subprocess.TimeoutExpired; git_commit must degrade to "unknown" instead of
+    crashing every CLI header that calls run_context."""
+    import subprocess
+
+    from python.common import progress
+
+    def _hung_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="git rev-parse", timeout=5)
+
+    # git_commit imports subprocess lazily; patch the stdlib module attribute.
+    monkeypatch.setattr("subprocess.run", _hung_run)
+    assert progress.git_commit() == "unknown"
+    assert progress.run_context("probe")["commit"] == "unknown"

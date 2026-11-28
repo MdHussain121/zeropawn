@@ -562,43 +562,50 @@ def validate_warm_start(
                 if rec_sha and (rec_sha == info.sha256 or str(rec_sha).startswith(sha16)):
                     content_match = rec
                     break
-        
-        if entry is None and allow_unverified:
-            if content_match is not None and content_match.get("status") in ("quarantined", "disqualified"):
-                st = content_match.get("status")
-                raise WarmStartValidationError(
-                    f"Warm-start {p} matches {st} registry entry {content_match.get('id')!r}: "
-                    f"copies of {st} artifacts cannot be used as warm starts."
-                )
-            try:
-                from python.common.quarantine import QuarantineManager
 
-                qm = QuarantineManager(repo_root=repo_root)
-                if qm.is_disqualified_hash(info.sha256):
-                    raise WarmStartValidationError(
-                        f"Warm-start {p} matches quarantined or disqualified artifact "
-                        f"(sha256 {sha16}...): cannot be used as warm start."
-                    )
-            except WarmStartValidationError:
-                raise
-            except Exception:
-                pass
-
-            logger.warning(
-                "[WARM-START OVERRIDE] Using unregistered checkpoint %s (sha256 %s...); "
-                "record this decision in the run log and the registry.",
-                p,
-                sha16,
+    # Operator override (audit 2026-11-28 R-1 fix): deliberately registry-
+    # INDEPENDENT. The documented operator override used to be nested inside
+    # `if registry:`, so with no registry file on disk and allow_unverified=True
+    # it silently did nothing and the call fell through to a misleading
+    # "registered with status None" error. The quarantine checks below degrade
+    # gracefully (content_match is None without a registry; QuarantineManager
+    # consults its own records, not the registry file).
+    if entry is None and allow_unverified:
+        if content_match is not None and content_match.get("status") in ("quarantined", "disqualified"):
+            st = content_match.get("status")
+            raise WarmStartValidationError(
+                f"Warm-start {p} matches {st} registry entry {content_match.get('id')!r}: "
+                f"copies of {st} artifacts cannot be used as warm starts."
             )
-            return {
-                "path": str(p),
-                "sha256": info.sha256,
-                "status": "unverified-override",
-                "step": info.step,
-                "epoch": info.epoch,
-                "model_version": info.model_version,
-                "best_val_loss": info.best_val_loss,
-            }
+        try:
+            from python.common.quarantine import QuarantineManager
+
+            qm = QuarantineManager(repo_root=repo_root)
+            if qm.is_disqualified_hash(info.sha256):
+                raise WarmStartValidationError(
+                    f"Warm-start {p} matches quarantined or disqualified artifact "
+                    f"(sha256 {sha16}...): cannot be used as warm start."
+                )
+        except WarmStartValidationError:
+            raise
+        except Exception:
+            pass
+
+        logger.warning(
+            "[WARM-START OVERRIDE] Using unregistered checkpoint %s (sha256 %s...); "
+            "record this decision in the run log and the registry.",
+            p,
+            sha16,
+        )
+        return {
+            "path": str(p),
+            "sha256": info.sha256,
+            "status": "unverified-override",
+            "step": info.step,
+            "epoch": info.epoch,
+            "model_version": info.model_version,
+            "best_val_loss": info.best_val_loss,
+        }
 
     if entry is None and content_match is not None and not allow_unverified:
         raise WarmStartValidationError(

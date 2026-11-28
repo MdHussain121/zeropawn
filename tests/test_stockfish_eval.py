@@ -114,3 +114,28 @@ def test_zc064_stockfish_timeout_recovery():
                     evaluator.evaluate_fen("8/8/8/8/8/8/8/8 w - - 0 1", timeout=0.1)
                 # recover_from_timeout must be called on timeout
                 mock_recover.assert_called_once()
+
+
+def test_hash_mb_wired_through_generate_value_targets_for_dataset():
+    """NEW-BUG (audit 2026-11-28 w4b-1): the Hash option must actually reach the
+    engine — hash_mb is a real parameter of generate_value_targets_for_dataset,
+    forwarded to StockfishEvaluator (never silently dropped at the CLI surface).
+    """
+    import inspect
+
+    from python.data import stockfish_eval as se
+
+    sig = inspect.signature(se.generate_value_targets_for_dataset)
+    assert "hash_mb" in sig.parameters, "dataset-level function must expose hash_mb"
+    sig_eval = inspect.signature(StockfishEvaluator.__init__)
+    assert sig.parameters["hash_mb"].default == sig_eval.parameters["hash_mb"].default
+
+    src = inspect.getsource(se.generate_value_targets_for_dataset)
+    # Forwarded to the evaluator and echoed in the run-config banner
+    assert "hash_mb=hash_mb" in src
+    assert 'f"Hash (MB):         {hash_mb}"' in src
+
+    # The module's own CLI entry also forwards --hash-mb
+    main_src = inspect.getsource(se.main)
+    assert '"--hash-mb"' in main_src
+    assert "hash_mb=args.hash_mb" in main_src

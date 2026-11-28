@@ -1124,6 +1124,54 @@ void test_wp_l01_remediation() {
     std::cout << "[PASS] test_wp_l01_remediation\n";
 }
 
+void test_move_to_index_promo_sentinel() {
+    // Audit 2026-11-28 NB-1: promotion strings whose 5th char is outside
+    // [qrbn] (case-insensitive) must be rejected with the -1 undecodable
+    // sentinel (REM-01 contract) instead of falling into the queen-ray branch
+    // where a promotion-shaped delta silently resolved to the queen plane
+    // ("e7e8k" used to return the e7e8q index 3796).
+    zeropawn::ChessGame game;
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8k") == -1, "'k' promo must be rejected with -1");
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8K") == -1, "uppercase 'K' promo must be rejected");
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8x") == -1, "arbitrary 5th char must be rejected");
+    // Valid promotion chars keep their mapping (case-insensitive).
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8q") == 52 * 73 + 0,
+               "queen promo maps to plane 0 (index 3796 from e7)");
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8Q") == 52 * 73 + 0,
+               "uppercase 'Q' promo is accepted case-insensitively");
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8n") == 52 * 73 + 65,
+               "knight underpromotion maps to plane 65");
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8b") == 52 * 73 + 68,
+               "bishop underpromotion (straight) maps to plane 68");
+    TEST_CHECK(zeropawn::move_to_index(game, "e7e8r") == 52 * 73 + 71,
+               "rook underpromotion (straight) maps to plane 71");
+    std::cout << "[PASS] test_move_to_index_promo_sentinel\n";
+}
+
+void test_aggregate_zero_visits_reports_no_action() {
+    // Audit 2026-11-28 NB-2: with zero accumulated visits the old aggregate()
+    // elected legal_actions[0] with an all-zero distribution (max-scan
+    // initialized at -1). It must report the -1 "no action" sentinel instead.
+    zeropawn::ChessGame game;
+    zeropawn::MCTSConfig config;
+    config.seed = 42;
+    zeropawn::MCTS mcts(config);
+
+    auto batch_eval = [](const std::vector<float>&, int n)
+        -> std::pair<std::vector<float>, std::vector<float>> {
+        return {std::vector<float>(static_cast<size_t>(n) * 4672, 1.0f / 4672.0f),
+                std::vector<float>(static_cast<size_t>(n), 0.0f)};
+    };
+
+    auto res = mcts.search_batched(game, 0, batch_eval, 8);
+    TEST_CHECK(res.best_action == -1,
+               "zero-visit aggregate must report best_action = -1, not the first legal action");
+    float sum = 0.0f;
+    for (float v : res.action_visits) sum += v;
+    TEST_CHECK(std::abs(sum) < 1e-6f, "visit distribution must stay all-zero on zero simulations");
+    std::cout << "[PASS] test_aggregate_zero_visits_reports_no_action\n";
+}
+
 int main() {
     test_stub();
     test_board_basics();
@@ -1146,6 +1194,8 @@ int main() {
     test_zc052();
     test_wp_m01_cpp_rules();
     test_wp_l01_remediation();
+    test_move_to_index_promo_sentinel();
+    test_aggregate_zero_visits_reports_no_action();
     std::cout << "\nAll C++ tests passed successfully.\n";
     return 0;
 }

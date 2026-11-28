@@ -381,7 +381,10 @@ def git_commit(short: bool = True) -> str:
         )
         text = out.stdout.strip()
         return text if text else "unknown"
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # subprocess.SubprocessError covers TimeoutExpired (a hung git, audit
+        # 2026-11-28 w5 NB-1): a missing commit id degrades to "unknown"
+        # instead of crashing every CLI header that calls run_context.
         return "unknown"
 
 

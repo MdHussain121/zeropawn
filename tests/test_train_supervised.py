@@ -93,3 +93,22 @@ def test_save_and_resume_checkpoint(tmp_path):
     assert "model" in data
     assert "optimizer" in data
     assert "scheduler" in data
+
+
+def test_config_banner_reports_real_parameter_count():
+    """NEW-BUG (audit 2026-11-28 R-2): the training config banner must not
+    print a stale hardcoded parameter count. The banner prints the
+    architecture only; the real count is printed from the constructed model."""
+    import inspect
+
+    from python.train import train_supervised as ts
+
+    src = inspect.getsource(ts.train_supervised)
+    assert "8.63M" not in src, "stale hardcoded parameter count must be gone"
+    assert "sum(p.numel() for p in model.parameters())" in src, (
+        "real parameter count must be derived from the model"
+    )
+    # And the real 12x128 v2 model size, for the record (v2 SE-ResNet).
+    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12)
+    total = sum(p.numel() for p in model.parameters())
+    assert 4_000_000 < total < 5_000_000, f"unexpected 12x128 parameter count {total:,}"

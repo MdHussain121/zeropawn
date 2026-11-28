@@ -158,7 +158,37 @@ def run_preset_exec(args: argparse.Namespace) -> int:
         cmd_tokens.extend(args.extra_args)
 
     parser = build_parser()
-    sub_args = parser.parse_args(cmd_tokens)
+    try:
+        sub_args = parser.parse_args(cmd_tokens)
+    except SystemExit as e:
+        # An invalid stored preset must not kill the whole CLI process
+        # (audit 2026-11-28 w4a NEW-BUG-3): report and fail this command only.
+        code = e.code if isinstance(e.code, int) else 1
+        console.print(
+            f"[bold red]Preset '{args.preset_id}' expands to an invalid command; "
+            f"argparse rejected it (exit {code}).[/bold red]"
+        )
+        return code
+
+    # Path A parity (audit 2026-11-28 w4a NEW-BUG-3): mirror launch_preset_quick —
+    # run the 5-tier config resolution and propagate resolved non-defaults back
+    # onto args so a config-file value honored via `zeropawn <op>` is honored
+    # identically when the same op runs through `presets run`.
+    try:
+        from python.cli.config import propagate_resolved_to_args, resolve_configuration
+
+        resolved = resolve_configuration(
+            command_name=getattr(sub_args, "command", "") or (cmd_tokens[0] if cmd_tokens else ""),
+            cli_args=sub_args,
+            preset_dict=p,
+            config_path=getattr(sub_args, "config", None),
+            raw_argv=cmd_tokens,
+        )
+        setattr(sub_args, "_resolved_config", resolved)
+        propagate_resolved_to_args(resolved, sub_args, parser=parser)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 1
+
     if hasattr(sub_args, "func"):
         return sub_args.func(sub_args)
     else:

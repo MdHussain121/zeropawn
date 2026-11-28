@@ -168,7 +168,9 @@ int Connect4::string_to_action(const std::string& str) const {
     // Remediation REM-01: previously any string's first byte was mapped with
     // str[0]-'0' ("9" -> 9, "abc" -> 49). Accept only a single column digit
     // and return the -1 undecodable sentinel otherwise, mirroring the
-    // ChessGame::string_to_action contract.
+    // ChessGame::string_to_action contract. (Audit 2026-11-28 NB-1: the chess
+    // encoder's move_to_index upholds the same sentinel contract — promotion
+    // strings with a 5th char outside [qrbn] are rejected with -1.)
     if (str.size() != 1 || str[0] < '0' || str[0] > static_cast<char>('0' + COLS - 1)) {
         return -1;
     }

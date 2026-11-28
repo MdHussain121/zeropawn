@@ -220,7 +220,16 @@ def download_file(
                     )
                 if m.group(3) != "*":
                     remote_size = int(m.group(3))
-                    if expected_total is None or expected_total == max_bytes:
+                    # Audit 2026-11-28 NEW-BUG-2 (w3): the old condition
+                    # (`expected_total == max_bytes`) made every capped
+                    # download REPLACE its cap with the full remote size on a
+                    # 206 resume, so a resumed --max-bytes download ran to the
+                    # entire file instead of stopping at the cap. Preserve the
+                    # cap: expected_total = min(max_bytes, remote_size) when
+                    # capped, else the full remote size (unchanged behavior).
+                    if max_bytes is not None:
+                        expected_total = min(max_bytes, remote_size)
+                    elif expected_total is None:
                         expected_total = remote_size
             elif status == 200:
                 # Server ignored the Range request; restart from zero so the

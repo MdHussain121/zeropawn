@@ -213,3 +213,41 @@ def test_all_catalog_operations_accessible():
             assert root_cmd in registered_subcommands, (
                 f"Operation '{op.id}' ({op.direct_command}) not registered in CLI subparsers!"
             )
+
+
+def test_config_list_renders_max_only_bounds():
+    """NEW-BUG (audit 2026-11-28 w4a-4): `config list` must render the bounds of
+    a field that has max_val but no min_val — it used to fall through to the
+    bare type name, hiding the bound."""
+    import python.cli.commands_config as cc
+    from python.cli.config import ConfigField
+    from python.cli.ui import console
+
+    fake_field = ConfigField(
+        key="match.mcts_sims",
+        alias="sims",
+        type_name="int",
+        default=30,
+        description="probe",
+        applicable_workflows=["match"],
+        cli_flags=["--mcts-sims"],
+        runtime_dest="mcts_sims",
+        min_val=None,
+        max_val=4096,
+    )
+    monkey_registry = {k: v for k, v in cc.CONFIG_REGISTRY.items()}
+    monkey_registry["match.mcts_sims"] = fake_field
+
+    from unittest.mock import patch
+
+    old_width = console.width
+    console.width = 500  # rich has no deleter on width; patch manually
+    try:
+        with patch.object(cc, "CONFIG_REGISTRY", monkey_registry):
+            with console.capture() as cap:
+                rc = cc.run_config_list(argparse.Namespace(domain=None))
+    finally:
+        console.width = old_width
+    assert rc == 0
+    out = " ".join(cap.get().split())
+    assert "<= 4096" in out, f"max-only bound must be rendered, got: {out!r}"

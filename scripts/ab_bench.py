@@ -26,6 +26,11 @@ RUN_COUNTED = 120.0
 CONC = 12
 SEED = 42
 
+# NOTE: no --stop-on-rss-6gb here. bench_selfplay's 6 GB RSS / 2 GB free-RAM
+# safety watchdog is mandatory and unconditional (run_trial, "MANDATORY SAFETY
+# WATCHDOG"), so it cannot be toggled by a CLI flag — the earlier attempt to
+# pass --stop-on-rss-6gb made every ab_bench run die in argparse (audit
+# 2026-11-28 w7 NEW-BUG-1). Every spawned run is still watchdog-protected.
 BASE_ARGS = [
     "--mode",
     "selfplay",
@@ -37,7 +42,6 @@ BASE_ARGS = [
     "1",
     "--concurrency",
     str(CONC),
-    "--stop-on-rss-6gb",
     "--base-seed",
     str(SEED),
 ]

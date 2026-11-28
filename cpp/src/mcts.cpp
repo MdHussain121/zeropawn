@@ -959,7 +959,11 @@ SearchResult MCTS::aggregate(const Node& root, int num_legal, int num_actions) c
         }
     }
 
-    result.best_action = best_act;
+    // Audit 2026-11-28 NB-2: with zero accumulated visits (e.g. a non-positive
+    // simulation budget reaching this point, or an immediate abort) the
+    // max-scan above elects legal_actions[0] with an all-zero distribution —
+    // a misleading non-crash result. Report the "no action" sentinel instead.
+    result.best_action = (total_visits > 0) ? best_act : -1;
     result.root_value = (total_visits > 0) ? (sum_q / static_cast<float>(total_visits)) : 0.0f;
 
     if (total_visits > 0) {

@@ -357,3 +357,33 @@ def test_sa2_masks_replacement_preserving_mtime_still_detected_by_deep_verify(tm
     ok_deep, reasons, _ = verify_receipt(tmp_path, deep=True)
     assert not ok_deep
     assert any("masks.bin" in r for r in reasons)
+
+
+def test_data_clean_tmp_reports_actual_deletions(tmp_path, monkeypatch):
+    """NEW-BUG (audit 2026-11-28 w4a-3): `data clean-tmp` must report the files
+    ACTUALLY deleted and bytes freed, not the pre-deletion count/size —
+    per-file unlink failures used to be swallowed and the summary still
+    claimed everything was cleaned."""
+    import python.cli.commands_data as cd
+    from python.cli.ui import console
+
+    monkeypatch.setattr(cd, "REPO_ROOT", tmp_path)
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    (tmp_dir / "a.pgn").write_bytes(b"x" * 2048)
+    (tmp_dir / "b.bin").write_bytes(b"y" * 1024)
+    undeletable = tmp_dir / "c.epd"
+    undeletable.mkdir()  # unlink() on a directory raises OSError
+
+    with console.capture() as cap:
+        rc = cd.run_data_clean_tmp(argparse.Namespace(yes=True))
+    out = cap.get()
+    assert rc == 0
+    assert "2/3" in out, f"summary must report actual deletions, got: {out!r}"
+    # Rich may soft-wrap the line; normalize whitespace before matching.
+    flat = " ".join(out.split())
+    assert "1 file(s) could not be deleted" in flat
+    assert "Cleaned 3" not in flat, "over-reported deletion count"
+    assert (tmp_dir / "a.pgn").exists() is False
+    assert (tmp_dir / "b.bin").exists() is False
+    assert undeletable.exists()

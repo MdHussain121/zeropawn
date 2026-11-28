@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import List
 import numpy as np
 import torch
 
@@ -32,8 +33,144 @@ from python.model.chess_net import ChessNet
 from python.selfplay.client import DirectInferenceClient
 from python.selfplay.inference_server import InferenceServer
 from python.selfplay.replay_buffer import ReplayBuffer
-from python.selfplay.worker import SelfPlayWorker
+from python.selfplay.worker import SavedPosition, SelfPlayWorker
 from python.train.train_rl import RLTrainer
+
+# Directories searched, in order, for a real human/tactical binary dataset to
+# pre-seed the replay buffer with (same candidates as measure_model_lag).
+SEED_CANDIDATE_DIRS = (
+    Path("data/dataset_training/train"),
+    Path("data/dataset_scaled/train"),
+    Path("data/dataset_training/val"),
+)
+
+
+def _positions_from_binary_dir(data_dir: Path, num_positions: int) -> List[SavedPosition]:
+    """Read real seed positions from a binary dataset directory.
+
+    Mirrors the BinaryChessDataset on-disk contract (float32 planes at
+    PLANES_SHAPE stride, int16 moves, uint8 mover-perspective outcomes with
+    255=masked). Masked-outcome and invalid-move records are SKIPPED rather
+    than relabeled — no fabricated labels.
+    """
+    from python.constants import NUM_ACTIONS, PLANES_SHAPE
+
+    planes_file = data_dir / "planes.bin"
+    stride = int(np.prod(PLANES_SHAPE)) * np.dtype(np.float32).itemsize
+    fsize = planes_file.stat().st_size
+    n_samples = fsize // stride
+    if n_samples == 0 or fsize % stride != 0:
+        print(f"WARNING: {planes_file} size {fsize} is not a multiple of the {stride}-byte "
+              f"{PLANES_SHAPE} float32 record stride; refusing to seed from it.")
+        return []
+
+    planes_m = np.memmap(planes_file, dtype=np.float32, mode="r", shape=(n_samples, *PLANES_SHAPE))
+    moves_file = data_dir / "moves.bin"
+    moves_m = (
+        np.memmap(moves_file, dtype=np.int16, mode="r", shape=(n_samples,))
+        if moves_file.is_file() and moves_file.stat().st_size == n_samples * 2
+        else None
+    )
+    outcomes_file = data_dir / "outcomes.bin"
+    outcomes_m = (
+        np.memmap(outcomes_file, dtype=np.uint8, mode="r", shape=(n_samples,))
+        if outcomes_file.is_file() and outcomes_file.stat().st_size == n_samples
+        else None
+    )
+
+    positions: List[SavedPosition] = []
+    for i in range(min(num_positions, n_samples)):
+        outcome = int(outcomes_m[i]) if outcomes_m is not None else 1
+        if outcome not in (0, 1, 2):  # 255 = masked/unavailable: skip, do not relabel
+            continue
+        move = int(moves_m[i]) if moves_m is not None else -1
+        if not 0 <= move < NUM_ACTIONS:  # no honest policy record -> skip
+            continue
+        visits = np.zeros(NUM_ACTIONS, dtype=np.float32)
+        visits[move] = 1.0
+        positions.append(
+            SavedPosition(
+                planes=np.array(planes_m[i], dtype=np.float32),
+                visits=visits,
+                outcome=outcome,
+                is_full_search=True,
+                model_version=0,
+                game_id=len(positions) + 1,
+            )
+        )
+        if len(positions) >= num_positions:
+            break
+    return positions
+
+
+def _load_seed_positions(num_positions: int) -> "tuple[List[SavedPosition], str]":
+    """Build real seed positions for the pacing benchmark.
+
+    Prefers a real human/tactical binary dataset; when none is present, falls
+    back to synthetic valid initial-position records (the same fallback
+    measure_model_lag.seed_replay_buffer uses). Returns ([], "") when nothing
+    at all can be produced, else (positions, source_label).
+    """
+    from python.constants import NUM_ACTIONS, PLANES_SHAPE
+
+    for cand in SEED_CANDIDATE_DIRS:
+        if cand.is_dir() and (cand / "planes.bin").is_file():
+            positions = _positions_from_binary_dir(cand, num_positions)
+            if positions:
+                return positions, f"real human/tactical dataset records from {cand}"
+
+    try:
+        import zeropawn_cpp
+    except ImportError:
+        return [], ""
+    game = zeropawn_cpp.ChessGame()
+    planes0 = np.array(zeropawn_cpp.encode_state(game), dtype=np.float32)
+    if tuple(np.shape(planes0)) != tuple(PLANES_SHAPE):
+        print(f"WARNING: encode_state returned shape {np.shape(planes0)}, expected "
+              f"{PLANES_SHAPE}; refusing to seed from it.")
+        return [], ""
+    positions: List[SavedPosition] = []
+    for _ in range(num_positions):
+        visits = np.zeros(NUM_ACTIONS, dtype=np.float32)
+        visits[0] = 1.0
+        positions.append(
+            SavedPosition(
+                planes=np.copy(planes0),
+                visits=visits,
+                outcome=1,
+                is_full_search=True,
+                model_version=0,
+                game_id=len(positions) + 1,
+            )
+        )
+    return positions, "synthetic valid initial-position records (no dataset found)"
+
+
+def seed_replay_buffer(buffer: ReplayBuffer, num_positions: int = 50_000) -> None:
+    """Pre-seed the replay buffer with REAL positions via add_positions().
+
+    Audit 2026-11-28 w7 NEW-BUG-2: the previous code printed "Pre-seeding
+    buffer with 50,000 human positions" and then merely assigned
+    ``buffer.size = buffer.total_added = 50000`` without inserting anything —
+    every pacing/throughput number below ran against fabricated state. The
+    buffer's own accounting (size / total_added) is now populated exclusively
+    by inserting validated records.
+    """
+    positions, source = _load_seed_positions(num_positions)
+    if not positions:
+        raise SystemExit(
+            "profile_real_pacing: cannot seed the replay buffer with real positions "
+            "(no human/tactical dataset under data/dataset_training|dataset_scaled and the "
+            "zeropawn_cpp extension is unavailable). Refusing to fabricate buffer state; "
+            "run measure_model_lag.py instead."
+        )
+    chunk = 5_000  # bound peak memory of the stacked flush
+    for i in range(0, len(positions), chunk):
+        buffer.add_positions(positions[i:i + chunk])
+    print(
+        f"Pre-seeded buffer with {len(positions)} {source}: "
+        f"size={buffer.size} total_added={buffer.total_added}"
+    )
 
 
 def run_paced_combined(concurrency: int = 6, duration_sec: float = 60.0):
@@ -88,12 +225,9 @@ def run_paced_combined(concurrency: int = 6, duration_sec: float = 60.0):
         use_bfloat16=True,
     )
 
-    # Pre-seed buffer with 50,000 human positions to simulate having reached min_buffer_fill 50000
-    print("Pre-seeding buffer with 50,000 positions to simulate reaching min_buffer_fill...")
-    dummy_positions = []
-    # Set size to 50,000
-    buffer.size = 50000
-    buffer.total_added = 50000
+    # Pre-seed the buffer with real positions (audit 2026-11-28 w7 NEW-BUG-2:
+    # the buffer's size/total_added are now populated by actual insertions).
+    seed_replay_buffer(buffer, num_positions=50_000)
 
     # Start self-play
     worker.start()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -168,14 +169,36 @@ def run_runs_interrupted(args: argparse.Namespace) -> int:
         console.print("[dim]No runs/ directory found.[/dim]")
         return 0
 
+    # Per-run detection (audit 2026-11-28 w4a NEW-BUG-2): each run dir is judged
+    # by ITS OWN run_summary.json final status (written by Phase4Orchestrator at
+    # shutdown, audit SR-08) — never by the single global
+    # models/checkpoints_rl/phase4_final_checkpoint.pt, whose existence used to
+    # flip every run's verdict at once.
+    COMPLETED_STATUSES = {"SUCCESS", "COMPLETED"}
+
+    def _is_interrupted(d: Path) -> bool:
+        telem = d / "phase4_telemetry.csv"
+        summary_path = d / "run_summary.json"
+        if summary_path.is_file():
+            try:
+                status = str(
+                    json.loads(summary_path.read_text(encoding="utf-8")).get("status", "")
+                ).upper()
+            except (OSError, ValueError):
+                status = ""
+            if status in COMPLETED_STATUSES:
+                return False
+            if status:
+                # INTERRUPTED / CANCELLED / FAILED / SAFETY_STOP / UNKNOWN ...
+                return True
+            # Unreadable summary: fall through to the telemetry heuristic.
+        return telem.is_file()
+
     interrupted = []
     for d in sorted(runs_root.iterdir()):
         if not d.is_dir():
             continue
-        # If has telemetry or buffer but no final checkpoint marker
-        telem = d / "phase4_telemetry.csv"
-        final_ckpt = REPO_ROOT / "models" / "checkpoints_rl" / "phase4_final_checkpoint.pt"
-        if telem.is_file() and not final_ckpt.is_file():
+        if _is_interrupted(d):
             interrupted.append(d)
 
     if not interrupted:

@@ -517,9 +517,18 @@ def register_parser(subparsers) -> None:
 
 
 def main() -> int:
+    # Standalone entry (`python -m python.cli.commands_finetune`, audit
+    # 2026-11-28 w4b NEW-BUG-2): register_parser expects a subparsers action
+    # (it calls subparsers.add_parser("finetune", ...)), so a bare
+    # ArgumentParser crashed with AttributeError before parsing. Provide the
+    # subparsers action it expects.
     parser = argparse.ArgumentParser(prog="finetune")
-    register_parser(parser)
+    subparsers = parser.add_subparsers(dest="command")
+    register_parser(subparsers)
     args = parser.parse_args()
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 1
     return args.func(args)
 
 

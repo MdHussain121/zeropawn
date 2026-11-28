@@ -6,7 +6,6 @@ import argparse
 import json
 import shutil
 from pathlib import Path
-from typing import Optional
 
 from rich import box
 from rich.panel import Panel
@@ -1428,13 +1427,28 @@ def run_data_clean_tmp(args: argparse.Namespace) -> int:
         console.print("[dim]Use --yes to confirm deletion of temporary dataset files.[/dim]")
         return 0
 
+    # Honest accounting (audit 2026-11-28 w4a NEW-BUG-3): deletion failures are
+    # per-file non-fatal, but the summary must report what ACTUALLY got
+    # deleted and freed — not the pre-deletion count and size.
+    deleted = 0
+    freed_mb = 0.0
+    failed = 0
     for f in tmp_files:
         try:
+            size = f.stat().st_size
             f.unlink()
+            deleted += 1
+            freed_mb += size / (1024 * 1024)
         except OSError:
-            pass
+            failed += 1
 
-    console.print(
-        f"[bold green]Cleaned {len(tmp_files)} temporary dataset files ({total_mb:.1f} MB freed).[/bold green]"
-    )
+    if failed == 0:
+        console.print(
+            f"[bold green]Cleaned {deleted} temporary dataset files ({freed_mb:.1f} MB freed).[/bold green]"
+        )
+    else:
+        console.print(
+            f"[bold yellow]Cleaned {deleted}/{len(tmp_files)} temporary dataset files "
+            f"({freed_mb:.1f} MB freed); {failed} file(s) could not be deleted.[/bold yellow]"
+        )
     return 0

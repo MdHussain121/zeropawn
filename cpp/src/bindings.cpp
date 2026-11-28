@@ -14,6 +14,34 @@
 
 namespace py = pybind11;
 
+namespace {
+
+// Shared non-finite rejection for every evaluator adapter path (audit
+// 2026-11-28 NB-3, extending the L-1 remediation beyond RawBatchEvaluator):
+// a NaN prior silently falls through the prior-mask renormalization to the
+// uniform fallback (NaN comparisons are false), and a non-finite value
+// propagates into SearchResult.root_value and Q comparisons — both corrupt
+// search output without any exception. All three paths use these helpers so
+// the error semantics are identical.
+void validate_finite_policy(const char* what, const std::vector<float>& policy) {
+    for (size_t i = 0; i < policy.size(); ++i) {
+        if (!std::isfinite(policy[i])) {
+            throw std::runtime_error(std::string(what) +
+                                     " policy contains a non-finite value (NaN/Inf) at flat index " +
+                                     std::to_string(i));
+        }
+    }
+}
+
+void validate_finite_value(const char* what, float value) {
+    if (!std::isfinite(value)) {
+        throw std::runtime_error(std::string(what) +
+                                 " value contains a non-finite value (NaN/Inf)");
+    }
+}
+
+}  // namespace
+
 py::array_t<float> py_encode_state(const zeropawn::ChessGame& game) {
     py::array_t<float> result({zeropawn::NUM_PLANES, zeropawn::BOARD_SIZE, zeropawn::BOARD_SIZE});
     py::buffer_info buf = result.request();
@@ -202,7 +230,11 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                     }
                 }
                 float val = tuple[1].cast<float>();
-                if (!std::isfinite(val)) throw std::runtime_error("Non-finite value returned by evaluator");
+                // Audit NB-3: this single-evaluator path previously checked only
+                // the value — a NaN policy silently became uniform priors via the
+                // mask fallback. Shared helper validates both.
+                validate_finite_policy("evaluator", policy);
+                validate_finite_value("evaluator", val);
                 return {std::move(policy), val};
             };
 
@@ -251,6 +283,12 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                             }
                         }
                         float val = tuple[1].cast<float>();
+                        // Audit NB-3: the BatchEvaluator path previously checked
+                        // neither policy nor value — a NaN value flowed into
+                        // leaf_val -> backup -> total_values, corrupting Q and
+                        // root_value. Shared helper validates both.
+                        validate_finite_policy("batch_evaluator element", policy);
+                        validate_finite_value("batch_evaluator element", val);
                         out.emplace_back(std::move(policy), val);
                     }
                     return out;
@@ -275,6 +313,14 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
            "leaf is evaluated individually (no batching benefit); pass batch_evaluator for\n"
            "batched inference or use search_batched.")
         .def("search_batched", [](zeropawn::MCTS& mcts, const zeropawn::Game& game, int num_simulations, py::object arg3, py::object arg4, py::object abort_fn_obj = py::none()) {
+            // Validation parity with search() (audit 2026-11-28 NB-2): a
+            // non-positive simulation budget used to slip through to
+            // MCTS::search_batched, whose aggregate() elected the first legal
+            // action with an all-zero visit distribution — misleading
+            // non-crash output.
+            if (num_simulations <= 0) {
+                throw std::invalid_argument("simulations must be positive");
+            }
             // Legacy search_batched builds a fresh root per call and never
             // touches the retained tree, so a reuse_tree config would be a
             // silent no-op here (audit M-2). Refuse the unsupported
@@ -404,25 +450,16 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                     std::vector<float> values(static_cast<size_t>(n), 0.0f);
                     std::memcpy(values.data(), info_vals.ptr, values.size() * sizeof(float));
 
-                    // Numeric validity (audit L-1): a NaN prior vector silently
+                    // Numeric validity (audit L-1, NB-3): a NaN prior vector silently
                     // falls through the prior-mask renormalization to the uniform
                     // fallback (NaN comparisons are false), and an Inf value
                     // propagates into SearchResult.root_value — both corrupt
                     // search output without any exception.  Reject non-finite
-                    // evaluator output explicitly.
-                    for (size_t i = 0; i < policy.size(); ++i) {
-                        if (!std::isfinite(policy[i])) {
-                            throw std::runtime_error(
-                                "batch_evaluator policy contains a non-finite value "
-                                "(NaN/Inf) at flat index " + std::to_string(i));
-                        }
-                    }
+                    // evaluator output explicitly via the shared helper used by
+                    // all three adapter paths.
+                    validate_finite_policy("batch_evaluator", policy);
                     for (size_t i = 0; i < values.size(); ++i) {
-                        if (!std::isfinite(values[i])) {
-                            throw std::runtime_error(
-                                "batch_evaluator values contain a non-finite value "
-                                "(NaN/Inf) at index " + std::to_string(i));
-                        }
+                        validate_finite_value("batch_evaluator", values[i]);
                     }
 
                     return {std::move(policy), std::move(values)};

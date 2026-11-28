@@ -1003,8 +1003,11 @@ def train_supervised(
     print("=" * 80)
     print(f"Dataset Train Path             : {train_dir}")
     print(f"Dataset Val Path               : {val_dir}")
+    # Audit 2026-11-28 R-2: the parameter count is printed from the real model
+    # right after construction (below); the old hardcoded count here described
+    # a v1 model — the v2 12x128 SE-ResNet has 4,393,289 parameters.
     print(
-        f"Model Architecture             : {num_blocks} ResBlocks, {num_filters} Filters (8.63M parameters)"
+        f"Model Architecture             : {num_blocks} ResBlocks, {num_filters} Filters"
     )
     print(f"Effective Optimizer Batch Size : {effective_batch_size} samples")
     print(f"Physical Micro-Batch Size      : {micro_bs} samples")
@@ -1150,6 +1153,8 @@ def train_supervised(
         num_actions=NUM_ACTIONS,
     )
     model = model.to(device=device, memory_format=torch.channels_last)
+    # Audit 2026-11-28 R-2: report the REAL parameter count from the model.
+    print(f"Model Parameters               : {sum(p.numel() for p in model.parameters()):,}")
     # Modern PyTorch optimizations (Finding #8): compile, fused AdamW, cuDNN benchmark, TF32
     # torch.compile disabled for Triton compatibility
     # if device.type == "cuda" and hasattr(torch, "compile"):

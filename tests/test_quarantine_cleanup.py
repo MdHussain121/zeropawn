@@ -180,3 +180,28 @@ def test_purge_safety_gate(mock_repo: Path, monkeypatch):
     purge_res = mgr.purge_archive(archive_name, authorized=True)
     assert purge_res["purged_archive"] == archive_name
     assert not archive_dir.exists(), "Archive must be physically deleted after authorized purge"
+
+
+def test_execute_quarantine_uses_os_level_lock(mock_repo: Path, monkeypatch):
+    """NEW-BUG (audit 2026-11-28 w5 NB-2): execute_quarantine must hold the
+    repo's artifact_lock primitive (OS-enforced, released by the OS on death),
+    not the old check-mtime-then-write .cleanup.lock that two concurrent
+    processes could both pass. A concurrent artifact_lock holder must be
+    refused, and the finally block must not unlink a foreign lock."""
+    from python.common.artifacts import artifact_lock
+
+    mgr = QuarantineManager(repo_root=mock_repo)
+    monkeypatch.setattr(mgr, "verify_baseline_checkpoint", lambda: (True, "54d46282mockhash"))
+    manifest = mgr.generate_dry_run_manifest()
+
+    with artifact_lock(mgr.lock_file, owner="test-holder"):
+        with pytest.raises(RuntimeError, match="currently running"):
+            mgr.execute_quarantine(manifest, approved_by_user=True)
+
+    # The holder's context exit released the OS lock; the refused execution
+    # must not have corrupted or stolen the lock state, so execution now
+    # succeeds. (The .lock FILE may legitimately remain on disk —
+    # artifact_lock holds the OS-level lock, not the file's existence.)
+    result = mgr.execute_quarantine(manifest, approved_by_user=True)
+    assert "archive_dir" in result
+    assert result["status"] in ("completed", "partial")

@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import shutil
-import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -707,112 +706,108 @@ class QuarantineManager:
 
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
 
-        # Acquire lock
-        if self.lock_file.exists():
-            try:
-                # Check stale lock (> 1 hour old)
-                mtime = self.lock_file.stat().st_mtime
-                if time.time() - mtime < 3600:
-                    raise RuntimeError(
-                        "Another cleanup or quarantine operation is currently running (lock present)."
-                    )
-            except OSError:
-                pass
+        # Exclusive cross-process lock (audit 2026-11-28 w5 NB-2): the old
+        # check-mtime-then-write .cleanup.lock had no OS-level mutual exclusion
+        # — two concurrent processes could both pass the 1-hour staleness check
+        # and run destructive moves concurrently, and the finally block
+        # unconditionally unlinked a lock file this process might not own
+        # (removing another process's lock mid-run in the race case). Use the
+        # repo's own artifact_lock primitive instead: OS-enforced exclusion
+        # that is released by the OS even if the process dies, so no
+        # stale-lock takeover heuristic is needed. Documented semantic change:
+        # a lock left behind by a dead process no longer blocks for an hour,
+        # because the OS has already released it; brief contention raises
+        # ArtifactLockError immediately (timeout=0) — two concurrent
+        # quarantines on one repo are a configuration error that must be loud.
+        from python.common.artifacts import ArtifactLockError, artifact_lock
 
         try:
-            with open(self.lock_file, "w") as f:
-                f.write(f"pid={os.getpid()}\nstart={datetime.now().isoformat()}\n")
-        except OSError as e:
-            raise RuntimeError(f"Could not acquire quarantine lock: {e}")
+            with artifact_lock(self.lock_file, owner="execute_quarantine"):
+                timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                archive_name = f"archive_{timestamp_str}"
+                archive_dir = self.quarantine_dir / archive_name
+                archive_dir.mkdir(parents=True, exist_ok=True)
 
-        timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        archive_name = f"archive_{timestamp_str}"
-        archive_dir = self.quarantine_dir / archive_name
-        archive_dir.mkdir(parents=True, exist_ok=True)
+                ops_log: List[str] = []
+                moved_records: List[Tuple[Path, Path]] = []
+                total_moved_bytes = 0
+                failed_count = 0
 
-        ops_log: List[str] = []
-        moved_records: List[Tuple[Path, Path]] = []
-        total_moved_bytes = 0
-        failed_count = 0
-
-        try:
-            for item_dict in manifest.items:
-                rel_path = item_dict["original_rel_path"]
-                src = (self.repo_root / rel_path).resolve()
-
-                # Safety: check protected again
-                prot, prot_reason = self.is_protected(src)
-                if prot:
-                    ops_log.append(f"[SKIPPED_PROTECTED] {rel_path} ({prot_reason})")
-                    continue
-
-                if not src.is_file():
-                    ops_log.append(f"[SKIPPED_NOT_FOUND] {rel_path}")
-                    continue
-
-                if self.is_file_locked_or_in_use(src):
-                    ops_log.append(f"[SKIPPED_LOCKED] {rel_path}")
-                    failed_count += 1
-                    continue
-
-                dest = (archive_dir / rel_path).resolve()
-                dest.parent.mkdir(parents=True, exist_ok=True)
-
-                sz = src.stat().st_size
-                # Atomic move on same filesystem
                 try:
-                    os.replace(src, dest)
-                    moved_records.append((src, dest))
-                    total_moved_bytes += sz
-                    ops_log.append(
-                        f"[MOVED] {rel_path} -> {dest.relative_to(self.quarantine_dir).as_posix()} ({sz} B)"
-                    )
-                except OSError as e:
-                    logger.warning("Move failed for %s -> %s: %s", src, dest, e)
-                    ops_log.append(f"[FAILED] {rel_path} -> {e}")
-                    failed_count += 1
+                    for item_dict in manifest.items:
+                        rel_path = item_dict["original_rel_path"]
+                        src = (self.repo_root / rel_path).resolve()
 
-            # Save manifest and operation log inside the archive directory
-            manifest.execution_status = "completed" if failed_count == 0 else "partial"
-            manifest.executed_at = datetime.now().isoformat()
-            manifest.active_bytes_freed = total_moved_bytes
-            manifest.quarantine_bytes_stored = total_moved_bytes
-            manifest.disk_space_reclaimed_bytes = 0  # Same filesystem atomic move
+                        # Safety: check protected again
+                        prot, prot_reason = self.is_protected(src)
+                        if prot:
+                            ops_log.append(f"[SKIPPED_PROTECTED] {rel_path} ({prot_reason})")
+                            continue
 
-            with open(archive_dir / "manifest.json", "w", encoding="utf-8") as f:
-                json.dump(asdict(manifest), f, indent=2)
+                        if not src.is_file():
+                            ops_log.append(f"[SKIPPED_NOT_FOUND] {rel_path}")
+                            continue
 
-            with open(archive_dir / "operations.log", "w", encoding="utf-8") as f:
-                f.write("\n".join(ops_log) + "\n")
+                        if self.is_file_locked_or_in_use(src):
+                            ops_log.append(f"[SKIPPED_LOCKED] {rel_path}")
+                            failed_count += 1
+                            continue
 
-            return {
-                "archive_dir": str(archive_dir),
-                "archive_name": archive_name,
-                "moved_files": len(moved_records),
-                "failed_files": failed_count,
-                "active_bytes_freed": total_moved_bytes,
-                "quarantine_bytes_stored": total_moved_bytes,
-                "disk_space_reclaimed_bytes": 0,
-                "status": manifest.execution_status,
-            }
+                        dest = (archive_dir / rel_path).resolve()
+                        dest.parent.mkdir(parents=True, exist_ok=True)
 
-        except Exception as e:
-            logger.exception("Critical error during quarantine; initiating rollback: %s", e)
-            # Rollback all moved records
-            for orig_src, moved_dest in reversed(moved_records):
-                try:
-                    orig_src.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(moved_dest, orig_src)
-                except Exception as rollback_err:
-                    logger.error("Rollback failed for %s: %s", orig_src, rollback_err)
-            raise RuntimeError(f"Quarantine aborted and rolled back due to error: {e}")
+                        sz = src.stat().st_size
+                        # Atomic move on same filesystem
+                        try:
+                            os.replace(src, dest)
+                            moved_records.append((src, dest))
+                            total_moved_bytes += sz
+                            ops_log.append(
+                                f"[MOVED] {rel_path} -> {dest.relative_to(self.quarantine_dir).as_posix()} ({sz} B)"
+                            )
+                        except OSError as e:
+                            logger.warning("Move failed for %s -> %s: %s", src, dest, e)
+                            ops_log.append(f"[FAILED] {rel_path} -> {e}")
+                            failed_count += 1
 
-        finally:
-            if self.lock_file.exists():
-                try:
-                    self.lock_file.unlink()
-                except OSError:
-                    pass
+                    # Save manifest and operation log inside the archive directory
+                    manifest.execution_status = "completed" if failed_count == 0 else "partial"
+                    manifest.executed_at = datetime.now().isoformat()
+                    manifest.active_bytes_freed = total_moved_bytes
+                    manifest.quarantine_bytes_stored = total_moved_bytes
+                    manifest.disk_space_reclaimed_bytes = 0  # Same filesystem atomic move
+
+                    with open(archive_dir / "manifest.json", "w", encoding="utf-8") as f:
+                        json.dump(asdict(manifest), f, indent=2)
+
+                    with open(archive_dir / "operations.log", "w", encoding="utf-8") as f:
+                        f.write("\n".join(ops_log) + "\n")
+
+                    return {
+                        "archive_dir": str(archive_dir),
+                        "archive_name": archive_name,
+                        "moved_files": len(moved_records),
+                        "failed_files": failed_count,
+                        "active_bytes_freed": total_moved_bytes,
+                        "quarantine_bytes_stored": total_moved_bytes,
+                        "disk_space_reclaimed_bytes": 0,
+                        "status": manifest.execution_status,
+                    }
+
+                except Exception as e:
+                    logger.exception("Critical error during quarantine; initiating rollback: %s", e)
+                    # Rollback all moved records
+                    for orig_src, moved_dest in reversed(moved_records):
+                        try:
+                            orig_src.parent.mkdir(parents=True, exist_ok=True)
+                            os.replace(moved_dest, orig_src)
+                        except Exception as rollback_err:
+                            logger.error("Rollback failed for %s: %s", orig_src, rollback_err)
+                    raise RuntimeError(f"Quarantine aborted and rolled back due to error: {e}")
+        except ArtifactLockError:
+            raise RuntimeError(
+                "Another cleanup or quarantine operation is currently running (lock present)."
+            )
 
     def list_archives(self) -> List[Dict[str, Any]]:
         """List all existing quarantine archives with file counts and byte sizes."""

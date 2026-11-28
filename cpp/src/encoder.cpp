@@ -1,6 +1,7 @@
 #include "zeropawn/encoder.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cstring>
 #include <utility>
 
@@ -101,6 +102,19 @@ int move_to_index(const ChessGame& game, const std::string& uci) {
     int to_file = uci[2] - 'a';
     int to_rank = uci[3] - '1';
     char promo = (uci.length() > 4) ? uci[4] : '\0';
+
+    // Audit 2026-11-28 NB-1: a 5th char outside [qrbn] (case-insensitive) is
+    // an undecodable move. It previously fell into the queen-ray branch where
+    // a promotion-shaped delta (dy=1, dx=0) silently resolved to the queen
+    // plane — e.g. "e7e8k" produced the e7e8q index. Reject with the
+    // documented -1 undecodable sentinel (REM-01 contract; see
+    // Connect4::string_to_action in connect4.cpp).
+    if (promo != '\0') {
+        char p = static_cast<char>(std::tolower(static_cast<unsigned char>(promo)));
+        if (p != 'q' && p != 'r' && p != 'b' && p != 'n') {
+            return -1;
+        }
+    }
 
     int from_r = white_to_move ? from_rank : (7 - from_rank);
     int from_c = from_file;

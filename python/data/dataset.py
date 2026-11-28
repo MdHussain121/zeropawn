@@ -885,6 +885,50 @@ class GpuResidentDataLoader:
         # OUTCOME_UNAVAILABLE (255) rows in memory, and rows that carry valid
         # W/D/L labels keep them.
 
+        # Audit 2026-11-28 NEW-BUG-3 (w3) / loader duality: this GPU loader
+        # does NOT stream dtz_targets.bin, so a dataset loaded through the
+        # production GPU default path never carries the `dtz_target` batch key
+        # that BinaryChessDataset.__getitem__ emits for the same shard. There
+        # is currently no DTZ loss consumer in any training path, so the
+        # practical effect is batch-key parity rather than silent label loss —
+        # but the gap must be LOUD, not silent. Full stream wiring is deferred
+        # to the GPU-loader Split/Redesign (it touches every storage tier's
+        # staging buffers and VRAM budget for a stream no loss consumes yet).
+        dtz_path = self.data_dir / "dtz_targets.bin"
+        if dtz_path.exists() and self.num_samples > 0:
+            _dtz_mm = np.memmap(
+                dtz_path, dtype=np.float32, mode="r", shape=(self.num_samples,)
+            )
+            try:
+                # Same SY-04 guard shape as BinaryChessDataset: a legacy
+                # all-NaN stream carries no DTZ information and would have
+                # been ignored on the disk-backed path too.
+                _check_len = min(1024, self.num_samples)
+                _all_nan = bool(np.isnan(_dtz_mm[:_check_len]).all()) and bool(
+                    np.isnan(_dtz_mm).all()
+                )
+            finally:
+                try:
+                    _dtz_mm._mmap.close()  # type: ignore[attr-defined]
+                except (AttributeError, ValueError, OSError):
+                    logger.debug("dtz probe memmap close failed", exc_info=True)
+            if _all_nan:
+                logger.debug(
+                    "dtz_targets.bin in %s is all-NaN (SY-04); nothing to warn about",
+                    self.data_dir,
+                )
+            else:
+                logger.warning(
+                    "DATASET LOADER PARITY GAP: %s contains a valid dtz_targets.bin "
+                    "(%d samples), but GpuResidentDataLoader does not stream DTZ "
+                    "targets — batches from this loader carry no 'dtz_target' key "
+                    "(BinaryChessDataset would emit one). No training-path loss "
+                    "currently consumes DTZ supervision, so training output is "
+                    "unaffected; see audit 2026-11-28 w3 NEW-BUG-3.",
+                    self.data_dir,
+                    self.num_samples,
+                )
+
         # Load a separate tactics dataset and concatenate it with the master
         # rows when tactics_dir is set (the --tactics-dir flag must never be
         # silently ignored). Planes and masks — the two multi-gigabyte arrays

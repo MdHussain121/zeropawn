@@ -62,3 +62,38 @@ def test_download_file_partial(tmp_path):
 
     assert dest.exists()
     assert dest.read_bytes() == mock_data
+
+
+def test_download_file_resume_respects_max_bytes_cap(tmp_path):
+    """NEW-BUG (audit 2026-11-28 w3-2): a resumed (HTTP 206) download must keep
+    the --max-bytes cap (expected_total = min(max_bytes, remote_size)) instead
+    of silently replacing the cap with the full remote size."""
+    dest = tmp_path / "test_resume.bin"
+    part = Path(str(dest) + ".part")
+    part.write_bytes(b"A" * 400)
+
+    full_size = 1000
+    cap = 600
+
+    mock_resp = MagicMock()
+    mock_resp.__enter__.return_value = mock_resp
+    mock_resp.status = 206
+    headers = {"Content-Range": f"bytes 400-{full_size - 1}/{full_size}"}
+    mock_resp.headers.get.side_effect = lambda k, default=None: headers.get(k, default)
+    mock_resp.read.side_effect = [b"B" * (cap - 400)]
+
+    with patch("python.data.download.get_remote_file_size", return_value=full_size):
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            download_file(
+                url="https://fake.url/test.bin",
+                destination=dest,
+                max_bytes=cap,
+                allow_over_30gb=False,
+            )
+
+    assert dest.exists()
+    body = dest.read_bytes()
+    assert body == b"A" * 400 + b"B" * 200, (
+        "resumed capped download must stop at the cap, not run to the full remote size"
+    )
+    assert dest.stat().st_size == cap

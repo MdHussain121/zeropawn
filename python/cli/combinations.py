@@ -510,13 +510,20 @@ class CombinationEngine:
             ]
 
         if cmd_path == "match":
+            # Mode tables reference only arg names that exist in the current
+            # parsers (audit 2026-11-28 w4a B5 / NEW-BUG-5: the previous tables
+            # filtered on dead names like engine_color for the run mode, so
+            # dimensions silently degraded). Names like engine_color / delay /
+            # human_color genuinely live on the `match live` / `match human`
+            # leaf parsers; when this table is applied to the parent node those
+            # dims intersect to empty and degrade honestly instead of lying.
             return [
                 (
                     "run",
                     [
                         a
                         for a in command_args
-                        if a.name in ("elo", "mcts_sims", "engine_color", "games", "checkpoint")
+                        if a.name in ("elo", "mcts_sims", "games", "checkpoint")
                     ],
                 ),
                 (
@@ -538,13 +545,19 @@ class CombinationEngine:
             ]
 
         if cmd_path == "puzzles":
+            # Real arg names from the current puzzles parsers (audit
+            # 2026-11-28 w4a B5: `csv` / `n` / `threads` / `puzzle_id` no longer
+            # exist — puzzles_file is the positional, limit/start_index the
+            # count controls). Each table only names args that exist on the
+            # corresponding leaf parser.
             return [
                 (
                     "eval",
                     [
                         a
                         for a in command_args
-                        if a.name in ("csv", "n", "mcts_sims", "checkpoint", "threads")
+                        if a.name
+                        in ("puzzles_file", "limit", "mcts_sims", "checkpoint", "baseline")
                     ],
                 ),
                 (
@@ -552,7 +565,7 @@ class CombinationEngine:
                     [
                         a
                         for a in command_args
-                        if a.name in ("csv", "puzzle_id", "human_guess", "checkpoint")
+                        if a.name in ("puzzles_file", "start_index", "human_guess", "checkpoint")
                     ],
                 ),
                 (
@@ -560,7 +573,7 @@ class CombinationEngine:
                     [
                         a
                         for a in command_args
-                        if a.name in ("csv", "epochs", "batch_size", "lr", "checkpoint")
+                        if a.name in ("puzzles_file", "epochs", "batch_size", "lr", "checkpoint")
                     ],
                 ),
             ]

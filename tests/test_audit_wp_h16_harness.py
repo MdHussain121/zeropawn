@@ -71,6 +71,68 @@ def test_zc150_profile_real_pacing_cuda_synchronize():
     assert "torch.cuda.synchronize()" in src
 
 
+def test_profile_real_pacing_no_fabricated_buffer_state():
+    """NEW-BUG (audit 2026-11-28 w7-2): run_paced_combined must never assign
+    buffer.size / buffer.total_added directly; pre-seeding must go through
+    seed_replay_buffer -> ReplayBuffer.add_positions with real records.
+    """
+    src = inspect.getsource(prp.run_paced_combined)
+    assert "dummy_positions" not in src
+    assert "buffer.size = " not in src
+    assert "buffer.total_added = " not in src
+    assert "seed_replay_buffer(" in src
+
+
+def test_profile_real_pacing_seed_replay_buffer_inserts_real_records():
+    """NEW-BUG (audit 2026-11-28 w7-2): seed_replay_buffer populates the buffer
+    exclusively by inserting validated records via add_positions.
+    """
+    inserted = []
+
+    class _StubBuffer:
+        size = 0
+        total_added = 0
+
+        def add_positions(self, positions):
+            inserted.extend(positions)
+            self.size = len(inserted)
+            self.total_added = len(inserted)
+
+    buf = _StubBuffer()
+    missing_dir = Path(__file__).resolve().parent / "definitely_missing_seed_dir"
+    with patch.object(prp, "SEED_CANDIDATE_DIRS", (missing_dir,)):
+        prp.seed_replay_buffer(buf, num_positions=7)  # falls back to synthetic records
+    assert len(inserted) == 7
+    assert buf.size == 7
+    assert buf.total_added == 7
+    from python.constants import NUM_ACTIONS, PLANES_SHAPE
+
+    for p in inserted:
+        assert tuple(np.shape(p.planes)) == tuple(PLANES_SHAPE)
+        assert np.shape(p.visits) == (NUM_ACTIONS,)
+        assert abs(float(p.visits.sum()) - 1.0) < 1e-6  # normalized policy
+        assert p.outcome in (0, 1, 2)
+        assert p.game_id > 0
+
+
+def test_profile_real_pacing_seed_replay_buffer_fails_loud_without_any_source(tmp_path):
+    """NEW-BUG (audit 2026-11-28 w7-2): with no dataset and no extension the
+    seeder must refuse loudly instead of fabricating buffer state.
+    """
+
+    class _StubBuffer:
+        size = 0
+        total_added = 0
+
+        def add_positions(self, positions):  # pragma: no cover - must not run
+            raise AssertionError("no positions may be inserted without a source")
+
+    with patch.object(prp, "SEED_CANDIDATE_DIRS", (tmp_path,)):
+        with patch.dict(sys.modules, {"zeropawn_cpp": None}):
+            with pytest.raises(SystemExit, match="Refusing to fabricate buffer state"):
+                prp.seed_replay_buffer(_StubBuffer(), num_positions=5)
+
+
 def test_zc151_profile_trace_thread_aware():
     """ZC-151: ThreadAwareProfiler in profile_trace instruments worker threads."""
     prof = pt.ThreadAwareProfiler()
@@ -105,7 +167,43 @@ def test_zc153_ab_bench_no_unsupported_flush_slack():
         assert "flush-slack" not in b_args
 
 
+def test_ab_bench_spawned_flags_parse_in_bench_selfplay():
+    """NEW-BUG (audit 2026-11-28 w7-1): every flag ab_bench spawns
+    bench_selfplay.py with (BASE_ARGS plus each CHANGES arm) must be accepted
+    by bench_selfplay.parse_args. ab_bench used to pass --stop-on-rss-6gb,
+    which parse_args never defined, so every spawned run exited 2 in argparse.
+    """
+    flag_sets = [{}]
+    for _name, a_args, b_args in ab.CHANGES:
+        flag_sets.append(a_args)
+        flag_sets.append(b_args)
+    for extra in flag_sets:
+        assert "--stop-on-rss" not in str(extra)  # watchdog is mandatory/unconditional
+        argv = ["bench_selfplay.py", *ab.BASE_ARGS, "--output-dir", "runs/ab_guard"]
+        for k, v in extra.items():
+            argv += [f"--{k}", v]
+        with patch.object(sys, "argv", argv):
+            args = bsp.parse_args()  # SystemExit(2) on any unsupported flag
+        assert args.mode == "selfplay"
+        assert args.concurrency == ab.CONC
+        assert args.base_seed == ab.SEED
+
+
 def test_zc154_cpu_fallback_loads_model_weights():
     """ZC-154: benchmark_cpu_fallback loads state dict from evaluated model."""
     src = inspect.getsource(bcs.benchmark_cpu_fallback)
     assert "cpu_model.load_state_dict(model.state_dict())" in src
+
+
+def test_verify_guardrails_illegal_move_count_is_derived():
+    """NEW-BUG (audit 2026-11-28 w7-6): the "Illegal moves encountered" report
+    must be derived from an actual counter of slot failures, not fixed text,
+    and the pass banner must be conditional on a zero count."""
+    from scripts import verify_guardrails as vg
+
+    src = inspect.getsource(vg.verify_selfplay_invariants)
+    assert 'print(f"Illegal moves encountered:    0")' not in src
+    assert "slot_errors" in src, "slot failures must be recorded"
+    assert "illegal_count = len(slot_errors)" in src
+    assert "GUARDRAIL 3 SMOKE CHECK FAILED" in src, "failures must fail the guardrail"
+    assert "raise SystemExit(1)" in src

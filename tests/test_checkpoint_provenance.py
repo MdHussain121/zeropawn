@@ -162,6 +162,29 @@ def test_allow_unverified_override_is_explicit(tmp_path):
     assert record["sha256"] == compute_sha256(ckpt)
 
 
+def test_allow_unverified_override_works_without_registry_file(tmp_path):
+    """NEW-BUG (audit 2026-11-28 R-1): the documented operator override must
+    work when docs/checkpoint_registry.json does not exist at all. The old
+    code nested the override block inside `if registry:`, so with no registry
+    on disk and allow_unverified=True the call fell through to a misleading
+    "registered with status None" error."""
+    ckpt = _write_full_trainer_state(tmp_path / "orphan.pt", step=7)
+    assert not (tmp_path / "docs").exists(), "precondition: no registry file anywhere"
+    record = validate_warm_start(ckpt, repo_root=tmp_path, allow_unverified=True)
+    assert record["status"] == "unverified-override"
+    assert record["path"] == str(ckpt)
+    assert record["step"] == 7
+
+
+def test_no_registry_and_no_override_reports_missing_registry(tmp_path):
+    """Without a registry and without the override, refusal must name the real
+    reason (no registry entry), not a bogus 'status None' claim."""
+    ckpt = _write_full_trainer_state(tmp_path / "orphan2.pt")
+    assert not (tmp_path / "docs").exists()
+    with pytest.raises(WarmStartValidationError, match="not in the checkpoint registry"):
+        validate_warm_start(ckpt, repo_root=tmp_path)
+
+
 def test_inference_server_init_fails_closed_on_invalid_checkpoint(tmp_path):
     """No silent random-init fallback: a bad checkpoint must stop construction."""
     bad = tmp_path / "corrupt.pt"

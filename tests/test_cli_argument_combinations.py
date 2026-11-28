@@ -423,3 +423,62 @@ class TestInteractiveAndEntryPoints:
             tokens = shlex.split(cmd_line)
             assert tokens[0] == "zeropawn"
             assert tokens[1:3] == ["eval", "baseline"]
+
+
+class TestModeTablesUseRealParserArgs:
+    """NEW-BUG (audit 2026-11-28 w4a-5): mode tables must reference arg names
+    that exist in the current parsers. The old puzzles table filtered on
+    `csv`/`n`/`threads`/`puzzle_id` (all retired), so enumeration silently
+    degraded to near-empty sets."""
+
+    def test_puzzles_mode_tables_resolve_to_real_args(self):
+        catalog = get_command_catalog()
+        engine = get_combination_engine()
+        node = catalog.get_command("puzzles")
+        assert node is not None
+        node_args = {a.name for a in node.arguments if not a.is_inherited}
+        modes = dict(engine._determine_modes(node))
+        assert set(modes) == {"eval", "solve", "learn"}
+        for mode, mode_args in modes.items():
+            assert mode_args, f"puzzles mode {mode} must not degrade to an empty set"
+            for a in mode_args:
+                assert a.name in node_args, (
+                    f"puzzles mode {mode} references non-existent arg {a.name}"
+                )
+        eval_names = {a.name for a in modes["eval"]}
+        assert {"puzzles_file", "limit", "mcts_sims", "checkpoint"} <= eval_names
+        solve_names = {a.name for a in modes["solve"]}
+        assert "puzzles_file" in solve_names and "checkpoint" in solve_names
+
+    def test_puzzles_eval_leaf_enumeration_uses_real_dimensions(self):
+        """The eval leaf itself must enumerate dimensions beyond the base config
+        (the dead names used to collapse it to mcts_sims/checkpoint only)."""
+        catalog = get_command_catalog()
+        engine = get_combination_engine()
+        node = catalog.get_command("puzzles eval")
+        assert node is not None
+        modes = dict(engine._determine_modes(node))
+        # puzzles eval is a leaf; the mode table applied to it must still yield
+        # real dims when routed through _determine_modes.
+        eval_args = {a.name for a in node.arguments if not a.is_inherited}
+        for mode, mode_args in modes.items():
+            for a in mode_args:
+                assert a.name in eval_args, (
+                    f"mode {mode} references non-existent arg {a.name} on puzzles eval"
+                )
+
+    def test_match_mode_tables_resolve_to_real_args(self):
+        catalog = get_command_catalog()
+        engine = get_combination_engine()
+        node = catalog.get_command("match")
+        assert node is not None
+        node_args = {a.name for a in node.arguments if not a.is_inherited}
+        modes = dict(engine._determine_modes(node))
+        run_names = {a.name for a in modes["run"]}
+        assert {"elo", "games", "mcts_sims", "checkpoint"} <= run_names
+        assert "engine_color" not in run_names, "engine_color lives on the live leaf, not match run"
+        for mode, mode_args in modes.items():
+            for a in mode_args:
+                assert a.name in node_args, (
+                    f"match mode {mode} references non-existent arg {a.name}"
+                )

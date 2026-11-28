@@ -420,7 +420,6 @@ class OpeningCorpus:
                     ev.stockfish_evaluated = True
                     ev.stockfish_cp = other_ev.stockfish_cp
                     ev.stockfish_mate = other_ev.stockfish_mate
-                    ev.stockfish_depth = other_ev.stockfish_depth
                     ev.stockfish_sound = other_ev.stockfish_sound
 
 

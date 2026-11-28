@@ -299,3 +299,108 @@ def test_zc_276_frequency_accumulates_via_sum():
     assert "coll_B" in ev_merged.sources
     assert "coll_C" in ev_merged.sources
     assert len(ev_merged.distinct_game_ids) == 3
+
+
+# =====================================================================
+# NEW-BUG-1 (audit 2026-11-28 w3): merge_corpus must not read undeclared
+# MoveEvidence.stockfish_depth — merging a corpus with a Stockfish-evaluated
+# move used to raise AttributeError.
+# =====================================================================
+def test_merge_corpus_stockfish_evaluated_move_merges_without_undeclared_depth():
+    """Merging a corpus containing a Stockfish-evaluated move copies eval fields."""
+    board = chess.Board()
+    move = chess.Move.from_uci("e2e4")
+
+    source = OpeningCorpus()
+    source.add_position_move(board, move, game_id="game_sf", source="sf_coll", count=1)
+    ev = source.positions[canonical_position_key(board)].moves["e2e4"]
+    ev.stockfish_evaluated = True
+    ev.stockfish_cp = 42.0
+    ev.stockfish_mate = None
+    ev.stockfish_sound = True
+
+    target = OpeningCorpus()
+    target.merge_corpus(source)  # raised AttributeError before the fix
+    merged = target.positions[canonical_position_key(board)].moves["e2e4"]
+    assert merged.stockfish_evaluated is True
+    assert merged.stockfish_cp == 42.0
+    assert merged.stockfish_sound is True
+    # The undeclared attribute must not be planted on the merged evidence.
+    assert not hasattr(merged, "stockfish_depth")
+    # Serialization consistency: to_dict never exposes a depth field.
+    assert "stockfish_depth" not in merged.to_dict()
+
+
+# =====================================================================
+# NEW-BUG-3 (audit 2026-11-28 w3): GpuResidentDataLoader must warn loudly
+# when a dataset carries a valid dtz_targets.bin it will not stream.
+# =====================================================================
+def test_gpu_loader_warns_on_valid_dtz_stream(tmp_path: Path, caplog):
+    """A dataset with a valid (non-all-NaN) dtz_targets.bin loaded through the
+    GPU loader must produce a LOUD parity-gap warning, not silence."""
+    import logging
+
+    num_samples = 10
+    data_dir = tmp_path / "dataset"
+    data_dir.mkdir()
+    meta = {
+        "num_samples": num_samples,
+        "planes_shape": list(PLANES_SHAPE),
+        "split": "train",
+        "kind": "games_wdl",
+        "schema_version": SCHEMA_VERSION,
+    }
+    with open(data_dir / "metadata.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+
+    plane_stride = NUM_PLANES * 8 * 8 * 4
+    (data_dir / "planes.bin").write_bytes(b"\x00" * (num_samples * plane_stride))
+    (data_dir / "moves.bin").write_bytes(b"\x00" * (num_samples * 2))
+    (data_dir / "plies.bin").write_bytes(b"\x00" * (num_samples * 2))
+    (data_dir / "outcomes.bin").write_bytes(b"\x00" * num_samples)
+    (data_dir / "value_targets.bin").write_bytes(b"\x00" * (num_samples * 3 * 4))
+
+    # Valid dtz stream: float32 with real (non-NaN) values.
+    dtz = np.arange(num_samples, dtype=np.float32)
+    dtz.tofile(data_dir / "dtz_targets.bin")
+
+    with caplog.at_level(logging.WARNING, logger="python.data.dataset"):
+        GpuResidentDataLoader(data_dir=data_dir, device="cpu")
+    assert any("dtz" in r.message.lower() and "parity" in r.message.lower() for r in caplog.records), (
+        "GPU loader must warn loudly when it will not stream a valid dtz_targets.bin"
+    )
+
+
+def test_gpu_loader_quiet_on_legacy_all_nan_dtz(tmp_path: Path, caplog):
+    """A legacy all-NaN dtz_targets.bin (SY-04) carries no DTZ information —
+    the loader must NOT emit the parity warning for it (BinaryChessDataset
+    would ignore it too)."""
+    import logging
+
+    num_samples = 10
+    data_dir = tmp_path / "dataset_nan"
+    data_dir.mkdir()
+    meta = {
+        "num_samples": num_samples,
+        "planes_shape": list(PLANES_SHAPE),
+        "split": "train",
+        "kind": "games_wdl",
+        "schema_version": SCHEMA_VERSION,
+    }
+    with open(data_dir / "metadata.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+
+    plane_stride = NUM_PLANES * 8 * 8 * 4
+    (data_dir / "planes.bin").write_bytes(b"\x00" * (num_samples * plane_stride))
+    (data_dir / "moves.bin").write_bytes(b"\x00" * (num_samples * 2))
+    (data_dir / "plies.bin").write_bytes(b"\x00" * (num_samples * 2))
+    (data_dir / "outcomes.bin").write_bytes(b"\x00" * num_samples)
+    (data_dir / "value_targets.bin").write_bytes(b"\x00" * (num_samples * 3 * 4))
+
+    np.full(num_samples, np.nan, dtype=np.float32).tofile(data_dir / "dtz_targets.bin")
+
+    with caplog.at_level(logging.WARNING, logger="python.data.dataset"):
+        GpuResidentDataLoader(data_dir=data_dir, device="cpu")
+    assert not any("parity" in r.message.lower() for r in caplog.records), (
+        "all-NaN dtz streams are ignored by the disk-backed loader too; no warning"
+    )

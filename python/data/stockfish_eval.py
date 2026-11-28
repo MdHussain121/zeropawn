@@ -474,8 +474,14 @@ def generate_value_targets_for_dataset(
     show_wdl: bool = True,
     generate_policy_targets: bool = False,
     policy_temperature: float = 100.0,
+    hash_mb: int = 64,
 ) -> None:
-    """Generate Stockfish WDL targets (and optional MultiPV sparse soft policy targets) for a dataset."""
+    """Generate Stockfish WDL targets (and optional MultiPV sparse soft policy targets) for a dataset.
+
+    ``hash_mb`` is forwarded to the Stockfish engine's Hash option (audit
+    2026-11-28 w4b NEW-BUG: the flag used to be accepted at the CLI surface
+    but never reached the engine).
+    """
     from python.cli.common import print_warning
     from python.constants import NUM_ACTIONS
     from python.data.dataset import BinaryChessDataset
@@ -502,6 +508,7 @@ def generate_value_targets_for_dataset(
     print(f"Subset size:       {target_subset} positions")
     print(f"Node limit:        {node_limit} nodes/position")
     print(f"Threads:           {threads}")
+    print(f"Hash (MB):         {hash_mb}")
     print(f"UCI_ShowWDL:       {show_wdl}")
     print(f"MultiPV:           {multipv}")
     print(f"Policy targets:    {generate_policy_targets}")
@@ -537,7 +544,7 @@ def generate_value_targets_for_dataset(
     subset_indices = rng.choice(num_samples, size=target_subset, replace=False)
 
     with StockfishEvaluator(
-        stockfish_path, threads=threads, show_wdl=show_wdl, multipv=multipv
+        stockfish_path, threads=threads, show_wdl=show_wdl, multipv=multipv, hash_mb=hash_mb
     ) as sf:
         for count, idx in enumerate(subset_indices):
             idx = int(idx)
@@ -606,6 +613,12 @@ def main() -> None:
         default=100.0,
         help="Softmax temperature (in centipawns) for MultiPV soft policy targets.",
     )
+    parser.add_argument(
+        "--hash-mb",
+        type=int,
+        default=64,
+        help="Stockfish Hash table size in MB (forwarded to the engine's Hash option).",
+    )
 
     args = parser.parse_args()
     generate_value_targets_for_dataset(
@@ -618,6 +631,7 @@ def main() -> None:
         show_wdl=args.show_wdl,
         generate_policy_targets=args.policy_targets,
         policy_temperature=args.policy_temperature,
+        hash_mb=args.hash_mb,
     )
 
 

@@ -892,3 +892,119 @@ class TestBootstrapAndScanners:
         # the models root is scanned last
         assert names[-1] == "models"
         assert cli_common.checkpoint_scan_dirs()[-1] == cli_common.REPO_ROOT / "models"
+
+
+# ─────────────── w4a NEW-BUG-3: presets run honors the 5-tier config ───────────────
+
+
+class TestPresetsRunConfigResolution:
+    """`presets run` must mirror Path A: resolve_configuration +
+    propagate_resolved_to_args, and an invalid stored preset must fail this
+    command only (never kill the CLI with an uncaught SystemExit)."""
+
+    @pytest.fixture()
+    def presets_file(self, tmp_path, monkeypatch):
+        import python.cli.presets as pr_module
+
+        fake = tmp_path / "configs" / "presets.json"
+        monkeypatch.setattr(pr_module, "PRESETS_FILE", fake)
+        return fake
+
+    def _make_preset(self, presets_file, **overrides):
+        from python.cli.presets import get_preset_by_id
+
+        payload = dict(
+            preset_id="cfg-run-probe",
+            name="Config Run Probe",
+            description="presets run resolution probe",
+            operation="match",
+            args=["run", "-n", "1"],
+            parameters={"n": 1},
+            subcommand="run",
+        )
+        payload.update(overrides)
+        assert save_preset(**payload) is True
+        return get_preset_by_id("cfg-run-probe")
+
+    def test_invalid_preset_fails_cleanly(self, presets_file):
+        """An unknown flag inside a stored preset returns an int exit code
+        instead of propagating argparse's SystemExit out of the CLI."""
+        import argparse
+
+        from python.cli.commands_presets import run_preset_exec
+
+        # Written directly (save_preset refuses to store an unlaunchable preset,
+        # but a hand-edited or legacy file can contain one).
+        presets_file.parent.mkdir(parents=True, exist_ok=True)
+        presets_file.write_text(
+            json.dumps(
+                {
+                    "cfg-bad": {
+                        "id": "cfg-bad",
+                        "name": "Bad Preset",
+                        "description": "unknown flag",
+                        "operation": "match",
+                        "subcommand": "run",
+                        "args": ["run", "--definitely-not-a-flag", "1"],
+                        "is_builtin": False,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc = run_preset_exec(argparse.Namespace(preset_id="cfg-bad", extra_args=None))
+        assert isinstance(rc, int) and rc != 0
+
+    def test_resolve_and_propagate_run_before_dispatch(self, presets_file, monkeypatch):
+        """Path A parity: run_preset_exec resolves the 5-tier configuration and
+        propagates resolved values onto args before dispatching the handler."""
+        import argparse
+
+        import python.cli.config as config_module
+        from python.cli.commands_presets import run_preset_exec
+
+        p = self._make_preset(presets_file)
+        assert p is not None
+        tokens = preset_launch_tokens(p)
+
+        calls = {"resolve": [], "propagate": []}
+        fake_resolved = object()
+
+        def fake_resolve(**kwargs):
+            calls["resolve"].append(kwargs)
+            return fake_resolved
+
+        def fake_propagate(resolved, args, parser=None):
+            calls["propagate"].append((resolved, args, parser))
+
+        monkeypatch.setattr(config_module, "resolve_configuration", fake_resolve)
+        monkeypatch.setattr(config_module, "propagate_resolved_to_args", fake_propagate)
+
+        dispatched = []
+
+        class _FakeParser:
+            def parse_args(self, _tokens):
+                ns = argparse.Namespace()
+                ns.command = tokens[0]
+                ns.config = None
+                ns.func = lambda a: dispatched.append(a) or 0
+                return ns
+
+        import python.cli.main as main_module
+
+        monkeypatch.setattr(main_module, "build_parser", lambda: _FakeParser())
+
+        rc = run_preset_exec(argparse.Namespace(preset_id="cfg-run-probe", extra_args=None))
+        assert rc == 0
+        assert len(dispatched) == 1, "handler must be dispatched exactly once"
+        ns = dispatched[0]
+        assert getattr(ns, "_resolved_config", None) is fake_resolved
+
+        assert len(calls["resolve"]) == 1, "resolve_configuration must run for presets run"
+        rkw = calls["resolve"][0]
+        assert rkw["preset_dict"] == p
+        assert rkw["raw_argv"] == tokens
+        assert rkw["command_name"] == "match"
+        assert len(calls["propagate"]) == 1
+        assert calls["propagate"][0][0] is fake_resolved
+        assert calls["propagate"][0][1] is ns

@@ -39,6 +39,34 @@ from python.selfplay.tb_adjudicate import TablebaseAdjudicator
 from python.data.stockfish_eval import StockfishEvaluator
 
 
+def classify_realization(tb_winner: Optional[str], orig_res: str) -> "tuple[str, str]":
+    """Classify how a TB verdict was realized in the unadjudicated playout.
+
+    Returns (status_string, kind) with kind in {"converted", "draw_conversion",
+    "loss_conversion", "blunder", "draw_held"}.
+
+    Audit 2026-11-28 w7 NEW-BUG-3 (semantic review): the discrepancy case
+    between the TB truth and the realized outcome has TWO distinct sub-cases —
+    a won position played out to a draw (conversion failure) and a won
+    position played out to a LOSS (winner flipped; strictly worse). The
+    original code collapsed the loss case into a nested
+    `elif orig_winner != tb_winner:` that was tautological as written and
+    could never execute; WP1's dead-code removal then left the flipped case
+    with no status assignment at all (stale status / NameError hazard). This
+    helper restores the intended two-way split explicitly.
+    """
+    if tb_winner is None:
+        if orig_res in ("1-0", "0-1"):
+            return f"BLUNDER IN PLAYOUT (TB draw -> {orig_res})", "blunder"
+        return "DRAW HELD (TB draw -> Draw)", "draw_held"
+    orig_winner = "white" if orig_res == "1-0" else ("black" if orig_res == "0-1" else None)
+    if orig_winner == tb_winner:
+        return "CONVERTED (TB win -> Win)", "converted"
+    if orig_winner is None:
+        return "CONVERSION FAILURE (TB win -> played out to Draw)", "draw_conversion"
+    return "CONVERSION BLUNDER (TB win -> played out to Loss)", "loss_conversion"
+
+
 def audit_dataset(
     jsonl_path: str,
     name: str,
@@ -132,6 +160,7 @@ def audit_dataset(
     )
     sf_agreements = 0
     conversion_failures = 0
+    conversion_blunders = 0
     opponent_blunders = 0
     agreement_records = []
 
@@ -169,31 +198,13 @@ def audit_dataset(
 
         # Realized outcome analysis:
         # Did the TB winning side actually win the unadjudicated game?
-        if tb_winner is not None:
-            orig_winner = "white" if orig_res == "1-0" else ("black" if orig_res == "0-1" else None)
-            if orig_winner != tb_winner:
-                # Discrepancy between TB truth and selfplay realized outcome
-                if orig_winner is None:
-                    # Won position converted to draw
-                    conversion_failures += 1
-                    status = "CONVERSION FAILURE (TB win -> played out to Draw)"
-                # NOTE (audit 2026-11-28 §8, item 22): a nested
-                # `elif orig_winner != tb_winner:` "CONVERSION BLUNDER (TB win
-                # -> Loss)" branch previously lived here, but it was
-                # tautological (its condition repeats the enclosing `if`) and
-                # could never execute. Whether a TB-win -> realized-loss
-                # outcome should be counted separately from the draw conversion
-                # is an open semantic question flagged for review; if so, the
-                # branch belongs at this level (`else:` under the None check).
-            else:
-                status = "CONVERTED (TB win -> Win)"
-        else:
-            # TB is Draw
-            if orig_res in ("1-0", "0-1"):
-                opponent_blunders += 1
-                status = f"BLUNDER IN PLAYOUT (TB draw -> {orig_res})"
-            else:
-                status = "DRAW HELD (TB draw -> Draw)"
+        status, realization_kind = classify_realization(tb_winner, orig_res)
+        if realization_kind == "draw_conversion":
+            conversion_failures += 1
+        elif realization_kind == "loss_conversion":
+            conversion_blunders += 1
+        elif realization_kind == "blunder":
+            opponent_blunders += 1
 
         c["realization_status"] = status
         agreement_records.append(
@@ -226,6 +237,7 @@ def audit_dataset(
                     f"({sf_agreements / max(1, len(adjudicated_games)) * 100:.1f}%) (M)",
                 ),
                 ("conversion_failures", f"{conversion_failures} (M)"),
+                ("conversion_blunders", f"{conversion_blunders} (M)"),
                 ("playout_blunders", f"{opponent_blunders} (M)"),
                 ("avg_plies_orig", f"{sum(orig_lengths) / total_games:.1f} (M)"),
                 ("avg_plies_adj", f"{sum(adj_lengths) / total_games:.1f} (M)"),
@@ -269,6 +281,7 @@ def audit_dataset(
         "adjudicated_count": len(adjudicated_games),
         "sf_agreement_count": sf_agreements,
         "conversion_failures": conversion_failures,
+        "conversion_blunders": conversion_blunders,
         "opponent_blunders": opponent_blunders,
         "orig_avg_plies": sum(orig_lengths) / total_games,
         "adj_avg_plies": sum(adj_lengths) / total_games,

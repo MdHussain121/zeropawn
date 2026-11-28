@@ -89,6 +89,9 @@ class SoakTestOrchestrator:
         self.stop_event = threading.Event()
         self.start_time = time.time()
 
+        # Sink admission telemetry (SR-01 guard, see sink() below).
+        self.aborted_games_seen = 0
+
         # Checkpoint selection / resume support (ZC-247)
         self.resumed_checkpoint = self._discover_resume_checkpoint(resume, checkpoint_path)
         effective_checkpoint_path = (
@@ -141,6 +144,19 @@ class SoakTestOrchestrator:
 
         # 4. Initialize Self-Play Worker
         def sink(positions: list[SavedPosition], summary: GameSummary):
+            # Sink admission guard (audit SR-01, defense in depth; ported from
+            # run_phase4_rl per audit 2026-11-28 w7 NEW-BUG-4): a game cut short
+            # by shutdown has no result and no valid experience. It is refused
+            # here so a partial game can never be inserted as draw-labeled data
+            # or counted as a completed game in soak telemetry.
+            if not SelfPlayWorker.accepts_for_sink(summary):
+                self.aborted_games_seen += 1
+                logger.warning(
+                    "[SINK] refused aborted game %s (%s): no positions inserted",
+                    getattr(summary, "game_id", "?"),
+                    getattr(summary, "termination_reason", "?"),
+                )
+                return
             self.buffer.add_positions(positions)
             self.metrics_tracker.record_game(summary)
 
@@ -219,6 +235,17 @@ class SoakTestOrchestrator:
         elif resume is True:
             candidates = list(self.checkpoint_dir.glob("*.pt"))
             if candidates:
+                # KNOWN DIVERGENCE from the production resume contract (audit
+                # 2026-11-28 w7 B2 / SR-03): selection here is by file mtime,
+                # which SR-03 forbids for Phase4Orchestrator (never-by-mtime;
+                # mtime is neither crash-atomic nor ordering-safe across
+                # filesystems/copies). SoakTestOrchestrator is a partial clone
+                # of the phase4 orchestrator and has not adopted the SR-03
+                # resume contract. TODO(phase4-unification): port the SR-03
+                # selection (run-state ledger + inspector-validated
+                # resumability, see run_phase4_rl._resolve_start_checkpoint)
+                # when the two orchestrators are unified — do not "fix" this by
+                # hand-porting piecemeal.
                 candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                 selected = candidates[0]
                 logger.info(f"Auto-discovered latest soak checkpoint: {selected}")
@@ -365,6 +392,11 @@ class SoakTestOrchestrator:
         # Initial memory log at t=0
         self.log_memory(step=0)
 
+        # Summary status (audit 2026-11-28 w7 NEW-BUG-5): the finally block used
+        # to emit summary_block("SUCCESS") unconditionally, so an unexpected
+        # exception during the soak loop still printed SUCCESS before
+        # propagating. The status now reflects how the run actually ended.
+        run_status = "SUCCESS"
         try:
             # Seed initial buffer positions
             logger.info("Awaiting initial self-play buffer positions...")
@@ -412,12 +444,18 @@ class SoakTestOrchestrator:
                 time.sleep(0.005)
 
         except KeyboardInterrupt:
+            run_status = "INTERRUPTED"
             logger.info("Keyboard interrupt received. Initiating graceful shutdown...")
             emit_report(event_line("SHUTDOWN", "Ctrl+C received; stopping cleanly"))
+        except Exception as exc:
+            run_status = "FAILED"
+            logger.exception("Soak loop failed: %s", exc)
+            emit_report(event_line("FAILED", f"soak loop error: {exc}"))
+            raise
         finally:
             hb_stop.set()
             self.stop()
-            emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))
+            emit_report(summary_block(run_status, time.time() - t0, 0, 0))
 
     def stop(self) -> None:
         """Gracefully stop all worker and monitoring threads and save checkpoint."""
