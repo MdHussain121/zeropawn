@@ -265,6 +265,8 @@ class StockfishEvaluator:
         if not line_str.startswith("info ") or "score " not in line_str:
             return None
         parts = line_str.split()
+        if "upperbound" in parts or "lowerbound" in parts:
+            return None
 
         pv_idx = 1
         if "multipv" in parts:
@@ -567,7 +569,7 @@ def generate_value_targets_for_dataset(
                     )
                     if soft_pol is not None:
                         policy_targets[idx] = soft_pol
-            except (TimeoutError, RuntimeError):
+            except (TimeoutError, RuntimeError, ValueError):
                 pass
 
             if (count + 1) % 500 == 0 or (count + 1) == target_subset:

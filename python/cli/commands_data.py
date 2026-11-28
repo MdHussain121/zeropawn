@@ -354,6 +354,86 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p_cln.set_defaults(func=run_data_clean_tmp)
 
+    # 18. Relabel Dataset with Stockfish
+    p_rel = sub.add_parser(
+        "relabel",
+        help="Relabel dataset value/policy targets using Stockfish evaluations.",
+    )
+    p_rel.add_argument(
+        "--data-dir",
+        type=str,
+        default="data/dataset_training/train",
+        help="Dataset directory to relabel (default: data/dataset_training/train)",
+    )
+    p_rel.add_argument(
+        "--stockfish",
+        type=str,
+        default=None,
+        help="Path to Stockfish binary (default: auto-discover)",
+    )
+    p_rel.add_argument(
+        "--nodes",
+        type=int,
+        default=2000,
+        help="Stockfish node limit per position (default: 2000)",
+    )
+    p_rel.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        help="Stockfish UCI Threads count (default: 1)",
+    )
+    p_rel.add_argument(
+        "--hash-mb",
+        type=int,
+        default=128,
+        help="Stockfish UCI Hash size in MB (default: 128)",
+    )
+    p_rel.add_argument(
+        "--multipv",
+        type=int,
+        default=3,
+        help="Stockfish MultiPV count (default: 3)",
+    )
+    p_rel.add_argument(
+        "--no-wdl",
+        action="store_true",
+        default=False,
+        help="Disable native UCI_ShowWDL and use centipawns_to_wdl logistic fallback",
+    )
+    p_rel.add_argument(
+        "--policy-targets",
+        dest="policy_targets",
+        action="store_true",
+        default=True,
+        help="Also generate sparse soft policy_targets.bin from MultiPV moves (default: True)",
+    )
+    p_rel.add_argument(
+        "--no-policy-targets",
+        dest="policy_targets",
+        action="store_false",
+        help="Disable generating sparse soft policy_targets.bin",
+    )
+    p_rel.add_argument(
+        "--policy-temperature",
+        type=float,
+        default=100.0,
+        help="Softmax temperature (in centipawns) for MultiPV soft policy targets (default: 100.0)",
+    )
+    p_rel.add_argument(
+        "--max-samples",
+        type=int,
+        default=None,
+        help="Maximum number of positions to evaluate (default: all samples)",
+    )
+    p_rel.add_argument(
+        "--blend-weight",
+        type=float,
+        default=0.5,
+        help="Stockfish vs game-outcome blend weight (default: 0.5)",
+    )
+    p_rel.set_defaults(func=run_data_relabel)
+
 
 # ── Execution Handlers ──────────────────────────────────────────────────────
 
@@ -1451,4 +1531,71 @@ def run_data_clean_tmp(args: argparse.Namespace) -> int:
             f"[bold yellow]Cleaned {deleted}/{len(tmp_files)} temporary dataset files "
             f"({freed_mb:.1f} MB freed); {failed} file(s) could not be deleted.[/bold yellow]"
         )
+    return 0
+
+
+def run_data_relabel(args: argparse.Namespace) -> int:
+    """Relabel dataset value/policy targets using Stockfish evaluations."""
+    from python.cli.common import (
+        print_banner,
+        print_error,
+        print_info,
+        print_success,
+        print_warning,
+    )
+    from python.data.stockfish_eval import (
+        DEFAULT_STOCKFISH_PATH,
+        generate_value_targets_for_dataset,
+    )
+
+    data_dir_str = getattr(args, "data_dir", None) or "data/dataset_training/train"
+    d = Path(data_dir_str)
+    if not d.is_dir():
+        d = REPO_ROOT / data_dir_str
+    if not d.is_dir():
+        print_error(f"Dataset directory not found: {data_dir_str}")
+        return 1
+
+    max_samples = getattr(args, "max_samples", None)
+    if max_samples is not None and max_samples <= 0:
+        print_error(f"--max-samples must be positive, got {max_samples}")
+        return 1
+    subset_size = max_samples if max_samples is not None else 10**9
+
+    blend_weight = float(getattr(args, "blend_weight", 0.5))
+    if abs(blend_weight - 0.5) > 1e-6:
+        print_warning(
+            f"--blend-weight={blend_weight} noted; generate_value_targets_for_dataset currently uses 0.50/0.50 blending."
+        )
+
+    sf_arg = getattr(args, "stockfish", None)
+    sf_path = sf_arg if sf_arg else DEFAULT_STOCKFISH_PATH
+
+    print_banner("Stockfish Dataset Relabeling")
+    try:
+        generate_value_targets_for_dataset(
+            data_dir=d,
+            stockfish_path=sf_path,
+            subset_size=subset_size,
+            node_limit=int(args.nodes),
+            threads=int(args.threads),
+            multipv=int(args.multipv),
+            show_wdl=not bool(args.no_wdl),
+            generate_policy_targets=bool(args.policy_targets),
+            policy_temperature=float(args.policy_temperature),
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print_error(f"Stockfish relabeling failed: {exc}")
+        return 1
+
+    print_success(f"Relabeled dataset targets in {d}")
+    print_info(
+        f"Summary: nodes={args.nodes}, threads={args.threads}, hash_mb={args.hash_mb}, "
+        f"multipv={args.multipv}, wdl={'off' if args.no_wdl else 'on'}, "
+        f"policy_targets={bool(args.policy_targets)}, "
+        f"max_samples={max_samples if max_samples is not None else 'all'}"
+    )
+    print_info(
+        f"Reminder: re-run 'zeropawn data validate --dir {d} --write-receipt' if needed to refresh the validation receipt."
+    )
     return 0

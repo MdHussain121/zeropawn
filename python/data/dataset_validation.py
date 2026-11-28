@@ -511,46 +511,44 @@ def _check_planes(
     )
 
 
-def _check_value_targets(vt: np.memmap, tol: float = 1e-3) -> CheckResult:
-    block_size = 65536
+def _check_prob_targets(
+    mm: np.memmap, check_name: str, block_size: int, tol: float = 1e-3
+) -> CheckResult:
+    """Validate probability target rows: finite, non-negative, and masked-zero or summing to 1."""
     bad_finite = 0
+    bad_neg = 0
     bad_rows = 0
-    n = vt.shape[0]
-    for start in range(0, n, block_size):
-        block = np.asarray(vt[start : min(start + block_size, n)], dtype=np.float32)
-        if not np.isfinite(block).all():
-            bad_finite += int((~np.isfinite(block)).sum())
-        row_sum = block.sum(axis=1)
-        is_zero = np.all(block == 0.0, axis=1)
-        bad_rows += int((~is_zero & (np.abs(row_sum - 1.0) > tol)).sum())
-    ok = bad_finite == 0 and bad_rows == 0
+    n = mm.shape[0]
+    try:
+        for start in range(0, n, block_size):
+            block = np.asarray(mm[start : min(start + block_size, n)], dtype=np.float32)
+            if not np.isfinite(block).all():
+                bad_finite += int((~np.isfinite(block)).sum())
+            if (block < 0.0).any():
+                bad_neg += int((block < 0.0).sum())
+            row_sum = block.sum(axis=1)
+            is_zero = np.all(block == 0.0, axis=1)
+            bad_rows += int((~is_zero & (np.abs(row_sum - 1.0) > tol)).sum())
+    finally:
+        try:
+            mm._mmap.close()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    ok = bad_finite == 0 and bad_neg == 0 and bad_rows == 0
     return CheckResult(
-        "value_targets_valid",
+        check_name,
         CheckStatus.PASS if ok else CheckStatus.FAIL,
-        f"non-finite: {bad_finite}, rows neither masked-zero nor summing to 1: {bad_rows}",
+        f"non-finite: {bad_finite}, negative: {bad_neg}, rows neither masked-zero nor summing to 1: {bad_rows}",
         coverage=f"full ({n} rows)",
     )
+
+
+def _check_value_targets(vt: np.memmap, tol: float = 1e-3) -> CheckResult:
+    return _check_prob_targets(vt, "value_targets_valid", block_size=65536, tol=tol)
 
 
 def _check_policy_targets(pt: np.memmap, num_samples: int, tol: float = 1e-3) -> CheckResult:
-    block_size = 4096
-    bad_finite = 0
-    bad_rows = 0
-    n = pt.shape[0]
-    for start in range(0, n, block_size):
-        block = np.asarray(pt[start : min(start + block_size, n)], dtype=np.float32)
-        if not np.isfinite(block).all():
-            bad_finite += int((~np.isfinite(block)).sum())
-        row_sum = block.sum(axis=1)
-        is_zero = np.all(block == 0.0, axis=1)
-        bad_rows += int((~is_zero & (np.abs(row_sum - 1.0) > tol)).sum())
-    ok = bad_finite == 0 and bad_rows == 0
-    return CheckResult(
-        "policy_targets_valid",
-        CheckStatus.PASS if ok else CheckStatus.FAIL,
-        f"non-finite: {bad_finite}, rows neither masked-zero nor summing to 1: {bad_rows}",
-        coverage=f"full ({n} rows)",
-    )
+    return _check_prob_targets(pt, "policy_targets_valid", block_size=4096, tol=tol)
 
 
 def _check_dtz_targets(dtz: np.memmap, num_samples: int) -> CheckResult:
@@ -943,24 +941,25 @@ def verify_receipt(
             if not identity_matches(path, ident):
                 reasons.append(f"{rel}: size/mtime differ from receipt (stale receipt)")
 
-    # Audit SA2-01: a masks stream on disk must be cryptographically bound by
-    # the receipt. A receipt that predates mask binding (or one written from a
-    # validation that never hashed masks.bin) must not certify a dataset whose
-    # loaders would consume an unverified masks.bin.
-    if dataset_dir.name in ("train", "val", "test"):
-        mask_candidates = [(dataset_dir / "masks.bin", f"{dataset_dir.name}/masks.bin")]
-    else:
-        mask_candidates = [
-            (dataset_dir / split / "masks.bin", f"{split}/masks.bin")
-            for split in ("train", "val", "test")
-        ]
-    for mask_path, mask_rel in mask_candidates:
-        if mask_path.is_file() and mask_rel not in files:
-            reasons.append(
-                f"{mask_rel}: masks.bin present on disk but not bound by this receipt "
-                "(stale receipt predating masks.bin binding); re-run "
-                "'zeropawn data validate --dir <dataset> --write-receipt'"
-            )
+    # Audit SA2-01: optional sidecar streams on disk (masks, relabeled targets)
+    # must be cryptographically bound by the receipt. A receipt written before
+    # those files existed or were hashed must not certify a dataset whose
+    # loaders would consume unverified sidecars.
+    split_dirs = (
+        [(dataset_dir, dataset_dir.name)]
+        if dataset_dir.name in ("train", "val", "test")
+        else [(dataset_dir / split, split) for split in ("train", "val", "test")]
+    )
+    for split_path, split_name in split_dirs:
+        for fname in ("masks.bin", "value_targets.bin", "policy_targets.bin"):
+            fpath = split_path / fname
+            frel = f"{split_name}/{fname}"
+            if fpath.is_file() and frel not in files:
+                reasons.append(
+                    f"{frel}: {fname} present on disk but not bound by this receipt "
+                    f"(stale receipt predating {fname} binding); re-run "
+                    "'zeropawn data validate --dir <dataset> --write-receipt'"
+                )
     return (not reasons), reasons, receipt
 
 

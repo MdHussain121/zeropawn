@@ -1149,6 +1149,7 @@ def train_supervised(
             shuffle=shuffle if sampler is None else False,
             sampler=sampler,
             num_workers=num_workers,
+            collate_fn=getattr(train_ds, "collate_fn", None),
             # SA5-03: the seeded generator (None when the run is unseeded)
             # drives both the shuffle permutation and the per-worker base
             # seeds; seed_worker propagates those base seeds into each
