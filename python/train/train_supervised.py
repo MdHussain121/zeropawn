@@ -28,7 +28,7 @@ from contextlib import nullcontext
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 import numpy as np
 import torch
 import torch.nn as nn
@@ -73,7 +73,27 @@ logger = logging.getLogger(__name__)
 # only when a caller passes ``arch`` — and callers writing production-guarded
 # destinations pass ``ticket``/``arch`` explicitly (see save_checkpoint and
 # train_rl's weight sync).
-_atomic_torch_save = atomic_torch_save
+#
+# VERIFIER FIX (2026-11-28): the WP4 alias swapped in artifacts.atomic_torch_save
+# verbatim, whose contract resolves RELATIVE paths against the repository root
+# ("without ever consulting the process CWD"). The trainer-family writer this
+# replaces always resolved relative paths against the process CWD — a contract
+# the repo pins: train_connect4 documents and tests bare-filename save_path as
+# CWD-relative (ZC-211, tests/test_connect4.py::
+# test_connect4_bare_filename_save_path). The alias therefore silently
+# redirected `--save-path foo.pt` (and any trainer-family relative path with
+# cwd != repo root) into the repo root — the exact regression the ZC-211 test
+# exists to catch, found failing during the independent verification run.
+# Anchor relative paths to CWD here (pre-consolidation behavior) before
+# delegating to the hardened writer; absolute paths and ticket/arch kwargs are
+# forwarded unchanged.
+def _atomic_torch_save(
+    state: dict[str, Any], path: Union[str, Path], **kwargs: Any
+) -> Path:
+    p = Path(path)
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    return atomic_torch_save(state, p, **kwargs)
 
 
 def _safe_numpy_rng_state(state: Optional[tuple] = None) -> tuple:
