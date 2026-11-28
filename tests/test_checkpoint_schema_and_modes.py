@@ -298,7 +298,6 @@ def test_rl_resume_refuses_a_quarantined_registered_file(tmp_path, monkeypatch):
     )
     ckpt = trainer.save_checkpoint(tmp_path / "q.pt", keep_last_n=-1)
 
-    repo = Path(__file__).resolve().parent.parent
     from python.model.checkpoint_registry import compute_sha256
 
     def fake_verdict(path, repo_root="."):
@@ -319,7 +318,6 @@ def test_rl_resume_refuses_a_quarantined_registered_file(tmp_path, monkeypatch):
     )
     with pytest.raises(RuntimeError, match="quarantined"):
         trainer2.load_checkpoint(ckpt)
-    assert repo  # keeps the repo import used (path resolution sanity)
 
 
 # ── Provenance (CKP-12) ──────────────────────────────────────────────────────

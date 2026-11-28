@@ -285,36 +285,146 @@ def test_rl_trainer_checkpoint_resume_lr_override_and_warning(tmp_path, caplog):
     assert abs(new_trainer.optimizer.param_groups[0]["lr"] - expected_step1_lr) < 1e-8
 
 
-def test_temperature_sharpening_known_distribution():
-    """Verify tau=0.5 transforms known 2-move visit counts to expected squared distribution."""
-    tau = 0.5
-    visits = torch.zeros(1, 4672, dtype=torch.float32)
-    visits[0, 10] = 10.0
-    visits[0, 20] = 30.0
+class _FixedLogitsModel(torch.nn.Module):
+    """Test-support model returning constant policy/WDL logits for every input.
 
-    sharp = visits.clamp_min(0) ** (1.0 / tau)
-    target = sharp / sharp.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    Makes the trainer's policy loss an exactly computable function of the
+    batch, so the production target-sharpening path can be pinned by value.
+    """
 
-    assert abs(target[0, 10].item() - 0.10) < 1e-6
-    assert abs(target[0, 20].item() - 0.90) < 1e-6
-    assert abs(target[0].sum().item() - 1.0) < 1e-6
+    def __init__(self, policy_logits: torch.Tensor, wdl_logits: torch.Tensor) -> None:
+        super().__init__()
+        self.policy_logits = torch.nn.Parameter(policy_logits.detach().clone())
+        self.wdl_logits = torch.nn.Parameter(wdl_logits.detach().clone())
+        self.num_blocks = 1
+        self.num_filters = 8
+
+    def forward(self, planes: torch.Tensor):
+        n = planes.shape[0]
+        return self.policy_logits.unsqueeze(0).expand(n, -1), self.wdl_logits.unsqueeze(0).expand(
+            n, -1
+        )
 
 
-def test_temperature_sharpening_clamp_nan_safety():
-    """Verify negative and denormal visit values do not produce NaNs under clamping."""
-    tau = 0.5
-    visits = torch.zeros(2, 4672, dtype=torch.float32)
-    visits[0, 0] = -5.0
-    visits[0, 1] = -1e-12
-    visits[0, 2] = 10.0
-    visits[1, 5] = 0.0
+def _fixed_logits_model() -> _FixedLogitsModel:
+    # Distinct logits on the probe actions so each target mass lands on a
+    # different log-probability.
+    policy = torch.zeros(4672, dtype=torch.float32)
+    policy[2] = 1.5
+    policy[7] = 0.5
+    policy[10] = 2.0
+    policy[20] = 1.0
+    wdl = torch.tensor([1.0, 0.0, -1.0], dtype=torch.float32)
+    return _FixedLogitsModel(policy, wdl)
 
-    sharp = visits.clamp_min(0) ** (1.0 / tau)
-    target = sharp / sharp.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
-    assert torch.isfinite(target).all()
-    assert not torch.isnan(target).any()
-    assert abs(target[0, 2].item() - 1.0) < 1e-6
+def _sharpening_batch(visits_rows: list[dict[int, float]]) -> dict:
+    batch_size = len(visits_rows)
+    visits = torch.zeros(batch_size, 4672, dtype=torch.float32)
+    for row, spec in enumerate(visits_rows):
+        for action, count in spec.items():
+            visits[row, action] = count
+    return {
+        "planes": torch.zeros(batch_size, NUM_PLANES, 8, 8, dtype=torch.float32),
+        "visits": visits,
+        "outcomes": torch.zeros(batch_size, dtype=torch.long),
+        "is_full_search": torch.ones(batch_size, dtype=torch.bool),
+        "game_ids": torch.arange(1, batch_size + 1, dtype=torch.int64),
+    }
+
+
+def test_train_step_sharpens_policy_target_known_distribution(tmp_path):
+    """Drive the real trainer policy loss (tau=0.5): the CE target must be the
+    squared, re-normalized visit distribution, so the production-reported
+    policy loss matches the value implied by the documented target contract.
+
+    Audit 2026-11-28 W9 §d: replaces the former in-test re-implementation of
+    `visits.clamp_min(0) ** (1/tau)` + normalization, which asserted its own
+    tensors and never exercised the trainer.
+    """
+    buf = ReplayBuffer(buffer_dir=tmp_path / "buf_sharp", capacity=64, create_new=True)
+    model = _fixed_logits_model()
+    trainer = RLTrainer(
+        model=model,
+        replay_buffer=buf,
+        device="cpu",
+        batch_size=2,
+        policy_target_temp=0.5,
+        checkpoint_dir=tmp_path / "ckpt_sharp",
+        sync_weights_path=tmp_path / "sync_sharp.pt",
+    )
+
+    batch = _sharpening_batch(
+        [
+            {10: 10.0, 20: 30.0},  # squared+normalized -> (0.10, 0.90)
+            {2: 10.0},
+        ]
+    )
+    # Snapshot the pre-step logits: train_step applies an optimizer update.
+    logp = torch.log_softmax(model.policy_logits.detach().clone(), dim=-1)
+    metrics = trainer.train_step(batch_dict=batch)
+    assert metrics["skipped_batch"] is False
+
+    expected = -(0.1 * logp[10] + 0.9 * logp[20] + 1.0 * logp[2]) / 2
+    assert metrics["policy_loss"] == pytest.approx(expected.item(), rel=1e-6, abs=1e-8)
+
+    # Differential control: tau=1.0 trains the RAW visit counts (RL-29), which
+    # must yield a different (scaled) policy loss on the same batch.
+    raw_trainer = RLTrainer(
+        model=_fixed_logits_model(),
+        replay_buffer=buf,
+        device="cpu",
+        batch_size=2,
+        policy_target_temp=1.0,
+        checkpoint_dir=tmp_path / "ckpt_raw",
+        sync_weights_path=tmp_path / "sync_raw.pt",
+    )
+    raw_metrics = raw_trainer.train_step(batch_dict=batch)
+    expected_raw = -(10.0 * logp[10] + 30.0 * logp[20] + 10.0 * logp[2]) / 2
+    assert raw_metrics["policy_loss"] == pytest.approx(expected_raw.item(), rel=1e-6, abs=1e-8)
+    assert not math.isclose(metrics["policy_loss"], raw_metrics["policy_loss"], rel_tol=1e-6)
+
+
+def test_train_step_sharpens_policy_target_clamp_nan_safety(tmp_path):
+    """Negative and zero visit counts must not poison the policy target.
+
+    With tau=0.3 the exponent 1/tau is fractional, so an UNclamped negative
+    visit count produces NaN and the trainer would skip the batch (audit
+    RL-04); clamped, the target concentrates on the positive-count move. The
+    batch is driven through the real trainer, so a dropped clamp or a NaN
+    target fails this test via the reported metrics.
+    """
+    buf = ReplayBuffer(buffer_dir=tmp_path / "buf_clamp", capacity=64, create_new=True)
+    model = _fixed_logits_model()
+    trainer = RLTrainer(
+        model=model,
+        replay_buffer=buf,
+        device="cpu",
+        batch_size=2,
+        policy_target_temp=0.3,
+        checkpoint_dir=tmp_path / "ckpt_clamp",
+        sync_weights_path=tmp_path / "sync_clamp.pt",
+    )
+
+    batch = _sharpening_batch(
+        [
+            {0: -5.0, 2: 10.0},  # negative count clamps to 0 -> all mass on move 2
+            {5: 0.0, 7: 10.0},  # zero count contributes no mass -> all mass on move 7
+        ]
+    )
+    logp = torch.log_softmax(model.policy_logits.detach().clone(), dim=-1)
+    metrics = trainer.train_step(batch_dict=batch)
+
+    assert metrics["skipped_batch"] is False
+    # Training-critical metrics stay finite (a NaN would have skipped the batch).
+    # Note: the *logging-only* target_entropy metric normalizes the raw (unclamped)
+    # visits, so negative visit counts make it NaN — harmless for training, and
+    # unreachable through the replay buffer's non-negative visits contract (SR-07).
+    for key in ("policy_loss", "total_loss", "policy_entropy"):
+        assert math.isfinite(metrics[key]), f"{key} must be finite, got {metrics[key]}"
+
+    expected = -(1.0 * logp[2] + 1.0 * logp[7]) / 2
+    assert metrics["policy_loss"] == pytest.approx(expected.item(), rel=1e-6, abs=1e-8)
 
 
 def test_rl_trainer_loss_equivalence_with_defaults(tmp_path):
@@ -777,208 +887,77 @@ def test_resume_fails_fast_on_incompatible_checkpoint(tmp_path):
 
 
 def test_checkpoint_rejects_quarantine_and_finetune_candidates(tmp_path):
-    """Automated resume logic must not select files from quarantine or fine-tune locations,
-    and incompatible optimizer state must be rejected by RLTrainer.load_checkpoint.
-    The orchestrator candidate-selection path is exercised only by the RLTrainer-level
-    assertion below; this test does not depend on Phase4Orchestrator internals.
-    """
+    """Quarantine- and fine-tune-tagged checkpoint files must be rejected even
+    when they are passed explicitly to ``RLTrainer.load_checkpoint`` on the
+    weights-only warm-start path: their provenance is not an RL training
+    checkpoint even when the optimizer shape looks SGD-compatible.
 
-    checkpoint_dir = tmp_path / "active_rl_ckpts"
+    (Audit 2026-11-28 W9 §d: the former inline candidate-selection loop was a
+    re-implementation asserting its own choice and was deleted, along with
+    scenarios duplicated by test_finetune_checkpoint_type_rejected_for_full_resume,
+    test_adamw_optimizer_rejected_before_training and
+    test_weights_only_checkpoint_accepted_for_warm_start.)
+    """
     quarantine_dir = tmp_path / "quarantine"
     finetune_dir = tmp_path / "finetune"
-    checkpoint_dir.mkdir()
     quarantine_dir.mkdir()
     finetune_dir.mkdir()
 
-    # Put a real-looking RL checkpoint inside the active dir.
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf_qf", capacity=500, create_new=True)
     buf.add_positions(_create_dummy_positions(50, full_prob=0.5))
     model = ChessNet(num_blocks=2, num_filters=32)
-    builder = RLTrainer(
-        model=model,
-        replay_buffer=buf,
-        batch_size=16,
-        checkpoint_dir=checkpoint_dir,
-        sync_weights_path=tmp_path / "sync_qf.pt",
-    )
-    builder.train_step()
-    builder.save_checkpoint()
 
-    # Corrupt/resume-incompatible candidates placed outside the active dir.
+    sgd_groups = {
+        "param_groups": [
+            {
+                "params": list(model.parameters()),
+                "lr": 0.0,
+                "momentum": 0.9,
+                "dampening": 0.0,
+                "nesterov": False,
+            }
+        ]
+    }
+
+    # Quarantine-style candidate: foreign "rnd" tag with SGD-shaped optimizer.
     bad_candidate = quarantine_dir / "latest_checkpoint.pt"
     torch.save(
-        {
-            "model": model.state_dict(),
-            "optimizer": {
-                "param_groups": [
-                    {
-                        "params": list(model.parameters()),
-                        "lr": 0.0,
-                        "momentum": 0.9,
-                        "dampening": 0.0,
-                        "nesterov": False,
-                    },
-                ]
-            },
-            "checkpoint_type": "rnd",
-        },
+        {"model": model.state_dict(), "optimizer": sgd_groups, "checkpoint_type": "rnd"},
         bad_candidate,
     )
+    # Fine-tune candidate: same SGD-compatible shape, finetune tag.
     finetune_candidate = finetune_dir / "best_model.pt"
     torch.save(
-        {
-            "model": model.state_dict(),
-            "optimizer": {
-                "param_groups": [
-                    {
-                        "params": list(model.parameters()),
-                        "lr": 0.0,
-                        "momentum": 0.9,
-                        "dampening": 0.0,
-                        "nesterov": False,
-                    },
-                ]
-            },
-            "checkpoint_type": "finetune",
-        },
+        {"model": model.state_dict(), "optimizer": sgd_groups, "checkpoint_type": "finetune"},
         finetune_candidate,
     )
 
-    # The candidate-selection rule used by the orchestrator is: pick the first candidate
-    # that exists and lives strictly inside checkpoint_dir. This test exercises that rule
-    # directly so it does not depend on Phase4Orchestrator internals.
-    candidates = [
-        checkpoint_dir / "phase4_final_checkpoint.pt",
-        checkpoint_dir / "latest_checkpoint.pt",
-    ]
-    selected = None
-    for candidate in candidates:
-        if not candidate.exists():
-            continue
-        try:
-            candidate.resolve().relative_to(checkpoint_dir.resolve())
-        except ValueError:
-            continue
-        selected = str(candidate)
-        break
-
-    assert selected is not None, (
-        "Expected the valid RL checkpoint to be selected from the active dir"
+    # The warm-start path must refuse explicitly typed foreign artifacts too.
+    rnd_trainer = RLTrainer(
+        model=ChessNet(num_blocks=2, num_filters=32),
+        replay_buffer=buf,
+        batch_size=16,
+        checkpoint_dir=tmp_path / "ckpt_qf_rnd",
+        sync_weights_path=tmp_path / "sync_qf_rnd.pt",
     )
-    assert str(checkpoint_dir / "latest_checkpoint.pt") == selected
+    with pytest.raises(RuntimeError, match="not an RL training checkpoint"):
+        rnd_trainer.load_checkpoint(str(bad_candidate), warm_start=True)
 
-    # Confirm the incompatible files outside checkpoint_dir are not selected, and that the
-    # orchestrator rejects them when they are passed explicitly.
-    assert str(bad_candidate) != selected
-    assert str(finetune_candidate) != selected
-
-    # A weights-only fine-tune checkpoint must be rejected for full resume if it is
-    # explicitly tagged as finetune (the class under test is RLTrainer.load_checkpoint).
     ft_trainer = RLTrainer(
         model=ChessNet(num_blocks=2, num_filters=32),
         replay_buffer=buf,
         batch_size=16,
-        checkpoint_dir=tmp_path / "ckpt_ft_full",
-        sync_weights_path=tmp_path / "sync_ft_full.pt",
-    )
-    ft_tagged = tmp_path / "finetune_tagged.pt"
-    torch.save(
-        {"model": model.state_dict(), "optimizer": None, "checkpoint_type": "finetune"},
-        ft_tagged,
+        checkpoint_dir=tmp_path / "ckpt_qf_ft",
+        sync_weights_path=tmp_path / "sync_qf_ft.pt",
     )
     with pytest.raises(RuntimeError, match="not an RL training checkpoint"):
-        ft_trainer.load_checkpoint(str(ft_tagged), warm_start=True)
-
-    # Explicitly tagged fine-tune checkpoints are rejected even for the weights-only path.
-    # Explicitly tagged fine-tune checkpoints are also rejected for the weights-only path.
-    ft_trainer2 = RLTrainer(
-        model=ChessNet(num_blocks=2, num_filters=32),
-        replay_buffer=buf,
-        batch_size=16,
-        checkpoint_dir=tmp_path / "ckpt_ft_full2",
-        sync_weights_path=tmp_path / "sync_ft_full2.pt",
-    )
-    with pytest.raises(RuntimeError, match="not an RL training checkpoint"):
-        ft_trainer2.load_checkpoint(str(ft_tagged), warm_start=True)
-
-    # A file with an incompatible explicit type is rejected for the full-resume path,
-    # even when it contains a valid SGD param_groups shape.
-    bad_trainer2 = RLTrainer(
-        model=ChessNet(num_blocks=2, num_filters=32),
-        replay_buffer=buf,
-        batch_size=16,
-        checkpoint_dir=tmp_path / "ckpt_qf2b",
-        sync_weights_path=tmp_path / "sync_qf2b.pt",
-    )
-    with pytest.raises(RuntimeError, match="not an RL training checkpoint"):
-        bad_trainer2.load_checkpoint(str(bad_candidate), warm_start=True)
-
-    wow_trainer = RLTrainer(
-        model=ChessNet(num_blocks=2, num_filters=32),
-        replay_buffer=buf,
-        batch_size=16,
-        checkpoint_dir=tmp_path / "ckpt_wow",
-        sync_weights_path=tmp_path / "sync_wow.pt",
-    )
-    wow_path = tmp_path / "weights_only.pt"
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "num_blocks": 2,
-            "num_filters": 32,
-        },
-        wow_path,
-    )
-    step = wow_trainer.load_checkpoint(str(wow_path), warm_start=True)
-    assert step == 0
-    assert isinstance(wow_trainer.optimizer, torch.optim.SGD)
-    for pg in wow_trainer.optimizer.param_groups:
-        assert "momentum" in pg
-
-    bad_trainer = RLTrainer(
-        model=ChessNet(num_blocks=2, num_filters=32),
-        replay_buffer=buf,
-        batch_size=16,
-        checkpoint_dir=tmp_path / "ckpt_qf2",
-        sync_weights_path=tmp_path / "sync_qf2.pt",
-    )
-    with pytest.raises(RuntimeError, match="not an RL training checkpoint"):
-        bad_trainer.load_checkpoint(str(bad_candidate), warm_start=True)
-
-    # The weights-only warm-start path still rejects an explicit fine-tune type.
-    with pytest.raises(RuntimeError, match="not an RL training checkpoint"):
-        RLTrainer(
-            model=ChessNet(num_blocks=2, num_filters=32),
-            replay_buffer=buf,
-            batch_size=16,
-            checkpoint_dir=tmp_path / "ckpt_qf3",
-            sync_weights_path=tmp_path / "sync_qf3.pt",
-        ).load_checkpoint(str(finetune_candidate), warm_start=True)
+        ft_trainer.load_checkpoint(str(finetune_candidate), warm_start=True)
 
 
-def test_exception_produces_traceback_in_log(tmp_path, caplog):
-    """An exception in the training loop produces a traceback in the run log.
-    This test targets the error-reporting fix and does not require the full orchestrator.
-    """
-    import logging
-    import io
-
-    logger = logging.getLogger("phase4_rl.test_traceback")
-    logger.setLevel(logging.ERROR)
-    handler = logging.StreamHandler(io.StringIO())
-    handler.setLevel(logging.ERROR)
-    logger.addHandler(handler)
-
-    try:
-        raise KeyError("momentum")
-    except Exception as e:
-        logger.exception("Unhandled exception in Phase 4 training loop")
-
-    stream = handler.stream  # type: ignore[attr-defined]
-    logged = stream.getvalue()
-    assert "KeyError" in logged
-    assert "momentum" in logged
-    assert "Unhandled exception in Phase 4 training loop" in logged
+# NOTE (audit 2026-11-28 W9 §d): the former test_exception_produces_traceback_in_log
+# built a throwaway stdlib logger and tested the logging module itself. Deleted:
+# the production `_handle_unexpected_error` traceback behavior is pinned
+# behaviorally in tests/test_phase4_triggers.py::test_unexpected_error_handler_logs_traceback.
 
 
 def test_loaded_rl_checkpoint_executes_training_step_with_finite_loss(tmp_path):

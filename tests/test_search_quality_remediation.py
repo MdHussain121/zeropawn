@@ -781,16 +781,43 @@ def test_f03_stop_event_aborts_running_search():
 
 
 def test_f03_rate_estimate_updates_after_search():
+    """The rolling sims/s estimate must actually move when a search runs.
+
+    Audit 2026-11-28 W10 §d NBT-3: `after > before or after >= 200.0` with
+    before == 200.0 reduced to `after >= 200.0`, so deleting the rate update
+    could not fail the test. Two probes now pin the real EWMA update:
+    known inputs through ``_update_rate_estimate`` (exact value + guards) and
+    a slowed search that must strictly LOWER the prior (strict improvement in
+    the direction the input forces).
+    """
     engine = _uci_engine_no_model()
-    engine._eval_callback = lambda g: (
-        np.full(g.num_actions(), 1.0 / g.num_actions(), dtype=np.float32),
-        0.0,
-    )
+
+    # 1. Known inputs through the real update path: exact EWMA value.
+    engine._sims_per_sec = 200.0
+    engine._update_rate_estimate(1000, 1.0)  # measured 1000/s
+    assert engine._sims_per_sec == pytest.approx(0.7 * 200.0 + 0.3 * 1000.0)
+
+    # Guards: degenerate inputs must leave the estimate untouched.
+    engine._sims_per_sec = 200.0
+    engine._update_rate_estimate(0, 1.0)
+    assert engine._sims_per_sec == 200.0
+    engine._update_rate_estimate(1000, 0.0)
+    assert engine._sims_per_sec == 200.0
+    engine._update_rate_estimate(10_000_000, 1.0)  # spike above the 100k cap
+    assert engine._sims_per_sec == 200.0
+
+    # 2. A real search with a ~10 ms/eval evaluator measures well under the
+    # 200/s prior, so the EWMA must strictly decrease. The evaluation goes
+    # through the engine's real counting callback (ZC-225 counts genuine evals).
+    engine = _uci_engine_no_model()
+    real_eval = engine._eval_callback
+    engine._eval_callback = lambda g: (time.sleep(0.01), real_eval(g))[1]
     engine._eval_batch_callback = None
     before = engine._sims_per_sec
     engine.search_and_respond(64)
     after = engine._sims_per_sec
     assert after > 0
-    # Uniform-policy evals are extremely fast; measured rate should exceed the
-    # conservative 200/s prior.
-    assert after > before or after >= 200.0
+    assert after < before, (
+        f"rate update missing or inverted: prior {before} not lowered by a "
+        f"slow search (after={after})"
+    )

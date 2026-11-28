@@ -207,9 +207,12 @@ def test_zc104_designated_baseline_resolution(tmp_path, monkeypatch):
     """ZC-104: Designated baseline resolves strictly from checkpoint_registry.json."""
     from python.model.checkpoint_registry import DefaultCheckpointError
 
-    # 1. When registry has no present verified designated checkpoint on disk, raises DefaultCheckpointError
+    # 1. When registry has no present verified designated checkpoint on disk, raises
+    # DefaultCheckpointError. Must point at tmp_path: the default repo_root reads the
+    # REAL repo registry, which fails on checkouts that have a verified designated
+    # baseline on disk (audit 2026-11-28 W10 §d NBT-4).
     with pytest.raises(DefaultCheckpointError):
-        get_designated_baseline_path()
+        get_designated_baseline_path(repo_root=tmp_path)
 
     # 2. When designated baseline exists and is verified, resolves cleanly
     dummy_model = tmp_path / "designated_baseline.pt"

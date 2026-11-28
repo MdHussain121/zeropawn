@@ -127,27 +127,39 @@ def test_operations_registry_completeness():
 
 
 def test_operations_token_resolution():
-    """Verify that all operations in the registry produce tokens that parse without error."""
+    """Verify that every operation in the (enriched) registry parses minimally.
+
+    Audit 2026-11-28 W8: the `except SystemExit: pass` swallowed every parse
+    failure, so this test could never fail. The registry is enriched from the
+    parser catalog first (so catalog-derived operations like `add-puzzles
+    import` are covered too), tokens strip the literal 'zeropawn' prefix and
+    fill required positionals/flags from the operation's own argument
+    inventory, and SystemExit now propagates.
+    """
+    from python.cli.operations import enrich_operations_registry_from_parser
+
+    enrich_operations_registry_from_parser()
     parser = build_parser()
 
     for op in OPERATIONS_REGISTRY:
-        cmd_parts = op.direct_command.split()
-        if cmd_parts[0] == "chess":
-            cmd_parts = cmd_parts[1:]
+        # Command path only: flags/placeholders in direct_command are re-added
+        # below from the operation's real argument inventory.
+        cmd_parts = [
+            p for p in op.direct_command.split() if p not in ("chess", "zeropawn")
+        ]
+        tokens: list[str] = [
+            p for p in cmd_parts if not p.startswith(("-", "<", "["))
+        ]
+        for arg in op.arguments:
+            if arg.is_positional:
+                tokens.append(str(arg.choices[0]) if arg.choices else "0")
+            elif arg.required:
+                tokens.append(arg.flag)
+                if arg.type != "bool":
+                    tokens.append(str(arg.choices[0]) if arg.choices else "0")
 
-        tokens = []
-        if cmd_parts:
-            tokens.append(cmd_parts[0])
-        if len(cmd_parts) > 1 and not cmd_parts[1].startswith(("-", "<", "[")):
-            tokens.append(cmd_parts[1])
-
-        # Test with minimal flag-free invocation or defaults
-        try:
-            sub_args = parser.parse_args(tokens)
-            assert sub_args is not None
-        except SystemExit:
-            # Some operations might require subcommands if primary is a group
-            pass
+        sub_args = parser.parse_args(tokens)
+        assert sub_args is not None
 
 
 def test_builtin_presets_coverage():

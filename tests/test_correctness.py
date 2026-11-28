@@ -1,7 +1,8 @@
 """Tests for Task 6: Correctness Suite for Self-Play Infrastructure.
 
-Contract Specifications:
-(a) Replay 200 saved games through python-chess: every move legal, final result equals stored outcome.
+Contract Specifications (100 self-play games per run; audit 2026-11-28 W8
+name/doc drift: the suite previously promised 200 games while targeting 100):
+(a) Replay the saved games through python-chess: every move legal, final result equals stored outcome.
 (b) Check policy targets sum to 1 and put zero mass on illegal moves.
 (c) Check outcome labels flip correctly with the side to move.
 (d) Kill and resume the whole system: confirm no data loss and version counter monotonically increasing.
@@ -30,7 +31,7 @@ from python.selfplay.replay_buffer import ReplayBuffer
 from python.train.train_rl import RLTrainer
 
 
-def test_correctness_replay_200_games_and_policy_and_outcomes(tmp_path):
+def test_correctness_replay_100_games_and_policy_and_outcomes(tmp_path):
     from pathlib import Path
 
     default_p = Path("models/checkpoints_scaled/best_model.pt")
@@ -87,7 +88,7 @@ def test_correctness_replay_200_games_and_policy_and_outcomes(tmp_path):
         f"Only generated {len(all_game_summaries)} games within {timeout}s timeout"
     )
 
-    # Limit exactly to 200 games for verification
+    # Limit exactly to the target game count for verification
     eval_summaries = all_game_summaries[:num_games_target]
     eval_positions = all_game_positions[:num_games_target]
 

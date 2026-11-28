@@ -176,7 +176,8 @@ def test_quarantine_integrity_and_recovery():
         pytest.skip(
             "quarantine/quarantine_manifest.json not present (gitignored local cleanup artifact)"
         )
-    assert quarantine_manifest_path.is_file(), "quarantine/quarantine_manifest.json missing"
+    # (Audit 2026-11-28 W8: the dead `assert ... is_file()` here duplicated the
+    # skip condition — unreachable failure by construction; removed.)
 
     q_v1 = Path("quarantine/data/dataset_elite_master_v1")
     assert q_v1.is_dir(), "quarantine/data/dataset_elite_master_v1 missing"

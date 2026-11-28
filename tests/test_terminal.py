@@ -1,5 +1,8 @@
 import pytest
-import zeropawn_cpp
+
+# Skip (not error-collect) when the native extension is missing — audit
+# 2026-11-28 W10 §d NBT-7: a bare module-level import hard-errored the file.
+zeropawn_cpp = pytest.importorskip("zeropawn_cpp")
 
 
 def test_checkmate():

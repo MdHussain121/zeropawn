@@ -56,27 +56,32 @@ def test_models_download_no_url_and_missing_file(tmp_path: Path):
 
 def test_models_download_already_valid_skips_download(tmp_path: Path):
     """If target file already exists and matches a known valid hash, download is skipped (exit 0)."""
-    # Test scaled baseline
+    # Audit 2026-11-28 W9 §d: the checks used to be silently conditional on
+    # gitignored models/ artifacts (zero assertions on clean checkouts) — an
+    # explicit skip keeps the environment dependence visible.
     scaled_ckpt = REPO_ROOT / "models" / "checkpoints_scaled" / "best_model.pt"
-    if scaled_ckpt.is_file():
-        args_scaled = argparse.Namespace(
-            model="scaled",
-            output=str(scaled_ckpt),
-            verify_only=False,
-            url=None,
-        )
-        assert run_models_download(args_scaled) == 0
-
-    # Test fine-tuned model (strongest)
     finetuned_ckpt = REPO_ROOT / "models" / "checkpoints_finetune" / "best_model.pt"
-    if finetuned_ckpt.is_file():
-        args_finetuned = argparse.Namespace(
-            model="finetuned",
-            output=str(finetuned_ckpt),
-            verify_only=False,
-            url=None,
+    if not scaled_ckpt.is_file() or not finetuned_ckpt.is_file():
+        pytest.skip(
+            "gitignored models/ artifacts absent on this checkout "
+            "(models/checkpoints_scaled|checkpoints_finetune/best_model.pt)"
         )
-        assert run_models_download(args_finetuned) == 0
+
+    args_scaled = argparse.Namespace(
+        model="scaled",
+        output=str(scaled_ckpt),
+        verify_only=False,
+        url=None,
+    )
+    assert run_models_download(args_scaled) == 0
+
+    args_finetuned = argparse.Namespace(
+        model="finetuned",
+        output=str(finetuned_ckpt),
+        verify_only=False,
+        url=None,
+    )
+    assert run_models_download(args_finetuned) == 0
 
 
 def test_models_download_verify_both(tmp_path: Path):
@@ -87,11 +92,16 @@ def test_models_download_verify_both(tmp_path: Path):
         verify_only=True,
         url=None,
     )
-    # When both are present locally, returns 0
+    # Audit 2026-11-28 W9 §d: explicit skip instead of a silent conditional pass
+    # when the gitignored models/ artifacts are absent.
     scaled_ckpt = REPO_ROOT / "models" / "checkpoints_scaled" / "best_model.pt"
     finetuned_ckpt = REPO_ROOT / "models" / "checkpoints_finetune" / "best_model.pt"
-    if scaled_ckpt.is_file() and finetuned_ckpt.is_file():
-        assert run_models_download(args) == 0
+    if not (scaled_ckpt.is_file() and finetuned_ckpt.is_file()):
+        pytest.skip(
+            "gitignored models/ artifacts absent on this checkout "
+            "(both checkpoints required for --model both --verify-only)"
+        )
+    assert run_models_download(args) == 0
 
 
 def test_models_download_network_error_cleanup(tmp_path: Path):

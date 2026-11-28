@@ -65,7 +65,10 @@ def test_abort_is_honored_within_milliseconds_at_slow_sim_rates(sim_rate_delay):
         f"abort took {duration:.3f}s — the wall-clock poll is not bounding the "
         "32-simulation quantum at slow sim rates (S5-02 regression)"
     )
-    assert result.best_action is not None or len(result.action_visits) > 0
+    # (Audit 2026-11-28 W9: the former `best_action is not None or
+    # len(action_visits) > 0` was vacuous — action_visits is always a
+    # full 4672-length vector, so the disjunction reduced to True. The
+    # bounding contract is the duration assertion above.)
 
 
 def test_abort_poll_does_not_change_serial_result_semantics():

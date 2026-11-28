@@ -26,6 +26,7 @@ import zeropawn_cpp
 from python.eval.match_runner import engine_outcome, score_board_results, elo_interval
 from python.uci.uci_engine import UCIEngine
 from python.data.stockfish_eval import centipawns_to_wdl, outcome_to_one_hot, blend_targets
+from python.selfplay.worker import outcomes_from_result
 
 
 # ==============================================================================
@@ -285,18 +286,44 @@ def test_wdl_centipawns_perspective_symmetry():
 
 
 def test_outcome_labels_align_with_side_to_move():
-    """Verify self-play outcome assignment: 0=Win, 1=Draw, 2=Loss for side to move."""
-    # When White wins:
-    # White positions get 0 (Win)
-    # Black positions get 2 (Loss)
-    white_won = True
-    assert (0 if white_won else 2) == 0  # White position
-    assert (2 if white_won else 0) == 2  # Black position
+    """Verify self-play outcome assignment through the production label path.
 
-    # When Black wins:
-    white_won = False
-    assert (0 if white_won else 2) == 2  # White position gets 2 (Loss)
-    assert (2 if white_won else 0) == 0  # Black position gets 0 (Win)
+    Audit 2026-11-28 W9 §d: the former version asserted its own conditional
+    literals with zero production calls. The mover-relative contract
+    (0=Win, 1=Draw, 2=Loss for the side to move at the position) is now driven
+    through ``outcomes_from_result`` and mapped to value targets with
+    ``outcome_to_one_hot``.
+    """
+    from python.constants import PLANES_SHAPE
+
+    def raw_position(is_white: bool) -> dict:
+        return {
+            "planes": np.zeros(PLANES_SHAPE, dtype=np.float32),
+            "visits": np.zeros(4672, dtype=np.float32),
+            "is_white": is_white,
+            "is_full_search": True,
+            "model_version": 1,
+        }
+
+    # Alternating mover colors: [W, B, W, B].
+    raw = [raw_position(i % 2 == 0) for i in range(4)]
+
+    # White wins: every white-to-move position is a Win (0), black a Loss (2).
+    white_won = outcomes_from_result(raw, white_won=True, game_id=1)
+    assert [p.outcome for p in white_won] == [0, 2, 0, 2]
+
+    # Black wins: mirrored.
+    black_won = outcomes_from_result(raw, white_won=False, game_id=2)
+    assert [p.outcome for p in black_won] == [2, 0, 2, 0]
+
+    # Draw (white_won=None): every position is a Draw (1).
+    drew = outcomes_from_result(raw, white_won=None, game_id=3)
+    assert all(p.outcome == 1 for p in drew)
+
+    # The label -> 3-class value-target mapping used at training time.
+    np.testing.assert_array_equal(outcome_to_one_hot(0), [1.0, 0.0, 0.0])
+    np.testing.assert_array_equal(outcome_to_one_hot(1), [0.0, 1.0, 0.0])
+    np.testing.assert_array_equal(outcome_to_one_hot(2), [0.0, 0.0, 1.0])
 
 
 # ==============================================================================

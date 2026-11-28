@@ -98,15 +98,31 @@ def test_plain_mode_clean_emission():
     assert "\x1b[" not in out_buf.getvalue()
 
 
-def test_set_output_mode_helper():
-    """Verify set_output_mode modifies active context and environment."""
-    set_output_mode(OutputMode.RICH)
-    assert OutputContext.get_current().mode == OutputMode.RICH
-    assert os.environ.get("ZEROPAWN_OUTPUT_MODE") == "rich"
+def test_set_output_mode_helper(monkeypatch):
+    """Verify set_output_mode modifies active context and environment.
 
-    set_output_mode(OutputMode.PLAIN)
-    assert OutputContext.get_current().mode == OutputMode.PLAIN
-    assert os.environ.get("ZEROPAWN_OUTPUT_MODE") == "plain"
+    Audit 2026-11-28 W9 B5.3: set_output_mode writes real os.environ entries
+    (ZEROPAWN_OUTPUT_MODE + CHESSRL_OUTPUT_MODE) and mutates the thread-local
+    context in place. Both are now restored after the test so the mode cannot
+    leak into later tests or spawned subprocesses.
+    """
+    prev_ctx = OutputContext.get_current()
+    prev_mode = prev_ctx.mode
+    # Pre-register the env keys so monkeypatch removes them at teardown
+    # regardless of what set_output_mode wrote.
+    monkeypatch.setenv("ZEROPAWN_OUTPUT_MODE", "")
+    monkeypatch.setenv("CHESSRL_OUTPUT_MODE", "")
+    try:
+        set_output_mode(OutputMode.RICH)
+        assert OutputContext.get_current().mode == OutputMode.RICH
+        assert os.environ.get("ZEROPAWN_OUTPUT_MODE") == "rich"
+
+        set_output_mode(OutputMode.PLAIN)
+        assert OutputContext.get_current().mode == OutputMode.PLAIN
+        assert os.environ.get("ZEROPAWN_OUTPUT_MODE") == "plain"
+    finally:
+        prev_ctx.mode = prev_mode
+        OutputContext.set_current(prev_ctx)
 
 
 def test_git_commit_timeout_degrades_to_unknown(monkeypatch):

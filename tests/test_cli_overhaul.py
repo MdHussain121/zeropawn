@@ -88,16 +88,29 @@ def test_operation_lookup():
 # ---------------- 2. Model Discovery, Inspection & Comparison ----------------
 
 
-def test_model_discovery():
-    """Verify model discovery discovers existing .pt files in repo."""
+def test_model_discovery(tmp_path, monkeypatch):
+    """Verify model discovery surfaces seeded checkpoints with required fields.
+
+    Audit 2026-11-28 W8 conditional-pass list: the assertions used to run only
+    `if ckpts:` — they silently vanished on checkouts without gitignored
+    models/ artifacts. Discovery is now pinned hermetically against a seeded
+    tmp_path scan directory, so the checks are unconditional.
+    """
+    from python.cli import models as cli_models
+
+    seeded = tmp_path / "checkpoints_scaled"
+    seeded.mkdir()
+    (seeded / "best_model.pt").write_bytes(b"dummy checkpoint bytes")
+    monkeypatch.setattr(cli_models, "get_checkpoint_directories", lambda: [seeded])
+
     ckpts = discover_checkpoints()
     assert isinstance(ckpts, list)
-    if ckpts:
-        first = ckpts[0]
-        assert "name" in first
-        assert "path" in first
-        assert "size_mb" in first
-        assert first["path"].is_file()
+    assert ckpts, "discovery must find the seeded checkpoint"
+    first = ckpts[0]
+    assert "name" in first
+    assert "path" in first
+    assert "size_mb" in first
+    assert first["path"].is_file()
 
 
 def test_default_model_path():

@@ -100,22 +100,23 @@ def test_zc258_pyproject_declares_py_modules():
 
 
 def test_zc258_wheel_contains_chessrl_cpp_shim():
-    """Verify built wheels include chessrl_cpp.py at distribution root."""
+    """Verify built wheels include chessrl_cpp.py at distribution root.
+
+    Audit 2026-11-28 W10 §d NBT-6: this test used to BUILD a wheel into the
+    repo's dist/ when absent — writing into the working tree and possibly
+    triggering a full native build. Building also stages data into
+    python/_data/ (a repo-tree write), so a wheel is only ever consumed here,
+    never produced: the test inspects whatever wheels the (gitignored) dist/
+    already contains and skips when there are none.
+    """
     dist_dir = REPO_ROOT / "dist"
     wheels = list(dist_dir.glob("zeropawn-*.whl"))
     if not wheels:
-        # Build wheel if not already present
-        build_script = REPO_ROOT / "scripts" / "build_wheel.py"
-        res = subprocess.run(
-            [sys.executable, str(build_script), "--output-dir", str(dist_dir)],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
+        pytest.skip(
+            "No prebuilt wheel in dist/; building one would write staging artifacts "
+            "into the repo tree (run scripts/build_wheel.py manually to verify)"
         )
-        assert res.returncode == 0, f"Failed to build wheel: {res.stderr}"
-        wheels = list(dist_dir.glob("zeropawn-*.whl"))
 
-    assert len(wheels) >= 1, "No wheel found in dist/"
     wheel_path = sorted(wheels, key=lambda p: p.stat().st_mtime, reverse=True)[0]
 
     with zipfile.ZipFile(wheel_path, "r") as zf:

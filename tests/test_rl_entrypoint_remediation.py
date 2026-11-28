@@ -622,8 +622,10 @@ def test_legacy_csv_header_is_upgraded_without_losing_rows(tmp_path):
     assert rows[1][1] == "5"  # the legacy data row survived
 
 
-def test_aborted_games_are_not_counted_as_draws_or_games():
-    tracker = MetricsTracker(log_dir=Path("."), csv_path=None)
+def test_aborted_games_are_not_counted_as_draws_or_games(tmp_path):
+    # TensorBoard log dir must be hermetic: Path(".") wrote event files into the
+    # process CWD (the repo root under pytest).
+    tracker = MetricsTracker(log_dir=tmp_path, csv_path=None)
     try:
         tracker.record_game(
             GameSummary(

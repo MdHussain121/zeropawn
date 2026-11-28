@@ -74,7 +74,9 @@ def test_smoothing_mass_lands_on_legal_actions_only():
     legal_mean = -(log_probs[0, mask[0]]).mean()
     expected = (1 - s) * natural + s * legal_mean
     got = legal_masked_policy_loss(logits, moves, mask, label_smoothing=s)
-    assert torch.allclose(got, expected.unsqueeze(0)).item() if got.dim() else True
+    # Plain assert (audit 2026-11-28 W9: the `... if got.dim() else True`
+    # conditional passed vacuously for a 0-dim loss).
+    assert torch.allclose(got, expected.unsqueeze(0))
     assert abs(float(got) - float(expected)) < 1e-6
 
     # Key SL-01 property: mass that legacy smoothing would put on the 4670

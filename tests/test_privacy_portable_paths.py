@@ -74,20 +74,33 @@ def test_checkpoint_provenance_uses_env_override_not_hardcoded_path():
 
 
 def test_zeropawn_main_worktree_env_discovery(tmp_path, monkeypatch):
-    """The ZEROPAWN_MAIN_WORKTREE candidate mechanism used by
-    test_bundled_registry_matches_disk_when_artifacts_present must accept an
-    alternate models/ root."""
+    """The ZEROPAWN_MAIN_WORKTREE candidate mechanism must accept an alternate
+    models/ root and always keep the checkout root first.
+
+    Audit 2026-11-28 W9 §d B1.6: this test used to build its own local
+    candidates list and assert its own construction. It now drives the real
+    shared helper (``_artifact_root_candidates`` /
+    ``_resolve_artifact_root``) used by
+    test_checkpoint_provenance.test_bundled_registry_matches_disk_when_artifacts_present.
+    """
+    import test_checkpoint_provenance as prov
+
     (tmp_path / "models").mkdir()
     (tmp_path / "models" / "manifest.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setenv("ZEROPAWN_MAIN_WORKTREE", str(tmp_path))
-    candidates = [REPO_ROOT]
-    main_tree = (
-        monkeypatch.get_env("ZEROPAWN_MAIN_WORKTREE") if hasattr(monkeypatch, "get_env") else None
-    )
-    if main_tree is None:
-        import os
 
-        main_tree = os.environ.get("ZEROPAWN_MAIN_WORKTREE")
-    candidates.append(Path(main_tree))
-    assert (candidates[-1] / "models" / "manifest.json").is_file()
-    assert any((c / "models" / "manifest.json").is_file() for c in candidates)
+    # Negative control: without the override, only the checkout root is a candidate.
+    monkeypatch.delenv("ZEROPAWN_MAIN_WORKTREE", raising=False)
+    candidates = prov._artifact_root_candidates()
+    assert candidates == [REPO_ROOT]
+
+    # With the override, the alternate root is appended after the checkout root.
+    monkeypatch.setenv("ZEROPAWN_MAIN_WORKTREE", str(tmp_path))
+    candidates = prov._artifact_root_candidates()
+    assert candidates[0] == REPO_ROOT
+    assert Path(tmp_path) in candidates
+
+    # The resolver picks the first candidate that actually carries models/manifest.json.
+    artifact_root = prov._resolve_artifact_root()
+    assert artifact_root is not None
+    assert artifact_root in candidates
+    assert (artifact_root / "models" / "manifest.json").is_file()

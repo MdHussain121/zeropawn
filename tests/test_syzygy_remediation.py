@@ -202,6 +202,10 @@ class TestSY02SupervisionTargets:
         np.testing.assert_array_equal(targets, expected)
 
     def test_generator_probe_wdl_targets(self):
+        # Same fixture-gated skip as the `adjudicator` fixture: without tablebases
+        # this must SKIP, not ERROR (audit 2026-11-28 W10 §d NBT-5).
+        if not Path(TB_PATH).is_dir() or not any(Path(TB_PATH).glob("*.rtbw")):
+            pytest.skip(f"Syzygy tablebase files not found at {TB_PATH}")
         gen = SyzygySupervisionGenerator(tablebase_path=TB_PATH)
         assert gen.tb is not None
 
@@ -558,6 +562,10 @@ class TestSY08BuildRecordProvenance:
     """Verifies dataset generation produces valid BuildRecord with schema versioning."""
 
     def test_dataset_contains_valid_build_record(self, tmp_path: Path):
+        # Same fixture-gated skip as the `adjudicator` fixture: without tablebases
+        # this must SKIP, not ERROR (audit 2026-11-28 W10 §d NBT-5).
+        if not Path(TB_PATH).is_dir() or not any(Path(TB_PATH).glob("*.rtbw")):
+            pytest.skip(f"Syzygy tablebase files not found at {TB_PATH}")
         gen = SyzygySupervisionGenerator(tablebase_path=TB_PATH)
         out_dir = tmp_path / "provenance_ds"
         gen.build_endgame_dataset(output_dir=str(out_dir), synthetic_count=12, val_ratio=0.25)

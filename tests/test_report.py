@@ -142,7 +142,9 @@ def test_no_color_and_non_tty_behavior():
 
     assert is_tty(Tty()) is True
     assert is_tty(Pipe()) is False
-    assert is_tty(None) in (True, False)  # environment-dependent, must not raise
+    # None (no stream) resolves environment-dependently; the call is the
+    # must-not-raise probe and the return stays a typed bool.
+    assert isinstance(is_tty(None), bool)
 
 
 def test_rate_limiter_time_gate():

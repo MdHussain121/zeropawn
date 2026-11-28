@@ -47,6 +47,10 @@ def test_pacing_target_step_floor_and_scaling():
     assert pacing_target_step(1000, 256, 16) == 500
     # Production-based growth: 100k positions * 16 reuses / 256 batch.
     assert pacing_target_step(100_000, 256, 16) == 6250
+    # Ratio-8 scaling (audit 2026-11-28 W9 §d: absorbed from the deleted
+    # test_phase4_triggers.py duplicate).
+    assert pacing_target_step(50_000, 256, 8) == 1562
+    assert pacing_target_step(50_000, 256, 16) == 3125
 
 
 def test_warm_start_pacing_gate_is_open_immediately(tmp_path):

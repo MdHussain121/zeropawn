@@ -60,13 +60,16 @@ def test_checkpoint_discovery():
 
     ckpts = get_available_checkpoints()
     assert isinstance(ckpts, list)
+    # Exactly one branch may hold, and each asserts its own contract
+    # (audit 2026-11-28 W8: the `if default_ckpt is not None:` guard let the
+    # success-path checks silently vanish if the resolver drifted to None).
     try:
         default_ckpt = get_default_checkpoint_path()
     except DefaultCheckpointError as e:
         # Fail-closed contract: actionable diagnostic, no substitute artifact.
         assert "Recovery:" in str(e)
-        default_ckpt = None
-    if default_ckpt is not None:
+    else:
+        assert default_ckpt is not None
         assert default_ckpt.is_file()
         assert default_ckpt.suffix == ".pt"
 

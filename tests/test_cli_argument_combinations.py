@@ -128,14 +128,16 @@ class TestCommandDiscoveryCompleteness:
         assert train_node is not None
         assert "tr" in train_node.aliases or "selfplay" in train_node.aliases
 
-        # Test classifications
+        # Test classifications — the catalog is built from the fixed operations
+        # registry, so these nodes must always exist (audit 2026-11-28 W8:
+        # the `if node:` guards let the classification checks silently vanish).
         exp_node = catalog.get_command("diagnose lag")
-        if exp_node:
-            assert exp_node.classification == "experimental"
+        assert exp_node is not None, "'diagnose lag' missing from catalog!"
+        assert exp_node.classification == "experimental"
 
         adv_node = catalog.get_command("data check-leakage")
-        if adv_node:
-            assert adv_node.classification == "advanced"
+        assert adv_node is not None, "'data check-leakage' missing from catalog!"
+        assert adv_node.classification == "advanced"
 
 
 class TestArgumentInventoryCompleteness:
@@ -208,24 +210,26 @@ class TestArgumentInventoryCompleteness:
         assert mode_arg is not None
         assert mode_arg.choices == ["rl", "supervised"]
 
+        # Fixed catalog: these nodes must always exist (audit 2026-11-28 W8:
+        # the `if node:` guards let the choices checks silently vanish).
         match_node = catalog.get_command("match live")
-        if match_node:
-            color_arg = match_node.get_argument("engine_color")
-            assert color_arg is not None
-            assert set(color_arg.choices) == {"white", "black"}
+        assert match_node is not None, "'match live' missing from catalog!"
+        color_arg = match_node.get_argument("engine_color")
+        assert color_arg is not None
+        assert set(color_arg.choices) == {"white", "black"}
 
         test_node = catalog.get_command("test")
-        if test_node:
-            suite_arg = test_node.get_argument("suite")
-            assert suite_arg is not None
-            assert {
-                "fast",
-                "all",
-                "cpp",
-                "mcts",
-                "parity",
-                "guardrails",
-            }.issubset(set(suite_arg.choices))
+        assert test_node is not None, "'test' missing from catalog!"
+        suite_arg = test_node.get_argument("suite")
+        assert suite_arg is not None
+        assert {
+            "fast",
+            "all",
+            "cpp",
+            "mcts",
+            "parity",
+            "guardrails",
+        }.issubset(set(suite_arg.choices))
 
 
 class TestConstraintEngine:

@@ -94,20 +94,23 @@ def test_build_binary_dataset_and_loader(tmp_path):
     train_count, val_count, removed = build_binary_dataset(stream, out_dir)
     assert train_count > 0 or val_count > 0
 
-    # Test loading train dataset if non-empty
+    # Loader half — explicit skip instead of a silent conditional pass when the
+    # deterministic hash split put every sample game into the val split
+    # (audit 2026-11-28 W8 conditional-pass list).
     train_dir = out_dir / "train"
-    if (train_dir / "metadata.json").exists() and train_count > 0:
-        ds = BinaryChessDataset(train_dir)
-        assert len(ds) == train_count
-        sample = ds[0]
-        assert "planes" in sample
-        assert sample["planes"].shape == PLANES_SHAPE
-        assert sample["planes"].dtype == torch.float32
-        assert sample["move"].shape == ()
-        assert 0 <= sample["move"].item() < 4672
-        assert sample["outcome"].item() in (0, 1, 2)
-        assert sample["value_target"].shape == (3,)
-        assert sample["value_target"].dtype == torch.float32
+    if not (train_dir / "metadata.json").exists() or train_count == 0:
+        pytest.skip("all sample games hashed into the val split; no train split produced")
+    ds = BinaryChessDataset(train_dir)
+    assert len(ds) == train_count
+    sample = ds[0]
+    assert "planes" in sample
+    assert sample["planes"].shape == PLANES_SHAPE
+    assert sample["planes"].dtype == torch.float32
+    assert sample["move"].shape == ()
+    assert 0 <= sample["move"].item() < 4672
+    assert sample["outcome"].item() in (0, 1, 2)
+    assert sample["value_target"].shape == (3,)
+    assert sample["value_target"].dtype == torch.float32
 
 
 def test_deduplication_removes_shared_positions(tmp_path):
@@ -178,6 +181,11 @@ def test_gpu_resident_dataloader_cpu_and_cuda(tmp_path):
         assert batch_cuda["ply"].device.type == "cuda"
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="tiered GPU spillover requires CUDA; CPU hosts now SKIP instead of "
+    "passing with zero assertions (audit 2026-11-28 W8 conditional-pass list)",
+)
 def test_gpu_resident_dataloader_tiered_spillover(tmp_path):
     from python.data.dataset import GpuResidentDataLoader
 
@@ -186,26 +194,25 @@ def test_gpu_resident_dataloader_tiered_spillover(tmp_path):
     train_count, val_count, _ = build_binary_dataset(stream, out_dir)
     train_dir = out_dir / "train"
 
-    if torch.cuda.is_available():
-        # Force a tiny max_gpu_memory_gb (e.g. 0.00005 GB = 50 KB) so it forces spillover to RAM
-        loader_tiered = GpuResidentDataLoader(
-            train_dir,
-            batch_size=4,
-            shuffle=True,
-            drop_last=False,
-            device="cuda",
-            storage_dtype=torch.bfloat16,
-            max_gpu_memory_gb=0.00005,
-        )
-        assert loader_tiered.gpu_capacity > 0
-        assert loader_tiered.spillover_count > 0
+    # Force a tiny max_gpu_memory_gb (e.g. 0.00005 GB = 50 KB) so it forces spillover to RAM
+    loader_tiered = GpuResidentDataLoader(
+        train_dir,
+        batch_size=4,
+        shuffle=True,
+        drop_last=False,
+        device="cuda",
+        storage_dtype=torch.bfloat16,
+        max_gpu_memory_gb=0.00005,
+    )
+    assert loader_tiered.gpu_capacity > 0
+    assert loader_tiered.spillover_count > 0
 
-        # Iterate through all batches and verify they yield successfully to GPU
-        total_items = 0
-        for batch in loader_tiered:
-            assert batch["planes"].device.type == "cuda"
-            assert batch["move"].device.type == "cuda"
-            assert batch["value_target"].device.type == "cuda"
-            assert batch["ply"].device.type == "cuda"
-            total_items += batch["planes"].size(0)
-        assert total_items == train_count
+    # Iterate through all batches and verify they yield successfully to GPU
+    total_items = 0
+    for batch in loader_tiered:
+        assert batch["planes"].device.type == "cuda"
+        assert batch["move"].device.type == "cuda"
+        assert batch["value_target"].device.type == "cuda"
+        assert batch["ply"].device.type == "cuda"
+        total_items += batch["planes"].size(0)
+    assert total_items == train_count

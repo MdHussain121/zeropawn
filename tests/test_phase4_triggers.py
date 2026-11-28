@@ -4,9 +4,8 @@ Tests covered:
 - (g) Log-only false-resign check does not halt (warning logged, no exception when false resign > 5%).
 - Draw rate > 70% continues to halt (proves other safety triggers stay locked).
 - (h) Entropy trigger: baseline computed as mean over first 50 steps compared against 20-step rolling average.
-- (h) Min-buffer fill and reuse cap pacing calculations.
 - (f) Parity test: resignation off and tablebase path None produces deterministic identical moves.
-- Passive would-resign logging under t=-0.95, k=4, ply>=30 without game termination.
+- Passive would-resign telemetry under t=-0.95, k=4, ply>=30 without game termination (real play_game path).
 """
 
 from __future__ import annotations
@@ -233,38 +232,11 @@ def test_entropy_trigger_50step_baseline(tmp_path):
         orchestrator.check_safety_triggers({"policy_entropy": 0.60})
 
 
-def test_min_buffer_fill_and_pacing_logic():
-    """Test (h): Min buffer fill logic and max-reuse-ratio pacing calculation."""
-    # Min buffer fill calculation
-    capacity = 500_000
-
-    # Default (0) behaves as 500 backward-compatible seed
-    min_fill_0 = 0
-    target_0 = min_fill_0 if min_fill_0 > 0 else 500
-    assert min(target_0, capacity) == 500
-
-    # Explicit 50,000 waits for 50,000
-    min_fill_50k = 50_000
-    target_50k = min_fill_50k if min_fill_50k > 0 else 500
-    assert min(target_50k, capacity) == 50_000
-
-    # Reuse cap calculation
-    batch_size = 256
-
-    # When total_added = 50,000 positions:
-    total_added = 50_000
-
-    # max_reuse_ratio = 8: target max step = (50000 * 8) // 256 = 1562
-    target_step_8 = max(500, int((total_added * 8) / batch_size))
-    assert target_step_8 == 1562
-
-    # max_reuse_ratio = 16: target max step = (50000 * 16) // 256 = 3125
-    target_step_16 = max(500, int((total_added * 16) / batch_size))
-    assert target_step_16 == 3125
-
-    # Verification: step 2000 is allowed under ratio 16, but throttled under ratio 8
-    assert 2000 <= target_step_16
-    assert 2000 > target_step_8
+# NOTE (audit 2026-11-28 W9 §d): the former test_min_buffer_fill_and_pacing_logic
+# re-implemented the pacing formula in-test and asserted its own arithmetic.
+# Deleted: the production `pacing_target_step` is pinned behaviorally in
+# tests/test_rl_resume_and_pacing.py::test_pacing_target_step_floor_and_scaling
+# (which also pins the ratio-8 scaling this duplicate claimed to cover).
 
 
 def test_resignation_disabled_parity_deterministic():
@@ -303,46 +275,74 @@ def test_resignation_disabled_parity_deterministic():
     assert s2.adjudicated is False
 
 
-def test_passive_would_resign_logging_at_ply_ge_30():
-    """Verify passive would-resign logging triggers when low root value reaches k=4 at ply >= 30,
+class _LowRootClient:
+    """Uniform policy; every leaf evaluates to +1 for the leaf's mover.
 
-    without ending the game by resignation.
+    The MCTS backup negates values per ply, so every parent (including the
+    root) reads ≈ -1 from its own perspective — forcing the resign condition
+    (root_value < -0.95) for the side to move at every search. Same pattern as
+    WinningLeafClient in tests/test_resignation_semantics.py.
     """
-    client = MockInferenceClient()
-    aggregator = WorkerBatchAggregator(client=client, max_batch_size=1, max_wait_ms=1.0)
+
+    def __init__(self, action_size: int = 4672) -> None:
+        self.action_size = action_size
+
+    def evaluate_leaves(self, states: np.ndarray):
+        n = states.shape[0]
+        policy = np.full((n, self.action_size), 1.0 / self.action_size, dtype=np.float32)
+        wdl = np.tile(np.array([40.0, 0.0, 0.0], dtype=np.float32), (n, 1))
+        return policy, wdl, 0
+
+
+def _run_passive_resign_game(game_id: int, max_plies: int):
+    """Play a real game with resignation disabled and the root value stuck below
+    the resign threshold, returning the game summary."""
+    aggregator = WorkerBatchAggregator(client=_LowRootClient(), max_batch_size=1, max_wait_ms=1.0)
     game = SelfPlayGame(
-        game_id=99,
+        game_id=game_id,
         aggregator=aggregator,
         game_type="chess",
-        full_search_sims=5,
-        fast_search_sims=2,
+        full_search_sims=6,
+        fast_search_sims=3,
+        full_search_prob=1.0,
+        # Sample by visit distribution for the whole game: greedy play from a
+        # uniform 6-sim search would repeat positions and end games by threefold
+        # before the ply-30 resign gate can be observed.
+        temp_cutoff_range=(40, 41),
         allow_resignation=False,
         resign_threshold=-0.95,
         consecutive_resign_moves=4,
         min_resign_ply=30,
-        max_plies=35,
+        max_plies=max_plies,
+        use_book=False,
+        seed=game_id,
     )
+    _, summary = game.play_game()
+    return summary
 
-    # Simulate low root values manually
-    game.consecutive_low_root_white = 4
-    game.ply = 28
-    # At ply 28 (< 30), would_have_resigned should NOT trigger
-    assert game.ply < game.min_resign_ply
 
-    game.ply = 30
-    # At ply >= 30 with consecutive_low >= 4:
-    consecutive_low = game.consecutive_low_root_white
-    assert consecutive_low >= game.consecutive_resign_moves
-    assert game.ply >= game.min_resign_ply
-    assert game.allow_resignation is False
+def test_passive_would_resign_logging_at_ply_ge_30():
+    """Passive would-resign telemetry: with resignation disabled, a root value
+    below the resign threshold for k=4 consecutive searches at ply >= 30 must
+    mark the game would-have-resigned WITHOUT terminating it.
 
-    # Simulate trigger
-    if not game.would_have_resigned:
-        game.would_have_resigned = True
-        game.would_have_resigned_side_white = True
+    Drives the real resign-decision path via play_game() — the summary flag is
+    produced by production, not assigned by the test.
+    """
+    # Ply gate closed: the game ends at ply 25 < min_resign_ply=30, so the
+    # resign condition must never fire.
+    early = _run_passive_resign_game(11, max_plies=25)
+    assert early.resigned is False
+    assert early.would_have_resigned is False
 
-    assert game.would_have_resigned is True
-    assert game.would_have_resigned_side_white is True
+    # Ply gate open: the game runs to ply 40; from ply 30 the condition (4
+    # consecutive low roots at ply >= 30) holds for the side to move.
+    late = _run_passive_resign_game(12, max_plies=40)
+    assert late.resigned is False  # passive mode never terminates the game
+    assert len(late.moves) == 40
+    assert late.would_have_resigned is True
+    # White is to move at ply 30 and reads ~-1, so White is the flagged side.
+    assert late.would_have_resigned_side_white is True
 
 
 def test_unexpected_error_handler_logs_traceback(tmp_path, caplog):

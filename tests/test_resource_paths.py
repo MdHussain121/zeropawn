@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from python.common.resource_paths import (
     packaged_data_file,
     resolve_data_file,
@@ -39,9 +41,10 @@ def test_staged_registry_matches_tracked_source():
     staged = packaged_data_file("_data", "checkpoint_registry.json")
     tracked = REPO_ROOT / "docs" / "checkpoint_registry.json"
     if not staged.is_file():
-        # A checkout without staging: the tracked file must still exist.
-        assert tracked.is_file()
-        return
+        # Audit 2026-11-28 W9 §d: explicit skip instead of a silent early return
+        # (the drift assertion must not silently vanish on unstaged checkouts).
+        assert tracked.is_file(), "tracked source must exist even when staging is absent"
+        pytest.skip("staged python/_data copy absent on this checkout (no wheel build staged)")
     assert staged.read_bytes() == tracked.read_bytes(), (
         "python/_data/checkpoint_registry.json drifted from "
         "docs/checkpoint_registry.json — re-run scripts/build_wheel.py (staging step)"
@@ -53,8 +56,9 @@ def test_staged_presets_match_tracked_source():
     staged = packaged_data_file("_data", "presets.json")
     tracked = REPO_ROOT / "configs" / "presets.json"
     if not staged.is_file():
-        assert tracked.is_file()
-        return
+        # Audit 2026-11-28 W9 §d: explicit skip instead of a silent early return.
+        assert tracked.is_file(), "tracked source must exist even when staging is absent"
+        pytest.skip("staged python/_data copy absent on this checkout (no wheel build staged)")
     assert staged.read_bytes() == tracked.read_bytes(), (
         "python/_data/presets.json drifted from configs/presets.json — "
         "re-run scripts/build_wheel.py (staging step)"

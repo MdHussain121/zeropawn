@@ -85,8 +85,11 @@ def test_save_and_resume_checkpoint(tmp_path):
     save_checkpoint(ckpt_file, model, optimizer, sched, step=1, epoch=0, best_val_loss=1.234)
 
     assert ckpt_file.exists()
-    loaded = torch.save, torch.load(ckpt_file, map_location="cpu")
-    data = loaded[1]
+    # Audit 2026-11-28 W10 §d NBT-1: the reload was `loaded = torch.save,
+    # torch.load(...)` — a 2-tuple holding the torch.save FUNCTION in slot 0,
+    # so torch.save was never called here. Load plainly, matching the repo's
+    # resume convention (weights_only=True, train_supervised.py resume path).
+    data = torch.load(ckpt_file, map_location="cpu", weights_only=True)
     assert data["step"] == 1
     assert data["epoch"] == 0
     assert data["best_val_loss"] == 1.234

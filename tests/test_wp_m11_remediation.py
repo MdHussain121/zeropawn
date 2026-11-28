@@ -394,23 +394,49 @@ class TestZC262ModelsDownloadSafeResolve:
         captured = capsys.readouterr()
         assert "Invalid download destination" in captured.out or "NUL byte" in captured.out
 
-    def test_valid_custom_destination_accepted(self, tmp_path, monkeypatch):
-        # A valid custom destination inside tmp_path / repo root
-        valid_dest = tmp_path / "my_custom_model.pt"
+    def test_valid_custom_destination_accepted(self, tmp_path, monkeypatch, capsys):
+        """A custom destination inside the temp dir passes safe_resolve (ZC-262)
+        and the verify path runs against the file at that destination.
 
-        # Mock urllib and download to avoid network requests
-        monkeypatch.setattr("urllib.request.urlopen", MagicMock())
-        monkeypatch.setattr("urllib.request.Request", MagicMock())
+        (Audit 2026-11-28 W10 §d NBT-2: this test previously asserted nothing.)
+        """
+        import hashlib
+
+        content = b"ZeroPawn custom-destination probe checkpoint"
+        valid_dest = tmp_path / "my_custom_model.pt"
+        valid_dest.write_bytes(content)
+        expected_sha = hashlib.sha256(content).hexdigest().upper()
+
+        # Deterministic single-entry catalog: no network, no release artifacts.
+        fake_spec = {
+            "name": "Probe Model",
+            "filename": "probe_model.pt",
+            "sha256": expected_sha,
+            "lineage_note": "test probe",
+            "registry_id": "probe",
+            "registry_status": "verified",
+            "designated": True,
+        }
+        monkeypatch.setattr(
+            "python.cli.commands_models.build_model_catalog",
+            lambda: {"finetuned": fake_spec},
+        )
 
         args = argparse.Namespace(
             model="finetuned",
             output=str(valid_dest),
-            verify_only=True,  # verify_only avoids actual download
+            verify_only=True,  # verify_only verifies the local file, no download
             url=None,
             allow_superseded=False,
         )
 
-        # verify_only with non-existent file reports missing / returns non-zero, but does NOT fail with invalid path error
         ret = run_models_download(args)
-        # Should not fail with path validation error (code 1 from path validation)
-        # With verify_only on non-existent file, it exits cleanly or reports missing
+        assert ret == 0
+
+        captured = capsys.readouterr()
+        # The rich console wraps long lines, so compare whitespace-stripped text.
+        flat = "".join(captured.out.split())
+        assert "Invaliddownloaddestination" not in flat
+        assert valid_dest.name in flat, "verify must run against the custom destination"
+        assert "ChecksumVerified" in flat
+        assert expected_sha in flat

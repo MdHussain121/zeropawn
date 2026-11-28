@@ -93,57 +93,12 @@ def test_uci_position_moves_path_preserves_repetition():
         pass
 
 
-def test_match_runner_eval_callback_uses_live_history():
-    """The MatchRunner eval callback must encode the live game (history
-    included), matching the self-play encoder bit-for-bit on a repeated
-    position."""
-    import torch
-
-    from python.eval.match_runner import MatchRunner
-
-    model = _tiny_uniform_model()
-    runner = MatchRunner(
-        model=model,
-        device="cpu",
-        stockfish_path="tools/stockfish.exe",
-        stockfish_nodes=1,
-        mcts_sims=1,
-        openings_path="data/openings/eval_openings_50.epd",
-        num_workers=1,
-        search_mode="serial",
-        use_book=False,
-    )
-    try:
-        game = zeropawn_cpp.ChessGame()
-        _play(game, ["g1f3", "g8f6", "f3g1", "f6g8"])
-        # Direct encoder (the self-play/training reference).
-        reference = zeropawn_cpp.encode_state(game)
-        # The runner's callback (the play path under test).
-        policy, value = runner._eval_callback(game)
-        # The callback returns a policy over the full action space; what we
-        # pin here is that it did not rebuild from FEN: rebuild-with-history
-        # is unobservable through the policy, so instead compare the encoder
-        # the runner uses by re-encoding via the same API the callback calls.
-        direct_again = zeropawn_cpp.encode_state(game)
-        assert np.array_equal(reference, direct_again)
-        assert _plane18(reference) == 1.0
-        # And the callback produced a usable full-size policy.
-        assert len(policy) == 4672
-        assert abs(float(np.sum(policy)) - 1.0) < 1e-3
-    finally:
-        runner.close()
-
-
-def _tiny_uniform_model():
-    """A real ChessNet (12x128 is the architecture contract; small is fine —
-    only shapes matter for the eval-callback path)."""
-    import torch
-
-    from python.model.chess_net import ChessNet
-
-    model = ChessNet(num_blocks=1, num_filters=8)
-    model.eval()
-    return model
+# NOTE (audit 2026-11-28 W9 §d B1.5): the former
+# test_match_runner_eval_callback_uses_live_history asserted
+# np.array_equal(encode_state(game), encode_state(game)) — the same
+# deterministic call twice. Deleted: the MatchRunner eval-callback history
+# property (serial AND batched paths) is genuinely proven by the EncodeSpy at
+# tests/test_repetition_plane_parity.py::test_match_runner_callbacks_encode_history_game.
 
 
 def test_threefold_repetition_adjudicated_in_cpp_game():

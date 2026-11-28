@@ -21,10 +21,9 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
-import chess
 
 from python.eval.stats import (
     score_to_elo,
@@ -58,115 +57,108 @@ class TestF01CapScoringRemediation:
         assert _compute_material_balance(white_extra_q, [], True) == 9
         assert _compute_material_balance(white_extra_q, [], False) == -9
 
-    def test_cap_classification_in_match_results(self):
-        """Mock games: verify capped games are excluded from primary WDL tally and score."""
-        mock_model = MagicMock()
-        mock_model.parameters.return_value = [MagicMock()]
+    def test_cap_classification_in_match_results(self, tmp_path, monkeypatch):
+        """Drive the real ``MatchRunner.run_match`` scoring path (F-01): constructed
+        game results flow through the shared classifier so capped games are tallied
+        separately and excluded from the primary WDL tally and score.
+
+        Scenario: 4 openings x 2 paired games (engine color inverted per pair) —
+          pair 0: engine wins both colors (decisive)
+          pair 1: engine loses both colors (decisive)
+          pair 2: two genuine rule draws (stalemate / threefold)
+          pair 3: both games hit the ply cap (max_plies_cap -> "capped")
+        """
+        import python.eval.match_runner as mr
+        from python.model.chess_net import ChessNet
+        from python.eval.match_runner import classify_game_records
+
+        class FakeContext:
+            def __init__(self, *args, **kwargs):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        monkeypatch.setattr(mr, "MatchWorkerContext", FakeContext)
+
+        openings_file = tmp_path / "openings.epd"
+        fens = [
+            f"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 {i + 1}"
+            for i in range(4)
+        ]
+        openings_file.write_text("\n".join(fens) + "\n", encoding="utf-8")
 
         runner = MatchRunner(
-            model=mock_model,
+            model=ChessNet(num_blocks=1, num_filters=8),
             device="cpu",
-            stockfish_path="tools/stockfish.exe",
+            stockfish_path="nonexistent_stockfish.exe",
+            stockfish_nodes=1,
+            mcts_sims=1,
+            openings_path=str(openings_file),
             num_workers=1,
+            search_mode="serial",
             cap_policy="exclude",
         )
 
-        mock_games = [
-            {
-                "game_idx": 1,
-                "engine_color": "white",
-                "result": "1-0",
-                "outcome_class": "decisive",
-                "termination_reason": "checkmate",
-                "material_balance_engine": 5,
-            },
-            {
-                "game_idx": 2,
-                "engine_color": "black",
-                "result": "0-1",
-                "outcome_class": "decisive",
-                "termination_reason": "checkmate",
-                "material_balance_engine": 3,
-            },
-            {
-                "game_idx": 3,
-                "engine_color": "white",
-                "result": "0-1",
-                "outcome_class": "decisive",
-                "termination_reason": "checkmate",
-                "material_balance_engine": -4,
-            },
-            {
-                "game_idx": 4,
-                "engine_color": "black",
-                "result": "1-0",
-                "outcome_class": "decisive",
-                "termination_reason": "checkmate",
-                "material_balance_engine": -6,
-            },
-            {
-                "game_idx": 5,
-                "engine_color": "white",
-                "result": "1/2-1/2",
-                "outcome_class": "genuine_draw",
-                "termination_reason": "stalemate",
-                "material_balance_engine": 0,
-            },
-            {
-                "game_idx": 6,
-                "engine_color": "black",
-                "result": "1/2-1/2",
-                "outcome_class": "genuine_draw",
-                "termination_reason": "threefold_repetition",
-                "material_balance_engine": 0,
-            },
-            {
-                "game_idx": 7,
-                "engine_color": "white",
-                "result": "*",
-                "outcome_class": "capped",
-                "termination_reason": "max_plies_cap",
-                "material_balance_engine": -3,
-            },
-            {
-                "game_idx": 8,
-                "engine_color": "black",
-                "result": "*",
-                "outcome_class": "capped",
-                "termination_reason": "max_plies_cap",
-                "material_balance_engine": 4,
-            },
-        ]
+        def fake_play(
+            opening_fen,
+            engine_is_white,
+            ctx,
+            max_plies=150,
+            game_seed=None,
+            move_log=None,
+            info_log=None,
+        ):
+            idx = fens.index(opening_fen)
+            if idx == 0:
+                return "1-0" if engine_is_white else "0-1"  # engine wins as both colors
+            if idx == 1:
+                return "0-1" if engine_is_white else "1-0"  # engine loses as both colors
+            if idx == 2:
+                if info_log is not None:
+                    info_log["outcome_class"] = "genuine_draw"
+                    info_log["termination_reason"] = (
+                        "stalemate" if engine_is_white else "threefold_repetition"
+                    )
+                return "1/2-1/2"
+            # Pair 3: ply cap reached without a decisive or rule-based outcome.
+            if info_log is not None:
+                info_log["outcome_class"] = "capped"
+                info_log["termination_reason"] = "max_plies_cap"
+                info_log["final_material_balance"] = -3 if engine_is_white else 4
+            return "inconclusive"  # cap_policy="exclude" board string
 
-        total = len(mock_games)
-        wins = sum(
-            1
-            for g in mock_games
-            if g["result"] in ("1-0", "0-1")
-            and (
-                (g["result"] == "1-0" and g["engine_color"] == "white")
-                or (g["result"] == "0-1" and g["engine_color"] == "black")
-            )
-        )
-        genuine_draws = sum(1 for g in mock_games if g.get("outcome_class") == "genuine_draw")
-        capped = sum(1 for g in mock_games if g.get("outcome_class") == "capped")
-        losses = 2
+        monkeypatch.setattr(runner, "_play_game_worker", fake_play)
 
-        assert wins == 2
-        assert losses == 2
-        assert genuine_draws == 2
-        assert capped == 2
+        res = runner.run_match(num_openings=4)
+        assert res["interrupted"] is False
 
-        effective_games = wins + genuine_draws + losses
-        assert effective_games == 6
-        primary_score = (wins + 0.5 * genuine_draws) / effective_games
-        assert primary_score == 0.5  # Exactly 50.0%
+        # The shared classifier's tally over the records run_match actually produced.
+        counts = classify_game_records(res["games"])
+        assert counts == {
+            "decisive_wins": 2,
+            "decisive_losses": 2,
+            "genuine_draws": 2,
+            "capped_games": 2,
+            "forfeit_wins": 0,
+            "forfeit_losses": 0,
+            "uncounted_games": 0,
+        }
+        assert res["capped_games"] == 2
 
-        # Sensitivity analyses:
-        score_as_draw = (wins + 0.5 * (genuine_draws + capped)) / total
-        score_as_loss = (wins + 0.5 * genuine_draws) / total
-        assert score_as_draw == 0.5
-        assert score_as_loss == 0.375
+        # Capped games are excluded from the primary tally: 6 effective games.
+        assert res["engine_wins"] == 2
+        assert res["engine_draws"] == 2
+        assert res["engine_losses"] == 2
+        assert res["effective_games"] == 6
+        assert res["primary_score"] == 0.5  # Exactly 50.0%
+
+        # Sensitivity analyses recomputed by production over the 2 capped games:
+        sens = res["sensitivity_analysis"]
+        assert sens["capped_as_draw"]["n"] == 8 and sens["capped_as_draw"]["score"] == 0.5
+        assert sens["capped_as_loss"]["n"] == 8 and sens["capped_as_loss"]["score"] == 0.375
+        # Material adjudication: white cap at -3 -> loss, black cap at +4 -> win.
+        assert sens["capped_by_material"]["n"] == 8 and sens["capped_by_material"]["score"] == 0.5
 
 
 class TestF02CliPersistenceAndInterruption:
@@ -365,54 +357,201 @@ class TestF09OpeningSuiteUniqueness:
 
 
 class TestF11Phase4PromotionGate:
-    """F-11: Phase 4 promotion gate rejects unverified promotions when SPRT is disabled."""
+    """F-11: Phase 4 promotion gate rejects promotion without statistical validation."""
 
-    def test_promotion_gate_rejects_without_sprt(self):
+    def test_promotion_gate_rejects_unvalidated_and_accepts_validated(self):
+        """Drive the real ``Phase4Orchestrator._promotion_gate``: every promotion
+        claim without complete, statistically significant evidence must be rejected;
+        a fully validated record must be accepted (positive control)."""
         from scripts.run_phase4_rl import Phase4Orchestrator
 
         orch = Phase4Orchestrator.__new__(Phase4Orchestrator)
         orch.promotion_min_games = 100
         orch.promotion_min_score = 0.55
-        orch.promotion_sprt_max_games = 0
-        orch.allow_unverified_promotion = False
-        orch._baseline_puzzle_rate = None
-        orch.puzzle_noise_band = 0.02
+        orch._baseline_puzzle_rate = 0.70
+        orch.puzzle_noise_band = 0.02  # retention band = max(2*0.02, 0.03) = 0.04
 
-        match_res = {
-            "total_games": 100,
-            "completed_games": 100,
-            "engine_score": 0.60,
-            "interrupted": False,
-        }
-
-        eligible, reason = orch._promotion_gate(match_res, puzzle_rate=0.70)
-        assert eligible is True
-
-        if orch.promotion_sprt_max_games > 0:
-            promotion_allowed = True
-        elif not orch.allow_unverified_promotion:
-            promotion_allowed = False
-        else:
-            promotion_allowed = True
-
-        assert promotion_allowed is False, (
-            "Promotion must be rejected when SPRT disabled and unverified promotion not allowed"
+        # Negative control 1: interrupted match is never a promotion signal.
+        ok, reason = orch._promotion_gate(
+            {
+                "total_games": 100,
+                "completed_games": 100,
+                "engine_score": 0.60,
+                "interrupted": True,
+            },
+            puzzle_rate=0.70,
         )
+        assert ok is False
+        assert "interrupted" in reason
+
+        # Negative control 2: insufficient sample.
+        ok, reason = orch._promotion_gate(
+            {
+                "total_games": 99,
+                "completed_games": 99,
+                "engine_score": 0.60,
+                "interrupted": False,
+            },
+            puzzle_rate=0.70,
+        )
+        assert ok is False
+        assert "insufficient sample" in reason
+
+        # Negative control 3: score below threshold.
+        ok, reason = orch._promotion_gate(
+            {
+                "total_games": 100,
+                "completed_games": 100,
+                "engine_score": 0.54,
+                "interrupted": False,
+            },
+            puzzle_rate=0.70,
+        )
+        assert ok is False
+        assert "engine score" in reason
+
+        # Negative control 4: incomplete match record.
+        ok, reason = orch._promotion_gate(
+            {
+                "total_games": 100,
+                "completed_games": 97,
+                "engine_score": 0.60,
+                "interrupted": False,
+            },
+            puzzle_rate=0.70,
+        )
+        assert ok is False
+        assert "incomplete" in reason
+
+        # Negative control 5: no statistical significance (Elo CI lower bound <= 0)
+        # — the gate-level rejection behind "promotion requires validation".
+        ok, reason = orch._promotion_gate(
+            {
+                "total_games": 100,
+                "completed_games": 100,
+                "engine_score": 0.60,
+                "elo_ci_lower": -35.0,
+                "interrupted": False,
+            },
+            puzzle_rate=0.70,
+        )
+        assert ok is False
+        assert "Elo 95% CI lower bound" in reason
+
+        # Negative control 6: candidate lost baseline puzzle strength.
+        ok, reason = orch._promotion_gate(
+            {
+                "total_games": 100,
+                "completed_games": 100,
+                "engine_score": 0.60,
+                "elo_ci_lower": 15.0,
+                "interrupted": False,
+            },
+            puzzle_rate=0.60,  # below 0.70 - 0.04 retention band
+        )
+        assert ok is False
+        assert "below baseline retention" in reason
+
+        # Positive control: complete, significant, strength-retained record is accepted.
+        ok, reason = orch._promotion_gate(
+            {
+                "total_games": 100,
+                "completed_games": 100,
+                "engine_score": 0.60,
+                "elo_ci_lower": 15.0,
+                "interrupted": False,
+            },
+            puzzle_rate=0.70,
+        )
+        assert ok is True, reason
+        assert "100 games" in reason
 
 
 class TestF12ColorBalancing:
     """F-12: Opening matches play exact balanced pairs per opening (White & Black)."""
 
-    def test_paired_openings_exact_color_inversion(self):
-        fens = ["fen_1", "fen_2"]
-        pairs = []
-        for idx, fen in enumerate(fens):
-            pairs.append((idx, fen, True))
-            pairs.append((idx, fen, False))
+    def test_run_match_assigns_exact_color_inverted_pairs(self, tmp_path, monkeypatch):
+        """Drive the real ``MatchRunner.run_match`` paired mode: every opening must
+        be played exactly twice by production — once with the engine as White and
+        once as Black — and the completed records must come back paired per
+        opening with the engine-White game first (ZC-029 pair structure)."""
+        import python.eval.match_runner as mr
+        from python.model.chess_net import ChessNet
 
-        assert len(pairs) == 4
-        assert pairs[0][2] is True and pairs[1][2] is False
-        assert pairs[2][2] is True and pairs[3][2] is False
+        class FakeContext:
+            def __init__(self, *args, **kwargs):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        monkeypatch.setattr(mr, "MatchWorkerContext", FakeContext)
+
+        openings_file = tmp_path / "openings.epd"
+        fens = [
+            f"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 {i + 1}"
+            for i in range(3)
+        ]
+        openings_file.write_text("\n".join(fens) + "\n", encoding="utf-8")
+
+        runner = MatchRunner(
+            model=ChessNet(num_blocks=1, num_filters=8),
+            device="cpu",
+            stockfish_path="nonexistent_stockfish.exe",
+            stockfish_nodes=1,
+            mcts_sims=1,
+            openings_path=str(openings_file),
+            num_workers=1,
+            search_mode="serial",
+        )
+
+        played: list[tuple[str, bool]] = []
+
+        def fake_play(
+            opening_fen,
+            engine_is_white,
+            ctx,
+            max_plies=150,
+            game_seed=None,
+            move_log=None,
+            info_log=None,
+        ):
+            played.append((opening_fen, engine_is_white))
+            # Engine wins as White; the color-inverted reply is a loss as Black
+            # (board result "1-0" = White won = engine-as-Black lost).
+            return "1-0"
+
+        monkeypatch.setattr(runner, "_play_game_worker", fake_play)
+
+        res = runner.run_match(num_openings=3)
+        assert res["interrupted"] is False
+
+        # Production assigned exactly one White-side and one Black-side game per
+        # opening (exact color inversion, no color doubled or skipped).
+        per_fen: dict[str, set[bool]] = {}
+        for fen, engine_is_white in played:
+            per_fen.setdefault(fen, set()).add(engine_is_white)
+        assert len(played) == 6
+        assert per_fen == {fen: {True, False} for fen in fens}
+
+        # Returned records are paired per opening, engine-White game first.
+        games = res["games"]
+        assert len(games) == 6
+        for i in range(0, 6, 2):
+            white_game, black_game = games[i], games[i + 1]
+            assert white_game["opening_idx"] == black_game["opening_idx"] == i // 2
+            assert white_game["opening_fen"] == black_game["opening_fen"]
+            assert white_game["engine_is_white"] is True
+            assert black_game["engine_is_white"] is False
+
+        # The inverted pair scores symmetrically: engine win + engine loss -> 0.5.
+        assert res["engine_wins"] == 3
+        assert res["engine_losses"] == 3
+        assert res["engine_draws"] == 0
+        assert res["primary_score"] == 0.5
+        # ZC-029: all three pairs are complete and uncapped, so all score.
+        assert res["pairing_analysis"]["pair_count"] == 3
+        assert res["pairing_analysis"]["total_games"] == 6
 
 
 class TestF13SprtMathematicalAccuracy:

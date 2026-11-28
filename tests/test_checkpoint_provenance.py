@@ -198,25 +198,37 @@ def test_inference_server_init_fails_closed_on_missing_checkpoint(tmp_path):
         InferenceServer(checkpoint_path=str(tmp_path / "absent.pt"), device="cpu")
 
 
+def _artifact_root_candidates() -> list[Path]:
+    """Artifact-root candidates for the gitignored models/ tree: the checkout
+    root first; for linked-worktree runs an alternate root can be supplied via
+    ZEROPAWN_MAIN_WORKTREE instead of a hardcoded path. Shared by this file's
+    registry-vs-disk test and tests/test_privacy_portable_paths.py."""
+    import os
+
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [repo_root]
+    main_tree = os.environ.get("ZEROPAWN_MAIN_WORKTREE")
+    if main_tree:
+        candidates.append(Path(main_tree))
+    return candidates
+
+
+def _resolve_artifact_root() -> "Path | None":
+    """First candidate carrying models/manifest.json, else None."""
+    return next(
+        (c for c in _artifact_root_candidates() if (c / "models" / "manifest.json").is_file()),
+        None,
+    )
+
+
 def test_bundled_registry_matches_disk_when_artifacts_present():
     """Every committed registry entry marked verified must match the actual
     artifact on disk, and when the registry certifies no verified artifact
     (the post-cleanup state since commit 7099019) default checkpoint
     resolution must fail closed instead of silently substituting.
     (Skipped on checkouts without the gitignored models/ directory.)"""
-    import os
-
     repo_root = Path(__file__).resolve().parent.parent
-    # Artifacts live in the gitignored models/ tree. On the canonical checkout
-    # repo_root itself contains it; for linked-worktree runs an alternate root
-    # can be supplied via ZEROPAWN_MAIN_WORKTREE instead of a hardcoded path.
-    candidates = [repo_root]
-    main_tree = os.environ.get("ZEROPAWN_MAIN_WORKTREE")
-    if main_tree:
-        candidates.append(Path(main_tree))
-    artifact_root = next(
-        (c for c in candidates if (c / "models" / "manifest.json").is_file()), None
-    )
+    artifact_root = _resolve_artifact_root()
     if artifact_root is None:
         pytest.skip("models/ artifacts not present on this checkout")
     registry = json.loads(
