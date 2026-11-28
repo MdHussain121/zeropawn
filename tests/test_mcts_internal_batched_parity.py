@@ -499,17 +499,32 @@ def test_sa401_zero_simulations_raises_valueerror_and_skips_batches():
 # ---------------------------------------------------------------------------
 
 
-def test_sa401_nan_policy_falls_back_to_uniform_parity():
-    """NaN policy entries make the normalization sum fail the >1e-8 guard in
-    BOTH implementations, which must identically fall back to uniform priors
-    over legal actions — exact parity must survive degenerate NN output."""
+def test_sa401_nan_policy_rejected_on_every_evaluator_path():
+    """(Retargeted during the 2026-11-28 verification — audit NB-3 fix.)
+
+    The pre-2026-11-28 contract pinned a uniform-prior FALLBACK for NaN policy
+    entries ("normalization sum fails the >1e-8 guard in both implementations").
+    Audit 2026-11-28 NB-3 remediated the binding-level asymmetry by hoisting
+    the L-1 RawBatchEvaluator isfinite rejection to ALL evaluator adapter
+    paths, making the fail-closed rejection the single contract: a non-finite
+    policy must raise RuntimeError before any prior-mask fallback can silently
+    substitute uniform priors (the silent fallback is precisely the corruption
+    NB-3 exists to prevent — search would run on fabricated uniform priors
+    with no diagnostic). The scalar-evaluator and batch-evaluator paths are
+    both exercised through the real pybind adapters here; the RawBatchEvaluator
+    path's rejection is pinned by the batched-evaluator contract suite.
+    """
     game = zeropawn_cpp.ChessGame()
     eval_fn = _scripted_eval(80, game.num_actions(), policy_mode="nan")
-    batch_fn = _batch_wrapper(eval_fn, max_batch=4)
 
-    prod = zeropawn_cpp.MCTS(_prod_cfg(4)).search(game.clone(), 24, eval_fn, batch_fn)
-    ref = ref_mcts.reference_internal_batched_search(game.clone(), 24, eval_fn, _ref_cfg(), 4)
-    _assert_parity(prod, ref, 24, 4, game.legal_actions(), game.num_actions())
+    # Scalar-evaluator path: rejection before any search state is mutated.
+    with pytest.raises(RuntimeError, match="non-finite"):
+        zeropawn_cpp.MCTS(_prod_cfg(4)).search(game.clone(), 24, eval_fn)
+
+    # Batch-evaluator path: same rejection semantics through the batch adapter.
+    batch_fn = _batch_wrapper(eval_fn, max_batch=4)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        zeropawn_cpp.MCTS(_prod_cfg(4)).search(game.clone(), 24, eval_fn, batch_fn)
 
 
 def test_sa401_nan_value_raises_runtime_error_and_unwinds_vl():
