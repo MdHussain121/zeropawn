@@ -63,11 +63,9 @@ SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh"}
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from python.common.hashio import sha256_file
+
+    return sha256_file(path)
 
 
 def _utc_iso(ts: float) -> str:

@@ -110,11 +110,12 @@ class ProductionWriteTicket:
         return f"ticket({self.issued_by}: {self.reason})"
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
 def repo_root() -> Path:
     """Repository root discovered from this file's location (never the CWD)."""
-    from python.cli.common import REPO_ROOT
-
-    return Path(REPO_ROOT)
+    return REPO_ROOT
 
 
 def production_artifact_root() -> Path:

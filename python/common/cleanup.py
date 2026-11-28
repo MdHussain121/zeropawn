@@ -59,34 +59,30 @@ def _rm_file(path: Path) -> bool:
         return False
 
 
-def is_file_locked_or_in_use(path: Path) -> bool:
-    """Check if a file or its companion lock file is actively locked by a running process (ZC-237)."""
-    path = Path(path)
-    if not path.is_file():
-        return False
+def _is_lock_held(path: Path, mode: str = "a+b") -> bool:
+    """Return True if *path* cannot be exclusively locked right now."""
     from python.common.artifacts import _lock_file_handle, _unlock_file_handle
 
-    # 1. Check companion lock file (<path>.lock)
-    lock_path = path.with_name(path.name + ".lock")
-    if lock_path.is_file():
-        try:
-            with open(lock_path, "a+b") as fh:
-                if not _lock_file_handle(fh):
-                    return True
-                _unlock_file_handle(fh)
-        except (PermissionError, OSError):
-            return True
-
-    # 2. Check the file itself for write/exclusive access
     try:
-        with open(path, "r+b") as fh:
+        with open(path, mode) as fh:
             if not _lock_file_handle(fh):
                 return True
             _unlock_file_handle(fh)
     except (PermissionError, OSError):
         return True
-
     return False
+
+
+def is_file_locked_or_in_use(path: Path) -> bool:
+    """Check if a file or its companion lock file is actively locked by a running process (ZC-237)."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+
+    lock_path = path.with_name(path.name + ".lock")
+    if lock_path.is_file() and _is_lock_held(lock_path, "a+b"):
+        return True
+    return _is_lock_held(path, "r+b")
 
 
 def is_buffer_in_use(buf: Path) -> bool:
@@ -94,26 +90,12 @@ def is_buffer_in_use(buf: Path) -> bool:
     buf = Path(buf)
     if not buf.is_dir():
         return False
-    from python.common.artifacts import _lock_file_handle, _unlock_file_handle
 
-    # 1. Check all lockfiles in buffer directory (*.lock)
     for lock_path in buf.glob("*.lock"):
-        if lock_path.is_file():
-            try:
-                with open(lock_path, "a+b") as fh:
-                    if not _lock_file_handle(fh):
-                        return True
-                    _unlock_file_handle(fh)
-            except (PermissionError, OSError):
-                return True
-
-    # 2. Check if any buffer file is held/in-use
-    for name in BUFFER_FILES:
-        p = buf / name
-        if p.is_file() and is_file_locked_or_in_use(p):
+        if lock_path.is_file() and _is_lock_held(lock_path, "a+b"):
             return True
 
-    return False
+    return any((buf / name).is_file() and is_file_locked_or_in_use(buf / name) for name in BUFFER_FILES)
 
 
 def cleanup_buffer(buffer_dir: str | Path) -> dict[str, int]:

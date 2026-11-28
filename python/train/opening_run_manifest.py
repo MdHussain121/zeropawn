@@ -121,13 +121,11 @@ def _record_source_manifest(
     source_name: str, file_path: Union[str, Path], count: int
 ) -> Dict[str, Any]:
     """Record source manifest with chunked SHA-256 over entire file (ZC-275)."""
+    from python.common.hashio import sha256_file
+
     p = Path(file_path)
     try:
-        hasher = hashlib.sha256()
-        with open(p, "rb") as f:
-            while chunk := f.read(1024 * 1024):  # 1MB chunked stream over entire file
-                hasher.update(chunk)
-        h = hasher.hexdigest()
+        h = sha256_file(p)
         size = p.stat().st_size
     except Exception:
         h = "unknown"

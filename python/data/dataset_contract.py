@@ -18,7 +18,6 @@ inferred from directory names alone.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -218,11 +217,9 @@ def classify_role(
 
 def sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
     """Streamed SHA-256 of a file (hex digest)."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(chunk_size):
-            h.update(chunk)
-    return h.hexdigest()
+    from python.common.hashio import sha256_file as _sha256_file
+
+    return _sha256_file(path, chunk_size=chunk_size)
 
 
 def file_identity(path: Path) -> Dict[str, Any]:

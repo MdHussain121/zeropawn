@@ -851,6 +851,31 @@ class SelfPlayGame:
         self.moves_uci: List[str] = []
         self._last_model_version = getattr(self.aggregator, "last_model_version", 0)
 
+    def _try_adjudicate_tablebase(
+        self,
+    ) -> Optional[tuple[str, Optional[bool], Optional[int], Optional[int]]]:
+        """Probe tablebase for the current position; return result tuple if adjudicated."""
+        if (
+            self.adjudicator is None
+            or self.game_type != "chess"
+            or self.game.is_terminal()
+        ):
+            return None
+        probe_res, probe_meta = self.adjudicator.probe(self.game.get_fen())
+        if probe_res is None:
+            return None
+        stm_white = self.game.side_to_move()
+        if probe_res == 1:
+            white_won: Optional[bool] = stm_white
+            game_result = "1-0" if stm_white else "0-1"
+        elif probe_res == -1:
+            white_won = not stm_white
+            game_result = "0-1" if stm_white else "1-0"
+        else:
+            white_won = None
+            game_result = "1/2-1/2"
+        return game_result, white_won, probe_meta.get("piece_count"), probe_meta.get("raw_wdl")
+
     def play_game(self) -> Tuple[List[SavedPosition], GameSummary]:
         """Play the full game to completion, resignation, or shutdown abort."""
         from python.eval.match_runner import assert_search_mode_supported
@@ -900,34 +925,13 @@ class SelfPlayGame:
                         self.ply += 1
                         self.book_plies += 1
 
-                        # Clean interaction with tb_adjudicate (book does not interfere)
-                        if (
-                            self.adjudicator is not None
-                            and self.game_type == "chess"
-                            and not self.game.is_terminal()
-                        ):
-                            fen = self.game.get_fen()
-                            probe_res, probe_meta = self.adjudicator.probe(fen)
-                            if probe_res is not None:
-                                adjudicated = True
-                                cut_ply = self.ply
-                                cut_piece_count = probe_meta.get("piece_count")
-                                raw_wdl = probe_meta.get("raw_wdl")
-                                stm_white = self.game.side_to_move()
-                                if probe_res == 1:
-                                    white_won = True if stm_white else False
-                                    game_result = "1-0" if stm_white else "0-1"
-                                elif probe_res == -1:
-                                    white_won = False if stm_white else True
-                                    game_result = "0-1" if stm_white else "1-0"
-                                else:
-                                    white_won = None
-                                    game_result = "1/2-1/2"
-                                termination_reason = "tablebase_adjudication"
-
-                        if adjudicated:
+                        tb_outcome = self._try_adjudicate_tablebase()
+                        if tb_outcome is not None:
+                            adjudicated = True
+                            cut_ply = self.ply
+                            game_result, white_won, cut_piece_count, raw_wdl = tb_outcome
+                            termination_reason = "tablebase_adjudication"
                             break
-                        # Skip MCTS / temperature / recording for this ply; continue loop
                         continue
 
             # 1. State encoding
@@ -1073,31 +1077,13 @@ class SelfPlayGame:
             self.game.apply_action(chosen_action)
             self.ply += 1
 
-            # Tablebase adjudication check (after move applied)
-            if (
-                self.adjudicator is not None
-                and self.game_type == "chess"
-                and not self.game.is_terminal()
-            ):
-                fen = self.game.get_fen()
-                probe_res, probe_meta = self.adjudicator.probe(fen)
-                if probe_res is not None:
-                    adjudicated = True
-                    cut_ply = self.ply
-                    cut_piece_count = probe_meta.get("piece_count")
-                    raw_wdl = probe_meta.get("raw_wdl")
-                    stm_white = self.game.side_to_move()
-                    if probe_res == 1:
-                        white_won = True if stm_white else False
-                        game_result = "1-0" if stm_white else "0-1"
-                    elif probe_res == -1:
-                        white_won = False if stm_white else True
-                        game_result = "0-1" if stm_white else "1-0"
-                    else:
-                        white_won = None
-                        game_result = "1/2-1/2"
-                    termination_reason = "tablebase_adjudication"
-                    break
+            tb_outcome = self._try_adjudicate_tablebase()
+            if tb_outcome is not None:
+                adjudicated = True
+                cut_ply = self.ply
+                game_result, white_won, cut_piece_count, raw_wdl = tb_outcome
+                termination_reason = "tablebase_adjudication"
+                break
 
         # ── Shutdown/abort detection (audit SR-01) ─────────────────────────
         # The play loop also exits when the aggregator stops serving

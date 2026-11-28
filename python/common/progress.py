@@ -374,22 +374,9 @@ def error_block(
 
 def git_commit(short: bool = True) -> str:
     """Short HEAD hash, or ``"unknown"`` when git is unavailable."""
-    import subprocess
+    from python.common.hashio import git_commit as _git_commit
 
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--short" if short else "HEAD", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        text = out.stdout.strip()
-        return text if text else "unknown"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        # subprocess.SubprocessError covers TimeoutExpired (a hung git, audit
-        # 2026-11-28 w5 NB-1): a missing commit id degrades to "unknown"
-        # instead of crashing every CLI header that calls run_context.
-        return "unknown"
+    return _git_commit(short=short)
 
 
 def run_context(operation: str) -> dict:

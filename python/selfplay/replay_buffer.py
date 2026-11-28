@@ -1693,8 +1693,6 @@ class ReplayBuffer:
         deliberate, explicit operation (data-freeze verification, forensic
         checks) — it is never run on the hot path and never on load.
         """
-        import hashlib
-
         if not self.in_memory:
             for name in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
                 arr = getattr(self, name, None)
@@ -1703,16 +1701,14 @@ class ReplayBuffer:
                         arr.flush()
                     except (ValueError, OSError):
                         logger.debug("checksum pre-flush failed for %s", name, exc_info=True)
+        from python.common.hashio import sha256_file
+
         sums: Dict[str, str] = {}
         for key in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
             path = self.paths[key]
             if not path.exists():
                 continue
-            h = hashlib.sha256()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(chunk_bytes), b""):
-                    h.update(chunk)
-            sums[key] = h.hexdigest()
+            sums[key] = sha256_file(path, chunk_size=chunk_bytes)
         return sums
 
     def write_shard_checksums(self) -> Dict[str, str]:

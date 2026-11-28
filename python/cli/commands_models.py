@@ -340,9 +340,9 @@ def run_models_export(args: argparse.Namespace) -> int:
 
     _atomic_torch_save(export_payload, out_p)
 
-    # Compute SHA256
-    with open(out_p, "rb") as f:
-        sha = hashlib.sha256(f.read()).hexdigest()
+    from python.common.hashio import sha256_file
+
+    sha = sha256_file(out_p)
 
     console.print(f"[bold green]Model exported to {out_p}[/bold green]")
     console.print(f"[dim]SHA-256: {sha}[/dim]")
@@ -569,11 +569,9 @@ def run_models_download(args: argparse.Namespace) -> int:
     import urllib.request
 
     def sha256_of(path: Path) -> str:
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            while chunk := f.read(1024 * 1024):
-                h.update(chunk)
-        return h.hexdigest().upper()
+        from python.common.hashio import sha256_file
+
+        return sha256_file(path).upper()
 
     MODEL_CATALOG = build_model_catalog()
     # Accepted checksums = every catalog entry's recorded SHA-256 (the two

@@ -783,6 +783,9 @@ class UCIEngine:
             self._stop_event.set()
             return False
 
+    def _rebuild_mcts(self) -> None:
+        self.mcts = self.zeropawn_cpp.MCTS(self.mcts_config)
+
     def _handle_line_impl(self, line: str) -> bool:
         line = line.strip()
         if not line:
@@ -886,15 +889,15 @@ class UCIEngine:
                 elif opt_name in ("cp_uct", "cpuct", "c_puct"):
                     self.c_puct = float(opt_val)
                     self.mcts_config.c_puct = self.c_puct
-                    self.mcts = self.zeropawn_cpp.MCTS(self.mcts_config)
+                    self._rebuild_mcts()
                 elif opt_name in ("fpu", "fpu_reduction", "fpureduction"):
                     self.fpu_reduction = float(opt_val)
                     self.mcts_config.fpu_reduction = self.fpu_reduction
-                    self.mcts = self.zeropawn_cpp.MCTS(self.mcts_config)
+                    self._rebuild_mcts()
                 elif opt_name in ("reusetree", "reuse_tree"):
                     self.reuse_tree = opt_val.lower() in ("true", "1", "yes", "on")
                     self.mcts_config.reuse_tree = self.reuse_tree
-                    self.mcts = self.zeropawn_cpp.MCTS(self.mcts_config)
+                    self._rebuild_mcts()
                     self.last_engine_action = None
                     self.last_engine_move = None
                     self.prev_moves_at_search = None
@@ -914,7 +917,7 @@ class UCIEngine:
                         self.batch_size = max(1, min(64, int(opt_val)))
                     self.search_mode = "serial" if self.batch_size == 1 else "batched"
                     self.mcts_config.batch_size = self.batch_size
-                    self.mcts = self.zeropawn_cpp.MCTS(self.mcts_config)
+                    self._rebuild_mcts()
                 elif opt_name == "device":
                     self.device = resolve_device(opt_val)
                     if self.checkpoint_path:
@@ -935,7 +938,7 @@ class UCIEngine:
                         if self.batch_size <= 1:
                             self.batch_size = 8
                     self.mcts_config.batch_size = self.batch_size
-                    self.mcts = self.zeropawn_cpp.MCTS(self.mcts_config)
+                    self._rebuild_mcts()
                 elif opt_name == "ownbook":
                     self.use_book = opt_val.lower() in ("true", "1", "yes", "on")
                     if self.opening_book:

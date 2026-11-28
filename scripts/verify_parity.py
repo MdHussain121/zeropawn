@@ -105,11 +105,9 @@ FIXED_FENS = [
 
 
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    from python.common.hashio import sha256_file as _sha256_file
+
+    return _sha256_file(path)
 
 
 # Canonical reference Perft node counts (standard ground truth from Chess Programming Wiki / python-chess)

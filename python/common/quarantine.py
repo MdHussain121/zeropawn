@@ -15,7 +15,6 @@ Invariants and Protections:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -34,25 +33,12 @@ FULL_BASELINE_SHA256 = "01cead16a445f5a228e78ec85da6f1e68bcf1e6de15c1f3219edda3b
 
 
 def compute_file_sha256(path: Path, max_bytes: Optional[int] = None) -> str:
-    """Compute SHA-256 checksum of a file.
+    """Compute SHA-256 checksum of a file, returning ``""`` on read errors."""
+    from python.common.hashio import sha256_file
 
-    For enormous files (>500MB), if max_bytes is provided, hashes initial chunks.
-    Otherwise reads full file in 1MB chunks.
-    """
-    h = hashlib.sha256()
-    bytes_read = 0
     try:
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(1024 * 1024)
-                if not chunk:
-                    break
-                h.update(chunk)
-                bytes_read += len(chunk)
-                if max_bytes and bytes_read >= max_bytes:
-                    break
-        return h.hexdigest()
-    except Exception as e:
+        return sha256_file(path, max_bytes=max_bytes)
+    except OSError as e:
         logger.debug("Failed to compute SHA256 for %s: %s", path, e)
         return ""
 

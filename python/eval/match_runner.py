@@ -295,16 +295,12 @@ def eval_config_hash(
     Audit DI-15 & F-15: binds actual openings file content SHA-256, stockfish_elo,
     match seed, fpu_reduction, opening book configuration/hash, and max_plies.
     """
-    import hashlib
-
     p = Path(openings_path)
     if p.is_file():
         try:
-            h = hashlib.sha256()
-            with open(p, "rb") as fh:
-                for chunk in iter(lambda: fh.read(65536), b""):
-                    h.update(chunk)
-            openings_id = h.hexdigest()[:12]
+            from python.common.hashio import sha256_file
+
+            openings_id = sha256_file(p, chunk_size=65536)[:12]
         except Exception:
             openings_id = p.name
     else:
@@ -341,11 +337,9 @@ def engine_identity(stockfish_path: Union[str, Path]) -> dict:
     """
     p = Path(stockfish_path)
     try:
-        h = hashlib.sha256()
-        with open(p, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        return {"path": str(p), "sha256": h.hexdigest(), "size_bytes": p.stat().st_size}
+        from python.common.hashio import sha256_file
+
+        return {"path": str(p), "sha256": sha256_file(p), "size_bytes": p.stat().st_size}
     except OSError as e:
         logger.warning("Could not hash reference engine binary %s: %s", p, e)
         return {"path": str(p), "sha256": None, "size_bytes": None}
@@ -727,9 +721,9 @@ class MatchRunner:
             p_book = Path(self.book_path)
             if not p_book.is_file() and not p_book.is_absolute():
                 try:
-                    from python.cli.common import REPO_ROOT
+                    from python.common.artifacts import repo_root
 
-                    cand = REPO_ROOT / p_book
+                    cand = repo_root() / p_book
                     if cand.is_file():
                         p_book = cand
                         self.book_path = str(p_book)
@@ -737,13 +731,10 @@ class MatchRunner:
                     pass
             if p_book.is_file():
                 try:
-                    h = hashlib.sha256()
-                    with open(p_book, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(65536), b""):
-                            h.update(chunk)
-                    self.book_sha256 = h.hexdigest()
+                    from python.common.hashio import sha256_file
                     from python.data.opening_book import OpeningBook
 
+                    self.book_sha256 = sha256_file(p_book, chunk_size=65536)
                     self.opening_book = OpeningBook(
                         book_path=self.book_path,
                         policy=self.book_policy,

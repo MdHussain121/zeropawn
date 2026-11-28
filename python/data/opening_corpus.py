@@ -19,7 +19,6 @@ Canonical Representation:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -194,28 +193,11 @@ class OpeningCorpus:
                 if not line or line.startswith("#"):
                     continue
                 try:
-                    # Support both standard EPD and FEN followed by EPD operations (e.g. ; id "name";)
-                    fen_part = line
-                    op_part = ""
-                    if ";" in line:
-                        fen_part, op_part = line.split(";", 1)
+                    from python.data.fen_utils import parse_epd
 
-                    tokens = fen_part.strip().split()
-                    if len(tokens) == 4:
-                        fen_str = " ".join(tokens) + " 0 1"
-                    elif len(tokens) >= 6:
-                        fen_str = " ".join(tokens[:6])
-                    else:
-                        raise ValueError(f"Too few fields for position: {fen_part}")
-
+                    fen_str, ops = parse_epd(line)
                     board = chess.Board(fen_str)
-                    id_name = None
-                    if 'id "' in op_part:
-                        id_name = op_part.split('id "', 1)[1].split('"', 1)[0]
-                    elif "id " in op_part:
-                        id_name = op_part.split("id ", 1)[1].strip().strip('"')
-
-                    self.get_or_create_position(board, name=id_name)
+                    self.get_or_create_position(board, name=ops.get("id"))
                     count += 1
                 except Exception as e:
                     err = f"Line {line_idx} invalid EPD: {e}"
@@ -377,12 +359,10 @@ class OpeningCorpus:
 
     def _record_source_manifest(self, source_name: str, file_path: Path, count: int) -> None:
         """Update manifest metadata for an imported source by hashing the entire file in chunks (ZC-275)."""
+        from python.common.hashio import sha256_file
+
         try:
-            hasher = hashlib.sha256()
-            with open(file_path, "rb") as f:
-                while chunk := f.read(1024 * 1024):
-                    hasher.update(chunk)
-            h = hasher.hexdigest()
+            h = sha256_file(file_path)
             size = file_path.stat().st_size
         except Exception:
             h = "unknown"

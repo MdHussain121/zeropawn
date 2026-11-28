@@ -31,7 +31,6 @@ Registry file: ``docs/checkpoint_registry.json`` (tracked in the repository;
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -75,11 +74,9 @@ class CheckpointInfo:
 
 def compute_sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
     """Stream the file's SHA-256 (hex)."""
-    sha = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(chunk_size), b""):
-            sha.update(chunk)
-    return sha.hexdigest()
+    from python.common.hashio import sha256_file
+
+    return sha256_file(path, chunk_size=chunk_size)
 
 
 def inspect_checkpoint(path: str | Path) -> CheckpointInfo:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -24,18 +23,11 @@ def get_baselines_file_path() -> Path:
 
 
 def _file_sha256(path: Path) -> str:
-    """Compute SHA-256 hex digest of a file.
+    """Compute SHA-256 hex digest of a file (freshly computed to avoid stale cache)."""
+    from python.common.hashio import sha256_file
 
-    Reads in 1MB chunks to handle ~100MB model checkpoints efficiently without
-    excessive memory consumption. Freshly computed to avoid stale cache on
-    same-mtime/same-size content modifications (DI-16).
-    """
     try:
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(chunk)
-        return h.hexdigest()
+        return sha256_file(path)
     except Exception as e:
         logger.debug("Failed to compute SHA-256 for %s: %s", path, e)
         return ""

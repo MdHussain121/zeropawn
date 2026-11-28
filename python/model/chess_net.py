@@ -86,16 +86,13 @@ class ChessNet(nn.Module):
         self.value_hidden_dim = value_hidden_dim
         self._predict_lock = threading.RLock()
 
-        # 1. Conv Stem
         self.stem_conv = nn.Conv2d(in_channels, num_filters, kernel_size=3, padding=1, bias=False)
         self.stem_bn = nn.BatchNorm2d(num_filters)
 
-        # 2. Residual Backbone
         self.blocks = nn.ModuleList(
             [ResBlock(num_filters, se_reduction=se_reduction) for _ in range(num_blocks)]
         )
 
-        # 3. Policy Head (conv73 8x8x73 spatial head or legacy linear head)
         if policy_head_type == "conv73":
             self.policy_conv1 = nn.Conv2d(
                 num_filters, num_filters, kernel_size=3, padding=1, bias=False
@@ -107,13 +104,11 @@ class ChessNet(nn.Module):
             self.policy_bn = nn.BatchNorm2d(16)
             self.policy_fc = nn.Linear(16 * 8 * 8, num_actions)
 
-        # 4. IMP-5 Value Head (WDL: 3 outputs for Win, Draw, Loss)
         self.value_conv = nn.Conv2d(num_filters, 32, kernel_size=1, bias=False)
         self.value_bn = nn.BatchNorm2d(32)
         self.value_fc1 = nn.Linear(32 * 8 * 8, value_hidden_dim)
         self.value_fc2 = nn.Linear(value_hidden_dim, 3)
 
-        # 5. Moves-Left Auxiliary Head
         self.moves_left_conv = nn.Conv2d(num_filters, 8, kernel_size=1, bias=False)
         self.moves_left_bn = nn.BatchNorm2d(8)
         self.moves_left_fc1 = nn.Linear(8 * 8 * 8, 128)
@@ -136,25 +131,20 @@ class ChessNet(nn.Module):
         legal_mask: torch.Tensor | None = None,
         include_aux: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        # Conv stem
         out = F.relu(self.stem_bn(self.stem_conv(x)), inplace=True)
 
-        # ResNet body
         for block in self.blocks:
             out = block(out)
 
-        # Policy head
         if self.policy_head_type == "conv73":
             p = F.relu(self.policy_bn1(self.policy_conv1(out)), inplace=True)
             p = self.policy_conv2(p)
             policy_logits = p.permute(0, 2, 3, 1).contiguous().reshape(x.size(0), -1)
         else:
             p = F.relu(self.policy_bn(self.policy_conv(out)), inplace=True)
-            p = p.flatten(1)
-            policy_logits = self.policy_fc(p)
+            policy_logits = self.policy_fc(p.flatten(1))
 
         if legal_mask is not None:
-            # Mask illegal moves with large negative value before softmax
             if legal_mask.dtype is not torch.bool:
                 raise ValueError(f"legal_mask must have dtype torch.bool, got {legal_mask.dtype}")
             if legal_mask.shape != policy_logits.shape:
@@ -165,17 +155,14 @@ class ChessNet(nn.Module):
             fill_val = -1e4 if policy_logits.dtype in (torch.bfloat16, torch.float16) else -1e9
             policy_logits = policy_logits.masked_fill(~legal_mask, fill_val)
 
-        # Value head (WDL)
         v = F.relu(self.value_bn(self.value_conv(out)), inplace=True)
-        v = v.flatten(1)
-        v = F.relu(self.value_fc1(v), inplace=True)
+        v = F.relu(self.value_fc1(v.flatten(1)), inplace=True)
         wdl_logits = self.value_fc2(v)
 
         moves_left: torch.Tensor | None = None
         if include_aux:
             ml = F.relu(self.moves_left_bn(self.moves_left_conv(out)), inplace=True)
-            ml = ml.flatten(1)
-            ml = F.relu(self.moves_left_fc1(ml), inplace=True)
+            ml = F.relu(self.moves_left_fc1(ml.flatten(1)), inplace=True)
             moves_left = self.moves_left_fc2(ml)
 
         return policy_logits, wdl_logits, moves_left

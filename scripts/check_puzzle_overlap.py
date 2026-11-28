@@ -93,11 +93,9 @@ from python.data.eval_certification import (
 
 
 def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    from python.common.hashio import sha256_file
+
+    return sha256_file(path)
 
 
 def read_rows(path: Path) -> list[dict[str, str]]:

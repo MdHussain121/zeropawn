@@ -7,7 +7,6 @@ Follows the exact orientation specification in docs/ENCODING.md:
 
 from __future__ import annotations
 
-from typing import Any
 import numpy as np
 
 
@@ -168,48 +167,4 @@ def epd_to_fen(epd_or_fen: str) -> str:
     """Normalize an EPD or partial FEN string (4, 5, or 6 tokens) into a standard 6-token FEN."""
     fen_str, _ = parse_epd(epd_or_fen)
     return fen_str
-
-
-def _patch_opening_corpus_epd() -> None:
-    """Ensure OpeningCorpus.ingest_epd supports 5-token EPD (ZC-184)."""
-    try:
-        import chess
-        from python.data import opening_corpus
-
-        def _patched_ingest_epd(self: Any, epd_path: Any, source_name: str = "epd") -> int:
-            from pathlib import Path
-            epd_path = Path(epd_path)
-            if not epd_path.is_file():
-                raise FileNotFoundError(f"EPD file not found: {epd_path}")
-
-            count = 0
-            with open(epd_path, "r", encoding="utf-8") as f:
-                for line_idx, line in enumerate(f, 1):
-                    self.records_processed += 1
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    try:
-                        fen_str, ops = parse_epd(line)
-                        board = chess.Board(fen_str)
-                        id_name = ops.get("id")
-                        self.get_or_create_position(board, name=id_name)
-                        count += 1
-                    except Exception as e:
-                        err = f"Line {line_idx} invalid EPD: {e}"
-                        self.validation_errors.append(err)
-                        self.quarantined_items.append(
-                            {"source": str(epd_path), "line": line, "reason": err}
-                        )
-                        self.records_rejected += 1
-
-            self._record_source_manifest(source_name, epd_path, count)
-            return count
-
-        opening_corpus.OpeningCorpus.ingest_epd = _patched_ingest_epd
-    except Exception:
-        pass
-
-
-_patch_opening_corpus_epd()
 
