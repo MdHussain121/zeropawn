@@ -514,18 +514,19 @@ def test_slq08_gate_accepts_certified_dataset(certified_dataset):
 def test_registry_rejects_disqualified_warm_start(tmp_path, monkeypatch):
     from python.model import checkpoint_registry as cr
 
-    # Build a real file whose header matches the project architecture and whose
-    # weights are non-empty, so the status check (not the arch check and not the
-    # weight-less-container rejection added by the 2026-10-31 lifecycle
-    # remediation, finding CKP-06) is what rejects it. The registry entry names
-    # this exact path: registry matching is path-first (a byte-identical copy at
-    # another path must not inherit the original's status).
+    # Build a real 12x128 file: architecture is now derived from the weight
+    # tensors (ZC-023), so a spoofed header over a 2x32 payload no longer passes
+    # the architecture gate. With conforming weights the status check (not the
+    # arch check and not the weight-less-container rejection from finding CKP-06)
+    # is what rejects it. The registry entry names this exact path: registry
+    # matching is path-first (a byte-identical copy at another path must not
+    # inherit the original's status).
     from python.model.chess_net import ChessNet
 
     ckpt = tmp_path / "latest_checkpoint.pt"
     torch.save(
         {
-            "model": ChessNet(num_blocks=2, num_filters=32).state_dict(),
+            "model": ChessNet(num_blocks=12, num_filters=128).state_dict(),
             "num_blocks": 12,
             "num_filters": 128,
         },

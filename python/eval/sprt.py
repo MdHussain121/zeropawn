@@ -23,6 +23,7 @@ from typing import Any, Optional
 from python.eval.stats import (
     agresti_caffo_elo_ci,
     compute_sprt_llr as compute_sprt_llr,
+    compute_sprt_llr_pentanomial as compute_sprt_llr_pentanomial,
     elo_to_score as elo_to_score,
     score_to_elo as score_to_elo,
     wilson_score_interval,
@@ -42,11 +43,15 @@ def elo_ci(
     losses: int,
     z: float = 1.959963984540054,
 ) -> tuple[Optional[float], Optional[float]]:
-    """95% Elo interval for a W/D/L tally — finite for shutouts (EV-06, F-03).
+    """Elo interval for a W/D/L tally — finite for shutouts (EV-06, F-03).
 
-    Delegates to canonical Agresti-Caffo implementation in python.eval.stats.
+    Delegates to the canonical Agresti-Caffo implementation in
+    python.eval.stats, converting the requested z-score into a confidence level
+    (the argument used to be silently ignored, always yielding a 95% interval;
+    ZC-164).
     """
-    return agresti_caffo_elo_ci(wins, draws, losses)
+    confidence = math.erf(z / math.sqrt(2.0))
+    return agresti_caffo_elo_ci(wins, draws, losses, confidence=confidence)
 
 
 def wilson_interval(k: int, n: int, confidence: float = 0.95) -> tuple[float, float, float]:

@@ -30,8 +30,10 @@ EXT_SUFFIX = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if sys.platform =
 ABI_TAG = f"cp{sys.version_info.major}{sys.version_info.minor}"
 CPYTHON_TAG = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
 
+# Build output first, staged copies last (ZC-059): the old order preferred the
+# stale staged binary in python/_native over a freshly built one, so a wheel
+# could ship yesterday's extension.
 NATIVE_SEARCH_DIRS = [
-    REPO_ROOT / "python" / "_native",
     REPO_ROOT / "build" / "cpp",
     REPO_ROOT / "build" / "cmake-default" / "cpp",
     REPO_ROOT / "build" / "cmake-windows-mingw" / "cpp",
@@ -49,6 +51,7 @@ NATIVE_SEARCH_DIRS = [
     REPO_ROOT / "build" / "Release",
     REPO_ROOT / "build" / "Debug",
     REPO_ROOT / "build",
+    REPO_ROOT / "python" / "_native",
 ]
 
 NATIVE_RUNTIME_DLLS = ("libwinpthread-1.dll",) if sys.platform == "win32" else ()
@@ -61,7 +64,14 @@ def stage_data_files() -> None:
     for src, name in DATA_SOURCES:
         if src.is_file():
             dst = data_dir / name
-            if not dst.is_file():
+            # Refresh when the source is newer, not only when the destination is
+            # absent: a stale presets.json/checkpoint_registry.json used to stay
+            # in the wheel forever (ZC-148).
+            if (
+                not dst.is_file()
+                or dst.stat().st_size != src.stat().st_size
+                or dst.stat().st_mtime < src.stat().st_mtime
+            ):
                 shutil.copy2(src, dst)
 
 
@@ -118,17 +128,19 @@ class CMakeBuild(build_ext):
             if untagged:
                 return sorted(untagged)[0], sdir
 
-            if candidates:
-                return sorted(candidates)[0], sdir
+            # No ABI-matched or untagged binary here. Never fall back to a bare
+            # `sorted(candidates)` pick: a cp313/cp312-mismatched .pyd copied into
+            # the wheel imports with `undefined symbol` at best and corrupts
+            # memory at worst (ZC-058). Fall through so CMake builds it instead.
 
         return None
 
     def _stage_native_and_dlls(self, src_ext: Path, src_dir: Path, target_dir: Path) -> None:
+        # Only the runtime DLLs are staged into python/_native. The extension
+        # itself already lands in the wheel via build_ext's out_path; copying it
+        # into the package-data tree too shipped the same binary twice (ZC-059).
         native_dir = REPO_ROOT / "python" / "_native"
         native_dir.mkdir(parents=True, exist_ok=True)
-        staged_native = native_dir / src_ext.name
-        if not staged_native.is_file() or staged_native.stat().st_size != src_ext.stat().st_size:
-            shutil.copy2(src_ext, staged_native)
 
         if sys.platform == "win32":
             for dll_name in NATIVE_RUNTIME_DLLS:
@@ -212,11 +224,15 @@ class BuildPyCommand(build_py):
         super().run()
 
 
-setup(
-    distclass=BinaryDistribution,
-    ext_modules=[CMakeExtension("zeropawn_cpp", sourcedir=".")],
-    cmdclass={
-        "build_ext": CMakeBuild,
-        "build_py": BuildPyCommand,
-    },
-)
+# Guarded so tests can import the prebuilt-binary discovery logic without
+# triggering a build; PEP 517 and legacy `pip install .` both execute setup.py
+# as __main__, so packaging behaviour is unchanged.
+if __name__ == "__main__":
+    setup(
+        distclass=BinaryDistribution,
+        ext_modules=[CMakeExtension("zeropawn_cpp", sourcedir=".")],
+        cmdclass={
+            "build_ext": CMakeBuild,
+            "build_py": BuildPyCommand,
+        },
+    )

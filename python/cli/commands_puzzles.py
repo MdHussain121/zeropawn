@@ -377,6 +377,23 @@ def route_puzzles(args: argparse.Namespace) -> int:
         return run_eval_puzzles(args)
 
 
+def curriculum_run_overrides(args: argparse.Namespace) -> dict[str, float | int]:
+    """Options the curriculum used to parse and silently drop (ZC-105)."""
+    return {
+        "epochs": int(getattr(args, "epochs", 3)),
+        "replay_ratio": float(getattr(args, "replay_ratio", 0.25)),
+    }
+
+
+def curriculum_rating_bounds(
+    start_rating: int, end_rating: int, *, sweet_spot: bool = False
+) -> tuple[int, int]:
+    """Clamp the curriculum band to the core weakness range (ZC-105)."""
+    if not sweet_spot:
+        return int(start_rating), int(end_rating)
+    return max(int(start_rating), 1100), min(int(end_rating), 2100)
+
+
 def run_learn_puzzles(args: argparse.Namespace) -> int:
     from python.train.learn_from_mistakes import (
         MistakeLearner,
@@ -422,10 +439,18 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
 
     # ── Autonomous Curriculum Mode ──────────────────────────────────────────
     if getattr(args, "curriculum", False):
-        start_rating = getattr(args, "start_rating", 1000)
-        end_rating = getattr(args, "end_rating", 3000)
+        start_rating, end_rating = curriculum_rating_bounds(
+            getattr(args, "start_rating", 1000),
+            getattr(args, "end_rating", 3000),
+            sweet_spot=bool(getattr(args, "sweet_spot", False)),
+        )
         tier_puzzles = getattr(args, "tier_puzzles", 250)
         max_tier_puzzles = getattr(args, "max_tier_puzzles", 600)
+        if getattr(args, "sweet_spot", False):
+            console.print(
+                "[cyan]--sweet-spot:[/cyan] curriculum restricted to the core "
+                f"weakness band ({start_rating}-{end_rating} Elo)."
+            )
 
         console.print(
             f"[bold magenta]Starting Autonomous Curriculum Progression:[/bold magenta] "
@@ -486,6 +511,8 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
             end_rating=end_rating,
             base_tier_puzzles=tier_puzzles,
             max_tier_puzzles=max_tier_puzzles,
+            # Previously parsed and dropped (ZC-105).
+            **curriculum_run_overrides(args),
             anchor_ratio=getattr(args, "anchor_ratio", 0.50),
             benchmark_callback=bench_cb,
             on_tier_start=on_tier_start,
@@ -499,7 +526,12 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
         # points) and must be written atomically with a declared type.
         from python.train.train_supervised import _atomic_torch_save
 
-        final_ckpt = Path("models/checkpoints_curriculum/curriculum_final_latest.pt")
+        default_out = "models/checkpoints_rl/mistake_learned_latest.pt"
+        requested_out = getattr(args, "output", None)
+        if requested_out and str(requested_out) != default_out:
+            final_ckpt = Path(requested_out)
+        else:
+            final_ckpt = Path("models/checkpoints_curriculum/curriculum_final_latest.pt")
         final_ckpt.parent.mkdir(parents=True, exist_ok=True)
         _atomic_torch_save(
             {

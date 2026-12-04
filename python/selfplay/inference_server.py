@@ -170,9 +170,13 @@ class InferenceServer:
                     f"Checkpoint '{path}' is unreadable or invalid: {e}. "
                     "Refusing to construct a random-init model (fail-closed)."
                 ) from e
-        state_dict = (
-            ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
-        )
+        if isinstance(ckpt, dict) and str(ckpt.get("checkpoint_type", "")).lower() == "connect4":
+            # The shared self-play pipeline serves Connect4 checkpoints too;
+            # constructing ChessNet here broke every non-chess run (ZC-022).
+            from python.model.connect4_net import Connect4Net
+
+            return Connect4Net()
+        state_dict = self._checkpoint_state_dict(ckpt)
         num_blocks = ckpt.get("num_blocks", 12) if isinstance(ckpt, dict) else 12
         num_filters = ckpt.get("num_filters", 128) if isinstance(ckpt, dict) else 128
         if isinstance(state_dict, dict):
@@ -190,6 +194,21 @@ class InferenceServer:
                 num_filters = int(stem.shape[0])
         return ChessNet(num_blocks=num_blocks, num_filters=num_filters)
 
+    @staticmethod
+    def _checkpoint_state_dict(ckpt: Any) -> Any:
+        """Extract the weights mapping from every supported checkpoint shape.
+
+        ``_adopt_checkpoint`` accepted ``model_state_dict`` while
+        ``_create_model_from_checkpoint`` did not, so the same file constructed
+        an empty model on one path (ZC-132).
+        """
+        if not isinstance(ckpt, dict):
+            return ckpt
+        return ckpt.get(
+            "model",
+            ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt)),
+        )
+
     def _record_reload_failure(self, path: str, what: str, reason: str) -> int:
         """Record a rejected hot-reload candidate; return the unchanged version.
 
@@ -198,18 +217,24 @@ class InferenceServer:
         observable: an ERROR log naming the retained weights, a machine-
         readable ``last_reload_error``, and a failure counter.
         """
-        self.last_reload_error = f"{path}: {what}: {reason}"
-        self.reload_failure_count += 1
+        # These fields are read by other threads to decide whether the served
+        # weights advanced; mutate them under the same lock as model_version
+        # (ZC-197).
+        with self._weights_lock:
+            self.last_reload_error = f"{path}: {what}: {reason}"
+            self.reload_failure_count += 1
+            version = self.model_version
+            active = self.active_checkpoint_path or "<in-memory>"
         logger.error(
             "HOT-RELOAD FAILED (%s): %s — the checkpoint was NOT activated; keeping "
             "active weights %s (model version %d). Reason: %s",
             what,
             path,
-            self.active_checkpoint_path or "<in-memory>",
-            self.model_version,
+            active,
+            version,
             reason,
         )
-        return self.model_version
+        return version
 
     def load_checkpoint(self, path: str, sync_event: Optional[Any] = None) -> int:
         """Hot-reload model weights without restarting server.
@@ -308,12 +333,20 @@ class InferenceServer:
                 self.stream.wait_event(copy_done_event)
             except Exception as e:
                 logger.debug("wait_event failed on stream: %s", e)
+        # On --resume the checkpoint records the run's model_version; restarting
+        # at 1 made every fresh position look stale against it (ZC-074).
+        saved_version = 0
+        if isinstance(ckpt, dict):
+            try:
+                saved_version = int(ckpt.get("model_version", 0) or 0)
+            except (TypeError, ValueError):
+                saved_version = 0
         with self._weights_lock:
             self.model = new_model
-            self.model_version += 1
+            self.model_version = max(self.model_version, saved_version) + 1
             new_version = self.model_version
             self.active_checkpoint_path = str(path)
-        self.last_reload_error = None
+            self.last_reload_error = None
         logger.info("Successfully reloaded checkpoint %s. New model version: %d", path, new_version)
         return new_version
 
@@ -361,9 +394,18 @@ class InferenceServer:
         # concurrent forward pass or copy kernel from racing.
         copy_done_event = None
         try:
-            cur_blocks = getattr(self.model, "num_blocks", 12)
-            cur_filters = getattr(self.model, "num_filters", 128)
-            new_model = ChessNet(num_blocks=cur_blocks, num_filters=cur_filters).to(self.device)
+            with self._weights_lock:
+                cur_blocks = getattr(self.model, "num_blocks", 12)
+                cur_filters = getattr(self.model, "num_filters", 128)
+                is_connect4 = type(self.model).__name__ == "Connect4Net"
+            if is_connect4:
+                # Dispatch on the served model type instead of hardcoding
+                # ChessNet (ZC-022).
+                new_model = type(self.model)().to(self.device)
+            else:
+                new_model = ChessNet(num_blocks=cur_blocks, num_filters=cur_filters).to(
+                    self.device
+                )
             dev_state = {
                 k: (v.to(self.device) if isinstance(v, torch.Tensor) else v)
                 for k, v in state_dict.items()
@@ -390,7 +432,20 @@ class InferenceServer:
             self.model_version += 1
             new_version = self.model_version
             self.active_checkpoint_path = "<state_dict push>"
-        self.last_reload_error = None
+            self.last_reload_error = None
+        if self.stream is not None:
+            # Do not retire the old module until the serving stream finished any
+            # forward that still references it (ZC-161).
+            try:
+                self.stream.synchronize()
+            except Exception as e:
+                logger.debug("stream synchronize after weight push failed: %s", e)
+            if torch.cuda.is_available():
+                logger.info(
+                    "CUDA memory after weight push: allocated=%.1f MiB reserved=%.1f MiB",
+                    torch.cuda.memory_allocated(self.device) / (1024**2),
+                    torch.cuda.memory_reserved(self.device) / (1024**2),
+                )
         logger.info(f"Successfully reloaded weights from state_dict. New version: {new_version}")
         return new_version
 
@@ -627,28 +682,41 @@ def run_inference_server_process(
 
             try:
                 msg = request_queue.get(timeout=timeout)
-                if msg is None or msg == "STOP":
-                    break
-                worker_id, slot_indices, req_id = msg
-                if worker_id not in worker_events:
-                    logger.warning("Unknown worker_id %s; ignoring request", worker_id)
-                    continue
-                slot_list = list(slot_indices)
-                if any(not 0 <= int(s) < capacity for s in slot_list):
-                    logger.warning("Slot indices out of bounds [0, %s); ignoring", capacity)
-                    continue
-                arr_time = time.monotonic()
-                if not pending_requests:
-                    first_arrival_time = arr_time
-                pending_requests.append(
-                    {
-                        "worker_id": worker_id,
-                        "slot_indices": slot_list,
-                        "req_id": req_id,
-                        "unprocessed_slots": list(slot_list),
-                        "arrival_time": arr_time,
-                    }
-                )
+                while True:
+                    if msg is None or msg == "STOP":
+                        return
+                    worker_id, slot_indices, req_id = msg
+                    if worker_id not in worker_events:
+                        logger.warning("Unknown worker_id %s; ignoring request", worker_id)
+                    else:
+                        slot_list = list(slot_indices)
+                        if not slot_list:
+                            # An empty slot list made the loop spin at 100% CPU while
+                            # the client waited forever (ZC-131).
+                            logger.warning(
+                                "Empty slot list from worker %s; ignoring request", worker_id
+                            )
+                        elif any(not 0 <= int(s) < capacity for s in slot_list):
+                            logger.warning(
+                                "Slot indices out of bounds [0, %s); ignoring", capacity
+                            )
+                        else:
+                            arr_time = time.monotonic()
+                            if not pending_requests:
+                                first_arrival_time = arr_time
+                            pending_requests.append(
+                                {
+                                    "worker_id": worker_id,
+                                    "slot_indices": slot_list,
+                                    "req_id": req_id,
+                                    "unprocessed_slots": list(slot_list),
+                                    "arrival_time": arr_time,
+                                }
+                            )
+                    # Drain already-queued items without blocking so batches fill (ZC-196).
+                    if sum(len(r["unprocessed_slots"]) for r in pending_requests) >= max_batch_size:
+                        break
+                    msg = request_queue.get_nowait()
             except queue.Empty:
                 pass
 
@@ -725,15 +793,21 @@ def run_inference_server_process(
 
                     for req in pending_requests:
                         w_id = req["worker_id"]
-                        s_idx = req["slot_indices"]
                         r_id = req["req_id"]
+                        s_idx = [int(s) for s in req["slot_indices"] if 0 <= int(s) < capacity]
+                        if not s_idx:
+                            continue
                         shm_pool.versions[s_idx] = -1
                         shm_pool.req_ids[s_idx] = r_id
                         if w_id in worker_events:
                             worker_events[w_id].set()
 
                     for w_id, s_indices, r_id in drained_from_queue:
-                        s_list = list(s_indices)
+                        # Bound-check queued slot indices before touching the
+                        # shared pool (ZC-194).
+                        s_list = [int(s) for s in list(s_indices) if 0 <= int(s) < capacity]
+                        if not s_list:
+                            continue
                         shm_pool.versions[s_list] = -1
                         shm_pool.req_ids[s_list] = r_id
                         if w_id in worker_events:
@@ -770,10 +844,33 @@ def run_inference_server_process(
         for req in pending_requests:
             try:
                 w_id = req["worker_id"]
-                s_idx = req["slot_indices"]
+                s_idx = [int(s) for s in req["slot_indices"] if 0 <= int(s) < capacity]
                 r_id = req["req_id"]
-                shm_pool.versions[s_idx] = -1
-                shm_pool.req_ids[s_idx] = r_id
+                if s_idx:
+                    shm_pool.versions[s_idx] = -1
+                    shm_pool.req_ids[s_idx] = r_id
+                if w_id in worker_events:
+                    worker_events[w_id].set()
+            except Exception:
+                pass
+        # Requests still sitting in the queue would otherwise wait for a
+        # process that has already exited; answer them with the error sentinel
+        # (ZC-195).
+        while True:
+            try:
+                queued = request_queue.get_nowait()
+            except queue.Empty:
+                break
+            except Exception:
+                break
+            if queued is None or queued == "STOP":
+                continue
+            try:
+                w_id, s_indices, r_id = queued
+                s_list = [int(s) for s in list(s_indices) if 0 <= int(s) < capacity]
+                if s_list:
+                    shm_pool.versions[s_list] = -1
+                    shm_pool.req_ids[s_list] = r_id
                 if w_id in worker_events:
                     worker_events[w_id].set()
             except Exception:

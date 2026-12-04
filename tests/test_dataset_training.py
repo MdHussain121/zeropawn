@@ -234,7 +234,9 @@ def test_synthetic_binary_dataset_lifecycle(tmp_path):
 
         # Tactical sample
         s_tactical = ds[5]
-        assert s_tactical["outcome"].item() == -1
+        # OUTCOME_UNAVAILABLE is preserved as the sentinel label (ZC-167); the
+        # masking is carried by the zero value target, not by a -1 remap.
+        assert s_tactical["outcome"].item() == 255
         assert torch.allclose(s_tactical["value_target"], torch.zeros(3))
         assert s_tactical["is_tactical"].item() is True
 

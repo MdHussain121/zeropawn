@@ -131,8 +131,10 @@ def find_native_extension() -> tuple[Path, Path] | None:
         if untagged:
             return sorted(untagged)[0], sdir
 
-        if candidates:
-            return sorted(candidates)[0], sdir
+        # No ABI-matched or untagged binary here. Never fall back to a bare
+        # `sorted(candidates)` pick: a cp313/cp312-mismatched binary copied into
+        # the wheel fails at import or corrupts memory (ZC-058). Fall through so
+        # the caller rebuilds instead of shipping a wrong-ABI file.
 
     return None
 

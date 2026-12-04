@@ -249,6 +249,11 @@ def _aggregate(root: RefNode, num_actions: int) -> Tuple[int, float, List[float]
     root_value = (sum_q / total) if total > 0 else 0.0
     if total > 0:
         dist = [d / total for d in dist]
+    else:
+        # No simulations ran: there is no best action. Returning legal_actions[0]
+        # (the `0 > -1` comparison) invented a choice the engine never scored
+        # (ZC-081); the real engine reports -1 here.
+        best_act = -1
     return best_act, root_value, dist
 
 
@@ -446,10 +451,14 @@ def reference_internal_batched_search(
 def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable, cfg: dict, B: int):
     """Mirror of MCTS::search_batched: unscored-node expansion with
     pending_index / hash dedup, immediate terminal backups, cached-eval
-    scoring, one batch evaluation per frontier batch. Uses game.get_hash()
-    as the position hash (Connect4 has no draw history; the chess cache key
-    additionally mixes draw history — tests using this reference on chess
-    positions must avoid hash-collision-sensitive scenarios)."""
+    scoring, one batch evaluation per frontier batch.
+
+    Transposition keys come from :func:`cache_key` (position hash mixed with
+    draw history, matching ``MCTS::cache_key``) and are stored in the shared
+    :class:`LRUEvalCache`, not in a per-call dict keyed by the raw position
+    hash (ZC-168). Within-batch dedup likewise uses ``cache_key`` so successive
+    repetitions of one placement are not treated as the same transposition.
+    """
     B = max(1, int(B))
     vl_unit = cfg["virtual_loss"]
     stats = {"dedup_attaches": 0}
@@ -459,12 +468,12 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
     if num_legal == 0 or root.is_terminal:
         return (-1, root.terminal_val, [0.0] * root_game.num_actions())
 
-    cache: Dict[int, Tuple[List[float], float]] = {}
+    cache = LRUEvalCache()
 
     # Root evaluation (single-element batch, cached afterwards)
-    root_h = root_game.get_hash()
+    root_h = cache_key(root_game)
     policy_root, root_val = eval_fn(root_game)
-    cache[root_h] = (list(policy_root), root_val)
+    cache.insert(root_h, list(policy_root), root_val)
     root.eval_val = float(root_val)
     _set_priors(root, policy_root, cfg, True)
 
@@ -514,9 +523,10 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
                 sims_done += 1
                 continue
 
-            h = sim.get_hash()
-            if h in cache:
-                cached_policy, cached_val = cache[h]
+            h = cache_key(sim)
+            hit = cache.lookup(h)
+            if hit is not None:
+                cached_policy, cached_val = hit
                 _set_priors(curr, cached_policy, cfg, False)
                 _backup(path, cached_val, vl_unit)
                 sims_done += 1
@@ -524,12 +534,12 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
 
             if h in hash_index:
                 batch[hash_index[h]]["paths"].append(path)
-                # INTENDED semantics (differs from production, deliberately):
-                # a node whose state duplicates a pending leaf in this batch
-                # must still receive NN priors once that leaf is evaluated.
-                # Production leaves such nodes with uniform priors forever
-                # (see audit finding on legacy-batched dedup); the reference
-                # scores them so divergence localizes exactly to that defect.
+                # A node whose state duplicates a pending leaf in this batch
+                # must still receive NN priors once that leaf is evaluated, and
+                # must count as pending itself so no later rollout in this batch
+                # descends THROUGH the unscored node (ZC-054). Production now
+                # registers it in pending_index exactly like this.
+                pending_index[id(curr)] = hash_index[h]
                 stats["dedup_attaches"] += 1
                 _dedup_pending = batch[hash_index[h]]
                 if not _dedup_pending.get("dedup_nodes"):
@@ -554,7 +564,7 @@ def reference_legacy_batched_search(root_game, num_sims: int, eval_fn: Callable,
         for leaf in batch:
             policy, val = eval_fn(leaf["sim"])
             _set_priors(leaf["node"], policy, cfg, False)
-            cache[leaf["hash"]] = (list(policy), val)
+            cache.insert(leaf["hash"], list(policy), val)
             # Intended dedup scoring: duplicate-state nodes created in this
             # batch receive the same priors (identical position).
             for dup in leaf.get("dedup_nodes", ()):

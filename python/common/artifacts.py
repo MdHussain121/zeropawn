@@ -143,8 +143,13 @@ def resolve_artifact_path(
 
 
 def to_repo_relative(path: Union[str, Path]) -> str:
-    """Return a path relative to repo_root() if inside repository, else str(path) (ZC-126)."""
-    p = Path(path)
+    """Return a path relative to repo_root() if inside repository, else str(path) (ZC-126).
+
+    Relative inputs are resolved against :func:`repo_root`, never the process CWD
+    (ZC-009): a caller whose working directory differs must still get the same
+    repository-relative answer.
+    """
+    p = resolve_artifact_path(path)
     try:
         rel = p.resolve().relative_to(repo_root().resolve())
         return rel.as_posix()
@@ -260,7 +265,11 @@ def atomic_write_text(
     resolved = assert_safe_artifact_destination(path, ticket=ticket, what="record")
     resolved.parent.mkdir(parents=True, exist_ok=True)
     tmp = resolved.with_name(resolved.name + ".tmp")
-    with open(tmp, "w", encoding=encoding) as fh:
+    # newline="": write the caller's line endings verbatim. The default text
+    # mode translates "\n" to "\r\n" on Windows, which silently rewrote
+    # LF-tracked records (docs/checkpoint_registry.json and its staged copy)
+    # with CRLF and tripped the repository's byte-equality drift pins.
+    with open(tmp, "w", encoding=encoding, newline="") as fh:
         fh.write(text)
         fh.flush()
         try:
@@ -388,12 +397,13 @@ def prune_checkpoints(
     candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
     for p in candidates[keep_last_n:]:
         try:
-            stats["freed_bytes"] += p.stat().st_size
+            sz = p.stat().st_size
         except OSError:
-            pass
+            sz = 0
         try:
             p.unlink(missing_ok=True)
             stats["deleted"] += 1
+            stats["freed_bytes"] += sz  # ZC-177: count only space actually reclaimed
         except OSError:
             pass
         # stale .tmp siblings and lock sentinels of deleted checkpoints

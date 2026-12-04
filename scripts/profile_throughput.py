@@ -33,6 +33,7 @@ def run_throughput_profile(
     num_concurrent_games: int = 48,
     benchmark_duration_sec: float = 60.0,
     checkpoint_path: str = "models/checkpoints_scaled/best_model.pt",
+    warmup_sec: float = 5.0,
 ) -> Dict[str, Any]:
     """Execute high-throughput self-play benchmark and measure bottlenecks."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -81,6 +82,14 @@ def run_throughput_profile(
     print("\nStarting self-play worker threads...")
     worker.start()
 
+    # ZC-124: exclude model warm-up / CUDA graph capture / thread ramp-up from
+    # the measured window; counting it understated throughput and made the
+    # report non-comparable between runs.
+    if warmup_sec > 0:
+        print(f"Warming up for {warmup_sec:.1f}s (excluded from measurements)...")
+        time.sleep(warmup_sec)
+    evals_at_start = server.total_evaluations
+
     start_time = time.perf_counter()
     next_sample_time = start_time + 1.0
 
@@ -94,7 +103,7 @@ def run_throughput_profile(
             next_sample_time = now + 1.0
 
             elapsed = now - start_time
-            current_evals = server.total_evaluations
+            current_evals = server.total_evaluations - evals_at_start
             current_sims_per_sec = current_evals / max(1e-5, elapsed)
             print(
                 f"  [{elapsed:4.1f}s] Evaluations: {current_evals:6d} | "
@@ -105,10 +114,11 @@ def run_throughput_profile(
     elapsed_total = time.perf_counter() - start_time
     worker.stop()
 
-    total_simulations = server.total_evaluations
+    total_simulations = server.total_evaluations - evals_at_start
     aggregate_sims_per_sec = total_simulations / elapsed_total
     avg_gpu_util = float(np.mean(gpu_util_samples)) if gpu_util_samples else 0.0
     avg_vram = float(np.mean(vram_samples)) if vram_samples else 0.0
+    peak_vram = float(np.max(vram_samples)) if vram_samples else 0.0
     rss_mb, _ = query_process_memory()
 
     # Timing analysis
@@ -127,7 +137,8 @@ def run_throughput_profile(
     print(f"Average Batch Size:              {avg_batch_size:.1f} / {server.max_batch_size}")
     print(f"Batch Fill Rate:                 {avg_batch_size / server.max_batch_size * 100:.1f}%")
     print(f"Average GPU Utilization:         {avg_gpu_util:.1f}%")
-    print(f"Peak VRAM Usage:                 {avg_vram:.1f} MB")
+    print(f"Mean VRAM Usage:                 {avg_vram:.1f} MB")
+    print(f"Peak VRAM Usage:                 {peak_vram:.1f} MB")
     print(f"Host Process RSS Memory:         {rss_mb:.1f} MB")
     print("-" * 72)
     print("TIME BUDGET BREAKDOWN:")
@@ -166,6 +177,8 @@ def run_throughput_profile(
     return {
         "aggregate_sims_per_sec": aggregate_sims_per_sec,
         "avg_gpu_util": avg_gpu_util,
+        "avg_vram_mb": avg_vram,
+        "peak_vram_mb": peak_vram,
         "avg_batch_size": avg_batch_size,
         "gate_passed": gate_passed,
     }

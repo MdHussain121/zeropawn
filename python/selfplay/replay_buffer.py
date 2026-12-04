@@ -94,6 +94,10 @@ SCHEMA_VERSION = 2
 # shared by the ring sampler and the GPU cache so both paths apply identical
 # eligibility semantics (audit SR-05).
 STALENESS_WINDOW = 20
+# Endgame rows carry a real evaluation signal for longer than ordinary
+# self-play rows, but the exemption must still expire: unbounded `is_eg` let a
+# stale endgame row keep full sampling weight for an entire long run (ZC-098).
+ENDGAME_STALENESS_WINDOW = 4 * STALENESS_WINDOW
 
 # Endgame piece count threshold for staleness eviction exclusion (ZC-196)
 ENDGAME_MAX_PIECES = 6
@@ -314,6 +318,7 @@ class GpuResidentReplayCache:
     # first push (the old absolute `max_ver > 20` gate let the early run train
     # on arbitrarily old restored rows). Shared constant (audit SR-05).
     STALENESS_WINDOW = STALENESS_WINDOW
+    ENDGAME_STALENESS_WINDOW = ENDGAME_STALENESS_WINDOW
 
     def __init__(
         self,
@@ -548,7 +553,10 @@ class GpuResidentReplayCache:
             cur_versions = self.gpu_versions[: self.size]
             max_ver = int(cur_versions.max().item()) if self.size > 0 else 0
             is_eg = self.gpu_is_endgame[: self.size]
-            valid_mask = ((cur_versions >= (max_ver - self.STALENESS_WINDOW)) | is_eg) & (cur_versions >= 0)
+            valid_mask = (
+                (cur_versions >= (max_ver - self.STALENESS_WINDOW))
+                | (is_eg & (cur_versions >= (max_ver - self.ENDGAME_STALENESS_WINDOW)))
+            ) & (cur_versions >= 0)
             valid_count = int(valid_mask.sum().item())
             if valid_count >= batch_size:
                 valid_indices = torch.nonzero(valid_mask, as_tuple=True)[0]
@@ -902,8 +910,12 @@ class ReplayBuffer:
         # so the cache was irreproducible even under --seed. When the caller
         # provides a seed, one persistent seeded generator drives every cache
         # load and refresh; unseeded callers keep the entropy-seeded behavior.
+        # Seed the cache RNG from `seed` as well: a seeded buffer with an
+        # entropy-seeded cache RNG produced irreproducible cache composition on
+        # every load (ZC-020).
+        _cache_seed = cache_rng_seed if cache_rng_seed is not None else seed
         self._cache_rng: Optional[np.random.Generator] = (
-            np.random.default_rng(int(cache_rng_seed)) if cache_rng_seed is not None else None
+            np.random.default_rng(int(_cache_seed)) if _cache_seed is not None else None
         )
         self.anchor_refresh_interval = max(0, int(anchor_refresh_interval))
         self._sample_calls_since_anchor_refresh = 0
@@ -937,6 +949,9 @@ class ReplayBuffer:
         # references an older generation can never be paired silently.
         self.generation = 1
         self._shard_checksums: Dict[str, str] = {}
+        # Two-phase commit marker for the shard set (ZC-019): "pending" while a
+        # shard flush is in flight, "committed" once every shard is durable.
+        self._commit_state: str = "committed"
         # Stable identity of this buffer directory (used by the
         # checkpoint<->buffer consistency contract).
         self.buffer_id = self._compute_buffer_id()
@@ -947,9 +962,11 @@ class ReplayBuffer:
         self._human_gpu_planes: Optional[torch.Tensor] = None
         self._human_gpu_moves: Optional[torch.Tensor] = None
         self._human_gpu_outcomes: Optional[torch.Tensor] = None
+        self._human_gpu_masks: Optional[torch.Tensor] = None
         self._human_cache_planes: Optional[np.ndarray] = None
         self._human_cache_moves: Optional[np.ndarray] = None
         self._human_cache_outcomes: Optional[np.ndarray] = None
+        self._human_cache_masks: Optional[np.ndarray] = None
 
         # Tactical dataset pool & cache (anchor replay: 10-15% of every batch)
         self.tactical_pool: Optional[TacticalPositionPool] = None
@@ -999,7 +1016,7 @@ class ReplayBuffer:
                 # references the previous generation must fail consistency
                 # verification rather than pair silently (audit SR-04).
                 self.generation = self._read_existing_generation() + 1
-            self._create_empty_files()
+            self._create_empty_files(force=create_new)
             self.buffer_generation = _mint_buffer_generation()
             self._save_meta()
 
@@ -1156,6 +1173,15 @@ class ReplayBuffer:
             if self.gpu_cache is not None:
                 cap = getattr(self.gpu_cache, "capacity", 0)
                 dev = getattr(self.gpu_cache, "device", "cpu")
+                # enable_gpu_cache early-returns for an unchanged (capacity,
+                # device), which left the cache holding future-version rows and
+                # a stale write_head after a rollback. Tear it down first so it
+                # is rebuilt from the rolled-back ring (ZC-003).
+                try:
+                    self.gpu_cache.close()
+                except Exception:
+                    pass
+                self.gpu_cache = None
                 try:
                     self.enable_gpu_cache(capacity=cap, device=dev)
                 except Exception:
@@ -1163,18 +1189,19 @@ class ReplayBuffer:
 
             self._save_meta_locked(force=True)
 
-    def _create_empty_files(self) -> None:
+    def _create_empty_files(self, force: bool = False) -> None:
         """Create or initialize empty files for memmaps."""
         for key, path in self.paths.items():
             if key == "meta":
                 continue
-            if not path.exists():
-                shape = self._get_shape(key)
-                dtype = self._get_dtype(key)
-                size_bytes = int(np.prod(shape) * np.dtype(dtype).itemsize)
+            shape = self._get_shape(key)
+            dtype = self._get_dtype(key)
+            size_bytes = int(np.prod(shape) * np.dtype(dtype).itemsize)
+            if not path.exists() or (force and path.stat().st_size != size_bytes):
                 with open(path, "wb") as f:
-                    f.seek(size_bytes - 1)
-                    f.write(b"\0")
+                    if size_bytes > 0:
+                        f.seek(size_bytes - 1)
+                        f.write(b"\0")
 
     def _get_shape(self, key: str) -> Tuple[int, ...]:
         if key == "planes":
@@ -1248,6 +1275,10 @@ class ReplayBuffer:
             # counter (SR-04); the two are different identities and both are
             # load-bearing.
             "buffer_generation": self.buffer_generation,
+            # ZC-019: a crash between shard writes and this file's replacement
+            # leaves "pending" on disk, and loading refuses such a buffer
+            # instead of serving torn planes/visits.
+            "commit_state": str(getattr(self, "_commit_state", "committed")),
         }
         checksums = getattr(self, "_shard_checksums", None)
         if checksums:
@@ -1265,14 +1296,14 @@ class ReplayBuffer:
             try:
                 os.replace(str(tmp_path), str(meta_path))
             except OSError:
-                logger.warning("os.replace for meta failed; writing in place", exc_info=True)
-                with open(meta_path, "w", encoding="utf-8") as f:
-                    json.dump(meta, f, indent=2)
-                    f.flush()
-                    try:
-                        os.fsync(f.fileno())
-                    except OSError:
-                        logger.debug("fsync meta failed", exc_info=True)
+                # ZC-019: never fall back to an in-place write -- a partial
+                # overwrite of meta.json is exactly the corruption this path
+                # exists to prevent. The tmp file stays for recovery on load.
+                logger.error(
+                    "os.replace for meta failed; meta.json left untouched "
+                    "(the .tmp file holds the new metadata)",
+                    exc_info=True,
+                )
 
     def _load_meta(self) -> None:
         """Load ring buffer state with strict validation (raises, never silent reset)."""
@@ -1357,6 +1388,22 @@ class ReplayBuffer:
                 f"Replay meta at {meta_path} declares schema_version {schema_version}, but this "
                 f"code understands up to {SCHEMA_VERSION}. Refusing to load a newer format "
                 "(no silent downgrade)."
+            )
+        commit_state = str(meta.get("commit_state", "committed") or "committed").lower()
+        if commit_state not in ("committed", "pending"):
+            raise BufferIntegrityError(
+                f"Replay meta at {meta_path} has unknown commit_state {commit_state!r}; "
+                "refusing to load."
+            )
+        if commit_state == "pending":
+            # The previous flush died between writing shards and committing
+            # them: some shard records may be torn (ZC-019). Refuse rather than
+            # train on a mixture of old and new records.
+            raise BufferIntegrityError(
+                f"Replay meta at {meta_path} records an uncommitted shard flush "
+                "(commit_state='pending'): the last flush was interrupted, so "
+                "planes/visits may be torn. Delete the buffer (or restore it from "
+                "a checkpoint) to continue."
             )
         self.schema_version = schema_version
         self.generation = int(meta.get("generation", 1))
@@ -1538,22 +1585,30 @@ class ReplayBuffer:
         buffer via :meth:`checkpoint_consistency` before any training state is
         adopted (audit SR-04).
         """
-        return {
-            "buffer_id": self.buffer_id,
-            "capacity": int(self.capacity),
-            "schema_version": int(self.schema_version),
-            "generation": int(self.generation),
-            "size": int(self.size),
-            "write_head": int(self.write_head),
-            "total_added": int(self.total_added),
-            "rng_state": self.get_rng_state(),
-        }
+        with self._lock:
+            return {
+                "buffer_id": self.buffer_id,
+                "capacity": int(self.capacity),
+                "schema_version": int(self.schema_version),
+                "generation": int(self.generation),
+                "size": int(self.size),
+                "write_head": int(self.write_head),
+                "total_added": int(self.total_added),
+                "rng_state": self.get_rng_state(),
+            }
 
     def get_rng_state(self) -> Dict[str, Any]:
         """Return standardized RNG state of the dedicated torch.Generator (ZC-197, ZC-243)."""
         state = {"generator_state": self.generator.get_state().numpy().tobytes().hex()}
         if self.gpu_cache is not None:
             state["gpu_cache_rng"] = self.gpu_cache.get_rng_state()
+        # Cache composition and iteration position are part of sampler state
+        # too; omitting them made a restored run sample a different stream
+        # (ZC-020).
+        if self._cache_rng is not None:
+            state["cache_rng_state"] = self._cache_rng.bit_generator.state
+        state["tactical_csv_offset"] = int(self._tactical_csv_offset)
+        state["sample_calls_since_anchor_refresh"] = int(self._sample_calls_since_anchor_refresh)
         return state
 
     def set_rng_state(self, state: Union[Dict[str, Any], torch.Tensor]) -> None:
@@ -1566,6 +1621,16 @@ class ReplayBuffer:
                 self.generator.set_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()))
             if self.gpu_cache is not None and "gpu_cache_rng" in state:
                 self.gpu_cache.set_rng_state(state["gpu_cache_rng"])
+            if "cache_rng_state" in state:
+                if self._cache_rng is None:
+                    self._cache_rng = np.random.default_rng()
+                self._cache_rng.bit_generator.state = state["cache_rng_state"]
+            if "tactical_csv_offset" in state:
+                self._tactical_csv_offset = int(state["tactical_csv_offset"])
+            if "sample_calls_since_anchor_refresh" in state:
+                self._sample_calls_since_anchor_refresh = int(
+                    state["sample_calls_since_anchor_refresh"]
+                )
         elif isinstance(state, torch.Tensor):
             self.generator.set_state(state)
             if self.gpu_cache is not None:
@@ -1807,13 +1872,14 @@ class ReplayBuffer:
         This is the exact state a checkpoint must persist to be restorable
         against a ring buffer without mixing generations (audit CKP-05).
         """
-        return {
-            "write_head": int(self.write_head),
-            "size": int(self.size),
-            "total_added": int(self.total_added),
-            "capacity": int(self.capacity),
-            "generation": self.buffer_generation,
-        }
+        with self._lock:
+            return {
+                "write_head": int(self.write_head),
+                "size": int(self.size),
+                "total_added": int(self.total_added),
+                "capacity": int(self.capacity),
+                "generation": self.buffer_generation,
+            }
 
     def _load_from_disk_to_ram(self) -> None:
         """Load existing disk memmap files into host RAM arrays."""
@@ -1848,6 +1914,11 @@ class ReplayBuffer:
         with _buffer_artifact_lock(
             self.buffer_dir / "flush.lock", owner="replay-flush", timeout=30.0
         ):
+            # ZC-019: publish an explicit "pending" generation before the first
+            # shard is replaced. If the process dies mid-flush, load sees the
+            # uncommitted marker instead of validating torn records as good.
+            self._commit_state = "pending"
+            self._save_meta(force=True)
             for key in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
                 path = self.paths[key]
                 tmp = path.with_name(path.name + ".tmp")
@@ -1865,6 +1936,8 @@ class ReplayBuffer:
                         logger.debug("transient memmap close failed for %s", key, exc_info=True)
                     del m
                 os.replace(str(tmp), str(path))
+            # Every shard is durable: commit the generation.
+            self._commit_state = "committed"
             self._save_meta(force=True)
 
     def enable_gpu_cache(
@@ -1929,29 +2002,21 @@ class ReplayBuffer:
         # "fresh" / or "unknown" and corrupt staleness filtering).
         if self.size > 0:
             fill_n = min(self.size, capacity)
-            if self.size < self.capacity:
-                start_idx = max(0, self.write_head - fill_n)
-                end_idx = self.write_head
-                self.gpu_cache.add_positions(
-                    planes=np.array(self.planes[start_idx:end_idx]),
-                    visits=np.array(self.visits[start_idx:end_idx]),
-                    outcomes=np.array(self.outcomes[start_idx:end_idx]),
-                    full_search=np.array(self.full_search[start_idx:end_idx]),
-                    versions=np.array(self.versions[start_idx:end_idx]),
-                    game_ids=np.array(self.game_ids[start_idx:end_idx], dtype=np.int64),
-                )
-            else:
-                recent_indices = [
-                    (self.write_head - fill_n + i) % self.capacity for i in range(fill_n)
-                ]
-                self.gpu_cache.add_positions(
-                    planes=np.array(self.planes[recent_indices]),
-                    visits=np.array(self.visits[recent_indices]),
-                    outcomes=np.array(self.outcomes[recent_indices]),
-                    full_search=np.array(self.full_search[recent_indices]),
-                    versions=np.array(self.versions[recent_indices]),
-                    game_ids=np.array(self.game_ids[recent_indices], dtype=np.int64),
-                )
+            # Modular indexing for every shape of the ring. The old
+            # slice-based branch assumed write_head >= fill_n, so a buffer whose
+            # write head had wrapped below fill_n silently skipped the tail of
+            # the live window (ZC-099).
+            recent_indices = [
+                (self.write_head - fill_n + i) % self.capacity for i in range(fill_n)
+            ]
+            self.gpu_cache.add_positions(
+                planes=np.array(self.planes[recent_indices]),
+                visits=np.array(self.visits[recent_indices]),
+                outcomes=np.array(self.outcomes[recent_indices]),
+                full_search=np.array(self.full_search[recent_indices]),
+                versions=np.array(self.versions[recent_indices]),
+                game_ids=np.array(self.game_ids[recent_indices], dtype=np.int64),
+            )
 
         # Coverage telemetry (audit SR-06): how much of the live ring this
         # cache can serve, and therefore how much of each self-play request is
@@ -2048,6 +2113,22 @@ class ReplayBuffer:
             return self._cache_rng
         return np.random.default_rng()
 
+    def _human_mask_rows(self, indices: np.ndarray) -> Optional[np.ndarray]:
+        """Exact legal-action masks for human dataset rows (ZC-018).
+
+        Human positions ingested into the buffer must carry the same 4672-bit
+        legal mask the dataset stores in ``masks.bin``. Sampling them without a
+        mask made the masked policy loss treat every unplayed legal move exactly
+        like an illegal one, collapsing policy entropy. Returns ``None`` when the
+        dataset has no mask stream (schema-1 datasets), so callers keep the
+        historical visits-derived mask.
+        """
+        packed = getattr(self.human_dataset, "masks", None)
+        if packed is None or len(indices) == 0:
+            return None
+        rows = np.asarray(packed[np.asarray(indices, dtype=np.int64)], dtype=np.uint8)
+        return np.unpackbits(rows, axis=1, count=int(self.num_actions)).astype(np.bool_)
+
     def _load_human_cache(
         self,
         cache_size: int = 20_000,
@@ -2073,7 +2154,14 @@ class ReplayBuffer:
             try:
                 free_vram, _ = torch.cuda.mem_get_info(target_dev)
                 safe_budget = max(0, free_vram - int(1.5 * 1024**3))
-                max_safe_n = int(safe_budget // 4880)
+                # Per-sample footprint of the cached arrays, not a stale
+                # 4880-byte legacy constant (ZC-100).
+                _bytes_per_sample = (
+                    int(self.in_channels) * int(self.height) * int(self.width) * 4
+                    + int(self.num_actions) * 4
+                    + 32
+                )
+                max_safe_n = int(safe_budget // max(1, _bytes_per_sample))
                 if n > max_safe_n:
                     clamped_n = max(500, max_safe_n)
                     logger.warning(
@@ -2094,7 +2182,9 @@ class ReplayBuffer:
             if n >= total:
                 indices = np.arange(total)
             else:
-                indices = self._cache_sample_rng().choice(total, size=n, replace=False)
+                # Permute the full pool, then slice: the chosen prefix is stable
+                # when transient free VRAM clamps `n` (ZC-120).
+                indices = np.sort(self._cache_sample_rng().permutation(total)[:n])
             planes_np = np.ascontiguousarray(self.human_dataset.planes[indices], dtype=np.float32)
             moves_np = np.ascontiguousarray(self.human_dataset.moves[indices], dtype=np.int64)
             outcomes_np = np.ascontiguousarray(self.human_dataset.outcomes[indices], dtype=np.int64)
@@ -2106,6 +2196,8 @@ class ReplayBuffer:
 
                 outcomes_np = remap_syzygy_outcomes(outcomes_np)
 
+            masks_np = self._human_mask_rows(indices)
+
             if target_dev is not None and target_dev.type == "cuda" and torch.cuda.is_available():
                 # Direct placement in GPU VRAM - zero host RAM used!
                 self._human_gpu_planes = (
@@ -2116,6 +2208,11 @@ class ReplayBuffer:
                 self._human_gpu_moves = torch.from_numpy(moves_np).to(target_dev, non_blocking=True)
                 self._human_gpu_outcomes = torch.from_numpy(outcomes_np).to(
                     target_dev, non_blocking=True
+                )
+                self._human_gpu_masks = (
+                    torch.from_numpy(masks_np).to(target_dev, non_blocking=True)
+                    if masks_np is not None
+                    else None
                 )
                 self._human_cache_size = n
                 self._human_cache_device = target_dev
@@ -2138,11 +2235,13 @@ class ReplayBuffer:
                 self._human_cache_planes = planes_np
                 self._human_cache_moves = moves_np
                 self._human_cache_outcomes = outcomes_np
+                self._human_cache_masks = masks_np
                 self._human_cache_size = n
                 self._human_cache_device = torch.device("cpu")
                 self._human_gpu_planes = None
                 self._human_gpu_moves = None
                 self._human_gpu_outcomes = None
+                self._human_gpu_masks = None
 
                 mem_mb = (
                     self._human_cache_planes.nbytes
@@ -2269,7 +2368,12 @@ class ReplayBuffer:
             try:
                 free_vram, _ = torch.cuda.mem_get_info(target_dev)
                 safe_budget = max(0, free_vram - int(1.5 * 1024**3))
-                max_safe_n = int(safe_budget // 4880)
+                _bytes_per_sample = (
+                    int(self.in_channels) * int(self.height) * int(self.width) * 4
+                    + int(self.num_actions) * 4
+                    + 32
+                )
+                max_safe_n = int(safe_budget // max(1, _bytes_per_sample))
                 if n > max_safe_n:
                     clamped_n = max(500, max_safe_n)
                     logger.warning(
@@ -2290,7 +2394,9 @@ class ReplayBuffer:
             else:
                 # Same O(n) sampler as the human cache: the legacy replace=False path
                 # permutes the entire pool, which scales with dataset size.
-                indices = self._cache_sample_rng().choice(total, size=n, replace=False)
+                # Permute the full pool, then slice: the chosen prefix is stable
+                # when transient free VRAM clamps `n` (ZC-120).
+                indices = np.sort(self._cache_sample_rng().permutation(total)[:n])
                 planes_np = np.ascontiguousarray(
                     self.tactical_pool.planes[indices], dtype=np.float32
                 )
@@ -2630,7 +2736,11 @@ class ReplayBuffer:
             max_ver = int(valid_versions.max()) if valid_versions.size > 0 else int(versions_slice.max())
             is_eg = self._is_endgame[: self.size]
             eligible = np.nonzero(
-                ((versions_slice >= (max_ver - STALENESS_WINDOW)) | is_eg) & (versions_slice >= 0)
+                (
+                    (versions_slice >= (max_ver - STALENESS_WINDOW))
+                    | (is_eg & (versions_slice >= (max_ver - ENDGAME_STALENESS_WINDOW)))
+                )
+                & (versions_slice >= 0)
             )[0]
             self._eligible_cache_key = cache_key
             self._eligible_cache_indices = eligible
@@ -2805,8 +2915,10 @@ class ReplayBuffer:
             _rows = np.arange(num_human)[_valid]
             h_visits[_rows, h_moves[_valid]] = 1.0
 
-            # Human moves are treated as full-search policy targets
-            h_full_search = np.ones(num_human, dtype=np.bool_)
+            # Human moves are policy targets, but an out-of-range move
+            # produced no target at all; marking such rows full-search biased
+            # the loss denominator (ZC-097).
+            h_full_search = _valid.astype(np.bool_)
 
             batch_planes.append(h_planes)
             batch_visits.append(h_visits)
@@ -2843,7 +2955,7 @@ class ReplayBuffer:
             _rows_t = np.arange(num_tactical)[_valid_t]
             t_visits[_rows_t, t_moves[_valid_t]] = 1.0
 
-            t_full_search = np.ones(num_tactical, dtype=np.bool_)
+            t_full_search = _valid_t.astype(np.bool_)
 
             batch_planes.append(t_planes)
             batch_visits.append(t_visits)
@@ -2915,6 +3027,10 @@ class ReplayBuffer:
             ``size == 0`` alone.
           * This path samples self-play from the GPU cache + ring coverage
             split (SR-06); the numpy path is ring-only.
+          * This path attaches legal-action masks (ZC-018): human rows carry the
+            dataset's ``masks.bin`` bits, self-play and tactical rows derive the
+            mask from their visits. The numpy path is test-only and has no mask
+            consumer, so it deliberately carries no ``legal_mask`` key.
         MAINTENANCE RULE: any sampling-semantics fix (RL-10/13/40, SR-05/06,
         syzygy remap, ...) must be applied to BOTH paths or the numpy path
         must be retired deliberately — never fix one and leave the other.
@@ -2972,6 +3088,14 @@ class ReplayBuffer:
         # SR-13): self-play rows carry their real game id (> 0); human and
         # tactical rows carry NO_GAME_ID (0).
         batch_game_ids: List[torch.Tensor] = []
+        # Exact legal-action masks travel with every row too (ZC-018): self-play
+        # and tactical rows derive the mask from their visits, human rows carry
+        # the dataset's masks.bin row so the masked policy loss never treats an
+        # unplayed legal move as illegal.
+        batch_masks: List[torch.Tensor] = []
+
+        def _visits_mask(v: torch.Tensor) -> torch.Tensor:
+            return v > 0
 
         # 1. Sample from self-play (GPU cache + ring, split per the documented
         #    coverage policy — audit SR-05/SR-06/ZC-076)
@@ -2987,6 +3111,7 @@ class ReplayBuffer:
                     batch_outcomes.append(sp_batch["outcomes"])
                     batch_full_search.append(sp_batch["is_full_search"])
                     batch_game_ids.append(sp_batch["game_ids"])
+                    batch_masks.append(_visits_mask(sp_batch["visits"]))
                     self.last_selfplay_source = "gpu_cache"
                     self.last_selfplay_rows = num_selfplay
                 else:
@@ -3001,6 +3126,7 @@ class ReplayBuffer:
                     batch_outcomes.append(sp_batch["outcomes"])
                     batch_full_search.append(sp_batch["is_full_search"])
                     batch_game_ids.append(sp_batch["game_ids"])
+                    batch_masks.append(_visits_mask(sp_batch["visits"]))
                 elif cache_rows > 0:
                     ring_rows += cache_rows
                     cache_rows = 0
@@ -3019,6 +3145,7 @@ class ReplayBuffer:
                     batch_outcomes.append(_to_dev(torch.from_numpy(sp_outcomes)))
                     batch_full_search.append(_to_dev(torch.from_numpy(sp_full)))
                     batch_game_ids.append(_to_dev(torch.from_numpy(sp_game_ids)))
+                    batch_masks.append(_to_dev(torch.from_numpy(sp_visits > 0)))
 
                 if ring_rows == 0 and cache_rows == 0:
                     self.last_selfplay_source = "gpu_cache"
@@ -3068,6 +3195,7 @@ class ReplayBuffer:
                     batch_outcomes.append(sp_cache_batch["outcomes"])
                     batch_full_search.append(sp_cache_batch["is_full_search"])
                     batch_game_ids.append(sp_cache_batch["game_ids"])
+                    batch_masks.append(_visits_mask(sp_cache_batch["visits"]))
 
                 if ring_sp_indices.size > 0:
                     batch_planes.append(_to_dev(torch.from_numpy(ring_planes)))
@@ -3075,6 +3203,7 @@ class ReplayBuffer:
                     batch_outcomes.append(_to_dev(torch.from_numpy(ring_outcomes)))
                     batch_full_search.append(_to_dev(torch.from_numpy(ring_full)))
                     batch_game_ids.append(_to_dev(torch.from_numpy(ring_game_ids)))
+                    batch_masks.append(_to_dev(torch.from_numpy(ring_visits > 0)))
 
                 cache_count = int(cache_indices.size)
                 if cache_count == num_selfplay:
@@ -3107,7 +3236,7 @@ class ReplayBuffer:
                     valid_rows = torch.nonzero(valid_h, as_tuple=True)[0]
                     h_visits[valid_rows, h_moves[valid_h]] = 1.0
 
-                h_full_search = torch.ones(num_human, dtype=torch.bool, device=dev)
+                h_full_search = valid_h.clone()  # invalid rows are not policy targets (ZC-097)
 
                 batch_planes.append(h_planes)
                 batch_visits.append(h_visits)
@@ -3116,6 +3245,12 @@ class ReplayBuffer:
                 batch_game_ids.append(
                     torch.full((num_human,), NO_GAME_ID, dtype=torch.int64, device=dev)
                 )
+                h_masks = (
+                    self._human_gpu_masks[h_indices]
+                    if self._human_gpu_masks is not None
+                    else _visits_mask(h_visits)
+                )
+                batch_masks.append(h_masks)
             else:
                 if (
                     getattr(self, "_human_cache_size", 0) > 0
@@ -3161,7 +3296,16 @@ class ReplayBuffer:
                 _rows_h = np.arange(num_human)[_valid_h]
                 h_visits_np[_rows_h, h_moves_np[_valid_h]] = 1.0
 
-                h_full_search_np = np.ones(num_human, dtype=np.bool_)
+                h_full_search_np = _valid_h.astype(np.bool_)
+
+                if getattr(self, "_human_cache_masks", None) is not None:
+                    h_masks_np = np.asarray(self._human_cache_masks[h_indices], dtype=np.bool_)
+                elif getattr(self, "_human_gpu_masks", None) is not None:
+                    h_masks_np = self._human_gpu_masks[h_indices].cpu().numpy()
+                else:
+                    h_masks_np = self._human_mask_rows(h_indices)
+                    if h_masks_np is None:
+                        h_masks_np = h_visits_np > 0
 
                 def _to_dev2(t: torch.Tensor) -> torch.Tensor:
                     return t if t.device == dev else t.to(dev, non_blocking=True)
@@ -3174,6 +3318,9 @@ class ReplayBuffer:
                     torch.full((int(h_full_search_np.shape[0]),), NO_GAME_ID, dtype=torch.int64).to(
                         dev, non_blocking=True
                     )
+                )
+                batch_masks.append(
+                    _to_dev2(torch.from_numpy(np.ascontiguousarray(h_masks_np, dtype=np.bool_)))
                 )
 
         # 3. Sample from tactical pool
@@ -3194,7 +3341,7 @@ class ReplayBuffer:
                     valid_rows = torch.nonzero(valid_t, as_tuple=True)[0]
                     t_visits[valid_rows, t_moves[valid_t]] = 1.0
 
-                t_full_search = torch.ones(num_tactical, dtype=torch.bool, device=dev)
+                t_full_search = valid_t.clone()
 
                 batch_planes.append(t_planes)
                 batch_visits.append(t_visits)
@@ -3203,6 +3350,7 @@ class ReplayBuffer:
                 batch_game_ids.append(
                     torch.full((num_tactical,), NO_GAME_ID, dtype=torch.int64, device=dev)
                 )
+                batch_masks.append(_visits_mask(t_visits))
             else:
                 if self._tactical_cache_planes is not None:
                     t_indices = torch.randint(
@@ -3233,7 +3381,7 @@ class ReplayBuffer:
                 _rows_t = np.arange(num_tactical)[_valid_t]
                 t_visits_np[_rows_t, t_moves_np[_valid_t]] = 1.0
 
-                t_full_search_np = np.ones(num_tactical, dtype=np.bool_)
+                t_full_search_np = _valid_t.astype(np.bool_)
 
                 def _to_dev_t(t: torch.Tensor) -> torch.Tensor:
                     return t if t.device == dev else t.to(dev, non_blocking=True)
@@ -3247,6 +3395,7 @@ class ReplayBuffer:
                         dev, non_blocking=True
                     )
                 )
+                batch_masks.append(_to_dev_t(torch.from_numpy(t_visits_np > 0)))
 
         if not batch_planes:
             raise ValueError(
@@ -3274,6 +3423,9 @@ class ReplayBuffer:
         game_ids = (
             torch.cat(batch_game_ids, dim=0) if len(batch_game_ids) > 1 else batch_game_ids[0]
         )
+        legal_mask = (
+            torch.cat(batch_masks, dim=0) if len(batch_masks) > 1 else batch_masks[0]
+        )
 
         if len(batch_planes) > 1:
             # Audit RL-40: shuffle over the ASSEMBLED batch length. Every
@@ -3286,6 +3438,7 @@ class ReplayBuffer:
             outcomes = outcomes[perm]
             full_search = full_search[perm]
             game_ids = game_ids[perm]
+            legal_mask = legal_mask[perm]
 
         batch = {
             "planes": planes,
@@ -3293,6 +3446,7 @@ class ReplayBuffer:
             "outcomes": outcomes,
             "is_full_search": full_search,
             "game_ids": game_ids,
+            "legal_mask": legal_mask,
         }
         if return_tactical_mix:
             return batch, actual_human_mix, actual_tactical_mix

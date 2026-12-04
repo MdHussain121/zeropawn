@@ -55,6 +55,7 @@ def test_promotion_gate_requires_sample_and_score(tmp_path):
     orchestrator = object.__new__(Phase4Orchestrator)
     orchestrator.promotion_min_games = 100
     orchestrator.promotion_min_score = 0.55
+    orchestrator.promotion_min_margin = 0.005
     orchestrator.puzzle_noise_band = 0.015
     orchestrator._baseline_puzzle_rate = None
 
@@ -66,9 +67,30 @@ def test_promotion_gate_requires_sample_and_score(tmp_path):
     assert not ok
     assert "engine score" in reason
 
-    ok, reason = orchestrator._promotion_gate({"total_games": 100, "engine_score": 0.56})
+    ok, reason = orchestrator._promotion_gate(
+        {"total_games": 100, "engine_score": 0.56, "elo_lo": 42.0}
+    )
     assert ok
     assert "100 games" in reason
+
+    # ZC-145: threshold + margin, never a bare threshold pass.
+    ok, reason = orchestrator._promotion_gate(
+        {"total_games": 100, "engine_score": 0.552, "elo_lo": 42.0}
+    )
+    assert not ok
+    assert "margin" in reason
+
+    # ZC-145: a sub-perfect score without an Elo CI lower bound cannot promote.
+    ok, reason = orchestrator._promotion_gate({"total_games": 100, "engine_score": 0.60})
+    assert not ok
+    assert "CI lower bound missing" in reason
+
+    # ZC-145: a non-positive lower bound is not statistically significant.
+    ok, reason = orchestrator._promotion_gate(
+        {"total_games": 100, "engine_score": 0.60, "elo_lo": -1.0}
+    )
+    assert not ok
+    assert "not statistically significant" in reason
 
 
 def test_promotion_gate_rejects_incomplete_and_regressed_candidates():
@@ -78,6 +100,7 @@ def test_promotion_gate_rejects_incomplete_and_regressed_candidates():
     orchestrator = object.__new__(Phase4Orchestrator)
     orchestrator.promotion_min_games = 100
     orchestrator.promotion_min_score = 0.55
+    orchestrator.promotion_min_margin = 0.005
     orchestrator.puzzle_noise_band = 0.015
     orchestrator._baseline_puzzle_rate = 0.60
 
@@ -85,6 +108,7 @@ def test_promotion_gate_rejects_incomplete_and_regressed_candidates():
         "total_games": 100,
         "completed_games": 100,
         "engine_score": 0.56,
+        "elo_lo": 42.0,
         "interrupted": False,
     }
     interrupted = dict(full, interrupted=True)

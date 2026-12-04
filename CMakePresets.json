@@ -50,6 +50,7 @@
       "displayName": "Windows MinGW Release",
       "description": "Windows build using MinGW/GCC and Ninja in build/cmake-windows-mingw",
       "inherits": "base-release",
+      "cacheVariables": {"CMAKE_C_COMPILER": "gcc", "CMAKE_CXX_COMPILER": "g++"},
       "binaryDir": "${sourceDir}/build/cmake-windows-mingw",
       "condition": {
         "type": "equals",
@@ -62,6 +63,7 @@
       "displayName": "Windows MinGW Debug",
       "description": "Windows Debug build using MinGW/GCC and Ninja in build/cmake-windows-mingw-debug",
       "inherits": "base-debug",
+      "cacheVariables": {"CMAKE_C_COMPILER": "gcc", "CMAKE_CXX_COMPILER": "g++"},
       "binaryDir": "${sourceDir}/build/cmake-windows-mingw-debug",
       "condition": {
         "type": "equals",

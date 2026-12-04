@@ -150,9 +150,11 @@ def test_zc133_calibration_and_profile_attribute_harmonization():
         gpu_infer_latency_ms={32: 1.5, 64: 2.2},
     )
 
-    # Test CalibrationReport accessors
-    assert report.cpu_infer_latencies_ms.get(1, 0.0) == pytest.approx(12.34)
-    assert report.cpu_latencies_ms.get(1, 0.0) == pytest.approx(12.34)
+    # Test CalibrationReport accessors. The CPU probe measures batch 4, so the
+    # latency map must be keyed by 4, not 1 (ZC-128); the value itself is
+    # unchanged.
+    assert report.cpu_infer_latencies_ms.get(4, 0.0) == pytest.approx(12.34)
+    assert report.cpu_latencies_ms.get(4, 0.0) == pytest.approx(12.34)
     assert report.gpu_infer_latencies_ms.get(64, 0.0) == pytest.approx(2.2)
 
     # Test HardwareProfile accessors
@@ -164,8 +166,8 @@ def test_zc133_calibration_and_profile_attribute_harmonization():
         workloads={},
         calibration_report=report.to_dict(),
     )
-    assert prof.cpu_infer_latencies_ms.get(1, 0.0) == pytest.approx(12.34)
-    assert prof.cpu_latencies_ms.get(1, 0.0) == pytest.approx(12.34)
+    assert prof.cpu_infer_latencies_ms.get(4, 0.0) == pytest.approx(12.34)
+    assert prof.cpu_latencies_ms.get(4, 0.0) == pytest.approx(12.34)
     assert prof.cpu_infer_latency_ms == pytest.approx(12.34)
     assert prof.gpu_infer_latencies_ms.get(32, 0.0) == pytest.approx(1.5)
     assert prof.gpu_infer_latency_ms.get(64, 0.0) == pytest.approx(2.2)

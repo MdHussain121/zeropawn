@@ -17,7 +17,7 @@ Addresses Audit Findings:
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 
 def score_to_elo(score: float) -> Optional[float]:
@@ -372,7 +372,13 @@ def compute_sprt_llr(
         var_empirical = (
             wins * (1.0 - score) ** 2 + draws * (0.5 - score) ** 2 + losses * (0.0 - score) ** 2
         ) / n
-        sigma_sq = max(var_empirical, 1e-4)
+        # Shrink the empirical variance toward the conservative Binomial value
+        # (0.25) with a small-sample prior. Without regularization a 1-8 game
+        # all-draw/all-win sample has near-zero variance and the LLR jumps past
+        # both bounds immediately, accepting/rejecting on almost no evidence
+        # (ZC-006).
+        prior_games = 16.0
+        sigma_sq = max((n * var_empirical + prior_games * 0.25) / (n + prior_games), 1e-4)
     else:
         # Fixed conservative variance (Audit S5-06)
         sigma_sq = 0.25
@@ -415,9 +421,171 @@ def compute_sprt_llr(
         "variance": variance,
         "sigma_sq": sigma_sq,
         "early_stopping_bias_adjusted": is_early_stopped,
+        # Retained key for callers that gate on it; "estimate_is_bias_adjusted"
+        # states the actual meaning (ZC-162).
         "unadjusted_early_stopping_estimate": is_early_stopped,
+        "estimate_is_bias_adjusted": is_early_stopped,
+        "ci_method": "agresti_caffo_fixed_sample",
+        "ci_note": (
+            "fixed-sample 1-alpha interval; not stagewise-adjusted for sequential "
+            "stopping width inflation"
+        ),
         "conservative_lower_bound": lo_elo,
     }
+
+
+# Pentanomial (paired-opening) GSPRT — ZC-078.
+#
+# A color-reversed opening pair yields a pair score S in {0, 0.5, 1, 1.5, 2};
+# its per-game mean x = S/2 lies in {0, 0.25, 0.5, 0.75, 1}. Treating the pair
+# (not the individual game) as the independent observation accounts for the
+# intra-opening correlation that the trinomial test ignored.
+PENTANOMIAL_BIN_SCORES: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+
+def pentanomial_pair_counts(pair_scores: Sequence[float]) -> list[int]:
+    """Bin per-game mean pair scores into the five pentanomial outcomes."""
+    counts = [0, 0, 0, 0, 0]
+    for raw in pair_scores:
+        idx = int(round(float(raw) * 4.0))
+        idx = 0 if idx < 0 else 4 if idx > 4 else idx
+        counts[idx] += 1
+    return counts
+
+
+def compute_sprt_llr_pentanomial(
+    pair_scores: Optional[Sequence[float]] = None,
+    elo0: float = 0.0,
+    elo1: float = 30.0,
+    alpha: float = 0.05,
+    beta: float = 0.05,
+    variance: str = "empirical",
+    wins: Optional[int] = None,
+    draws: Optional[int] = None,
+    losses: Optional[int] = None,
+    pair_counts: Optional[Sequence[int]] = None,
+) -> dict[str, Any]:
+    """Pentanomial GSPRT log-likelihood ratio for color-reversed opening pairs.
+
+    Each pair contributes one observation ``x`` = mean of the two game scores.
+    The LLR increment is ``(s1 - s0) / sigma^2 * (x - (s0 + s1) / 2)``, which is
+    the same GSPRT used by the trinomial test but with the pair, not the game,
+    as the independent unit; the paired variance therefore reflects the
+    intra-opening correlation instead of assuming independence.
+
+    ``variance="empirical"`` uses the pair-score variance shrunk toward the
+    conservative 0.25 with a 16-pair prior (mirrors the trinomial ZC-006
+    regularisation); ``variance="fixed"`` uses 0.25 directly.
+
+    ``wins``/``draws``/``losses`` are optional game-level tallies used only for
+    the reported score/Elo CI; when omitted the pair mean is reported and the
+    Elo interval is left unavailable rather than being invented.
+    """
+    lower_bound = math.log(beta / (1.0 - alpha))
+    upper_bound = math.log((1.0 - beta) / alpha)
+
+    if pair_counts is not None:
+        counts = [int(c) for c in pair_counts]
+    else:
+        counts = pentanomial_pair_counts(pair_scores or [])
+    pairs = sum(counts)
+    # Reported sample size stays the tallied scorable games when the caller
+    # supplies tallies (the summary contract is unchanged); the LLR itself is
+    # driven by the paired observations below.
+    tally_n = None
+    if wins is not None and draws is not None and losses is not None:
+        tally_n = int(wins) + int(draws) + int(losses)
+    n = tally_n if tally_n is not None and tally_n > 0 else 2 * pairs
+
+    base: dict[str, Any] = {
+        "n": n,
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "score": 0.0,
+        "elo_diff": None,
+        "elo_diff_unadjusted": None,
+        "elo_diff_adjusted": None,
+        "elo_lo": None,
+        "elo_hi": None,
+        "llr": 0.0,
+        "lower_bound": lower_bound,
+        "upper_bound": upper_bound,
+        "decision": "CONTINUE",
+        "variance": variance,
+        "sigma_sq": None,
+        "early_stopping_bias_adjusted": False,
+        "unadjusted_early_stopping_estimate": False,
+        "conservative_lower_bound": None,
+        "test": "pentanomial",
+        "pairs": pairs,
+    }
+    if pairs == 0:
+        return base
+
+    s0 = elo_to_score(elo0)
+    s1 = elo_to_score(elo1)
+    delta_s = s1 - s0
+    mu_bar = (s0 + s1) / 2.0
+
+    sum_x = sum(c * x for c, x in zip(counts, PENTANOMIAL_BIN_SCORES))
+    mean = sum_x / pairs
+    if variance == "empirical":
+        var_empirical = (
+            sum(c * (x - mean) ** 2 for c, x in zip(counts, PENTANOMIAL_BIN_SCORES)) / pairs
+        )
+        prior_pairs = 16.0
+        sigma_sq = max(
+            (pairs * var_empirical + prior_pairs * 0.25) / (pairs + prior_pairs), 1e-4
+        )
+    else:
+        sigma_sq = 0.25
+
+    llr = (delta_s / sigma_sq) * (sum_x - pairs * mu_bar)
+    if llr >= upper_bound:
+        decision = "ACCEPT_H1"
+    elif llr <= lower_bound:
+        decision = "REJECT_H1"
+    else:
+        decision = "CONTINUE"
+
+    score = mean
+    elo_diff_unadjusted = score_to_elo(score)
+    lo_elo = hi_elo = None
+    if tally_n is not None and tally_n > 0:
+        # Game-level tallies drive the displayed score and Elo interval; the
+        # pair-level LLR/decision above is unchanged.
+        lo_elo, hi_elo = agresti_caffo_elo_ci(
+            int(wins), int(draws), int(losses), confidence=1.0 - alpha
+        )
+        score = (int(wins) + 0.5 * int(draws)) / tally_n
+        elo_diff_unadjusted = score_to_elo(score)
+
+    is_early_stopped = decision in ("ACCEPT_H1", "REJECT_H1")
+    elo_diff_adjusted = elo_diff_unadjusted
+    if is_early_stopped and wins is not None and draws is not None and losses is not None:
+        tally_n = int(wins) + int(draws) + int(losses)
+        if tally_n > 0:
+            score_adj = (int(wins) + 0.5 * int(draws) + 1.0) / (tally_n + 2.0)
+            elo_diff_adjusted = score_to_elo(score_adj)
+
+    base.update(
+        {
+            "score": score,
+            "elo_diff": elo_diff_adjusted,
+            "elo_diff_unadjusted": elo_diff_unadjusted,
+            "elo_diff_adjusted": elo_diff_adjusted,
+            "elo_lo": lo_elo,
+            "elo_hi": hi_elo,
+            "llr": llr,
+            "decision": decision,
+            "sigma_sq": sigma_sq,
+            "early_stopping_bias_adjusted": is_early_stopped,
+            "unadjusted_early_stopping_estimate": is_early_stopped,
+            "conservative_lower_bound": lo_elo,
+        }
+    )
+    return base
 
 
 # Backward-compatible helper matching legacy MatchRunner signature

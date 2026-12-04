@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any, Optional
 import numpy as np
 
+from python.data.build_dataset import OUTCOME_UNAVAILABLE
+
 _repo_root = Path(__file__).resolve().parent.parent.parent
 if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
@@ -113,13 +115,17 @@ def blend_targets(
     sf_wdl: tuple[float, float, float] | np.ndarray,
     outcome: int,
     is_syzygy: bool = False,
+    blend_weight: float = 0.5,
 ) -> np.ndarray:
-    """Blend 50/50 Stockfish WDL target with game outcome.
+    """Blend Stockfish WDL target with game outcome using ``blend_weight``.
 
     When an exact Syzygy tablebase result is available (is_syzygy=True),
     tablebase targets must NOT be diluted by shallow heuristic search (SF-07, ZC-012).
-    For unknown/unlabelled outcomes (e.g. sentinel 255), normalizes so target sums to 1.0 (ZC-069).
+    Unavailable outcomes (OUTCOME_UNAVAILABLE == 255) remain masked as [0, 0, 0]
+    so unsupervised rows are never given a synthetic target.
     """
+    if not (0.0 <= blend_weight <= 1.0):
+        raise ValueError(f"blend_weight must be between 0.0 and 1.0, got {blend_weight}")
     if is_syzygy:
         if outcome == 0:  # Win
             return np.array([1.0, 0.0, 0.0], dtype=np.float32)
@@ -129,9 +135,17 @@ def blend_targets(
             return np.array([0.0, 0.0, 1.0], dtype=np.float32)
         elif outcome <= 2:
             return outcome_to_one_hot(outcome)
+        # An unmapped Syzygy outcome (e.g. the 255 unavailable sentinel) has no
+        # tablebase label. Falling through used to label it with the shallow
+        # Stockfish WDL and teach the net that a proven win is a draw (ZC-071).
+        # Keep the row masked instead: never invent a label from a shallow
+        # search for a tablebase-backed dataset.
+        return np.zeros(3, dtype=np.float32)
+    if outcome == OUTCOME_UNAVAILABLE:
+        return np.zeros(3, dtype=np.float32)
     sf_arr = np.array(sf_wdl, dtype=np.float32)
     game_arr = outcome_to_one_hot(outcome)
-    target = 0.5 * sf_arr + 0.5 * game_arr
+    target = blend_weight * sf_arr + (1.0 - blend_weight) * game_arr
     target_sum = float(target.sum())
     if target_sum > 0:
         target = target / target_sum
@@ -247,8 +261,12 @@ class StockfishEvaluator:
                 break
             lines.append(line)
             if target in line:
-                break
-        return lines
+                return lines
+        # Silence from the engine must be a hard error: the old fall-through
+        # let a failed uciok/readyok handshake look successful (ZC-153).
+        raise TimeoutError(
+            f"Stockfish did not report {target!r} within {timeout:.1f}s (alive={self.is_alive()})"
+        )
 
     def clear_hash(self) -> None:
         """Clear Stockfish transposition table for deterministic evaluations (ZC-187, SF-06)."""
@@ -317,12 +335,15 @@ class StockfishEvaluator:
             "cp": cp_val,
             "wdl": wdl_val,
             "move": move_uci,
+            "depth": int(parts[parts.index("depth") + 1])
+            if "depth" in parts and parts.index("depth") + 1 < len(parts) and parts[parts.index("depth") + 1].isdigit()
+            else None,
         }
 
     def evaluate_fen_rich(
         self,
         fen: str,
-        nodes: int = 10000,
+        nodes: int = 50000,
         timeout: float = 30.0,
         clear_hash: bool = True,
     ) -> dict[str, Any]:
@@ -356,11 +377,17 @@ class StockfishEvaluator:
             if parsed is not None:
                 pv_idx = parsed["multipv"]
                 prev = pv_map.get(pv_idx, {})
+                same_depth = parsed.get("depth") is None or parsed.get("depth") == prev.get("depth")
                 pv_map[pv_idx] = {
                     "multipv": pv_idx,
                     "cp": parsed["cp"],
-                    "wdl": parsed["wdl"] if parsed["wdl"] is not None else prev.get("wdl"),
-                    "move": parsed["move"] if parsed["move"] is not None else prev.get("move"),
+                    "wdl": parsed["wdl"]
+                    if parsed["wdl"] is not None
+                    else (prev.get("wdl") if same_depth else None),
+                    "move": parsed["move"]
+                    if parsed["move"] is not None
+                    else (prev.get("move") if same_depth else None),
+                    "depth": parsed.get("depth"),
                 }
 
             if line_str.startswith("bestmove"):
@@ -382,7 +409,7 @@ class StockfishEvaluator:
     def evaluate_fen(
         self,
         fen: str,
-        nodes: int = 10000,
+        nodes: int = 50000,
         timeout: float = 30.0,
         clear_hash: bool = True,
     ) -> float:
@@ -399,10 +426,20 @@ class StockfishEvaluator:
         except (subprocess.TimeoutExpired, OSError, BrokenPipeError):
             try:
                 self.proc.kill()
+                self.proc.wait(timeout=2.0)
             except (subprocess.SubprocessError, OSError):
                 pass
         except Exception:
             pass
+        finally:
+            # Close the pipes we own; leaked handles accumulated one pair per
+            # evaluator instance (ZC-154).
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (OSError, ValueError):
+                    pass
 
     def __enter__(self) -> StockfishEvaluator:
         return self
@@ -466,17 +503,119 @@ def build_sparse_policy_target(
     return target
 
 
+_WORKER_STATE: dict[str, Any] = {}
+
+
+def _init_sf_worker(
+    planes_path: str,
+    num_samples: int,
+    planes_shape: tuple[int, int, int],
+    stockfish_path: str,
+    threads: int,
+    show_wdl: bool,
+    multipv: int,
+    hash_mb: int,
+    node_limit: int,
+    is_syzygy: bool,
+    blend_weight: float,
+    generate_policy_targets: bool,
+    policy_temperature: float,
+) -> None:
+    """Initialize per-process StockfishEvaluator and read-only planes memmap."""
+    import atexit
+
+    planes_mm = np.memmap(
+        planes_path,
+        dtype=np.float32,
+        mode="r",
+        shape=(num_samples, *planes_shape),
+    )
+    sf = StockfishEvaluator(
+        stockfish_path,
+        threads=threads,
+        show_wdl=show_wdl,
+        multipv=multipv,
+        hash_mb=hash_mb,
+    )
+    sf.__enter__()
+
+    def _cleanup() -> None:
+        try:
+            sf.__exit__(None, None, None)
+        except Exception:
+            pass
+        mm = getattr(planes_mm, "_mmap", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+    _WORKER_STATE.clear()
+    _WORKER_STATE.update(
+        {
+            "planes_mm": planes_mm,
+            "sf": sf,
+            "node_limit": node_limit,
+            "is_syzygy": is_syzygy,
+            "blend_weight": blend_weight,
+            "generate_policy_targets": generate_policy_targets,
+            "policy_temperature": policy_temperature,
+        }
+    )
+
+
+def _eval_sf_chunk(
+    items: list[tuple[int, int, int, bool]],
+) -> list[tuple[int, tuple[float, float, float] | None, np.ndarray | None]]:
+    """Evaluate a chunk of (idx, ply, outcome, is_white) in a worker process."""
+    from python.data.fen_utils import decode_planes_to_fen
+
+    st = _WORKER_STATE
+    planes_mm = st["planes_mm"]
+    sf: StockfishEvaluator = st["sf"]
+    node_limit: int = st["node_limit"]
+    is_syzygy: bool = st["is_syzygy"]
+    blend_weight: float = st["blend_weight"]
+    gen_pol: bool = st["generate_policy_targets"]
+    pol_temp: float = st["policy_temperature"]
+
+    results: list[tuple[int, tuple[float, float, float] | None, np.ndarray | None]] = []
+    for idx, ply, outcome, is_white in items:
+        planes = np.array(planes_mm[idx], dtype=np.float32)
+        fen = decode_planes_to_fen(planes, is_white_to_move=is_white, ply=ply)
+        try:
+            res = sf.evaluate_fen_rich(fen, nodes=node_limit)
+            sf_wdl = res["wdl"] if res["wdl"] is not None else centipawns_to_wdl(res["cp"])
+            blended = blend_targets(
+                sf_wdl, outcome, is_syzygy=is_syzygy, blend_weight=blend_weight
+            )
+            soft_pol = None
+            if gen_pol and res["pvs"]:
+                soft_pol = build_sparse_policy_target(fen, res["pvs"], temperature=pol_temp)
+            results.append((idx, (float(blended[0]), float(blended[1]), float(blended[2])), soft_pol))
+        except (TimeoutError, RuntimeError, ValueError):
+            results.append((idx, None, None))
+    return results
+
+
 def generate_value_targets_for_dataset(
     data_dir: Path | str,
     stockfish_path: Path | str = DEFAULT_STOCKFISH_PATH,
     subset_size: int = 50000,
-    node_limit: int = 10000,
+    node_limit: int = 50000,
     threads: int = 1,
     multipv: int = 1,
     show_wdl: bool = True,
     generate_policy_targets: bool = False,
     policy_temperature: float = 100.0,
     hash_mb: int = 64,
+    blend_weight: float = 0.5,
+    workers: int = 1,
+    skip_opening_plies: int = 0,
+    resume: bool = False,
+    chunk_size: int = 256,
 ) -> None:
     """Generate Stockfish WDL targets (and optional MultiPV sparse soft policy targets) for a dataset.
 
@@ -484,102 +623,328 @@ def generate_value_targets_for_dataset(
     2026-11-28 w4b NEW-BUG: the flag used to be accepted at the CLI surface
     but never reached the engine).
     """
+    if not (0.0 <= blend_weight <= 1.0):
+        raise ValueError(f"blend_weight must be between 0.0 and 1.0, got {blend_weight}")
+
+    from concurrent.futures import ProcessPoolExecutor, as_completed
     from python.cli.common import print_warning
-    from python.constants import NUM_ACTIONS
+    from python.constants import BOARD_SIZE, NUM_ACTIONS, NUM_PLANES
     from python.data.dataset import BinaryChessDataset
     from python.data.dataset_validation import verify_receipt
     from python.data.fen_utils import decode_planes_to_fen
 
     dir_path = Path(data_dir)
     ds = BinaryChessDataset(dir_path)
-    # S2-12 (2026-11-03): diagnostic script — consumption stays gate-free, but
-    # a dataset without a valid validation receipt must be loudly flagged.
-    _ok, _reasons, _rcpt = verify_receipt(dir_path, deep=False)
-    if not _ok:
-        print_warning(
-            f"UNCERTIFIED DATA: stockfish_eval is consuming {dir_path} without a valid "
-            f"validation receipt ({'; '.join(_reasons[:4])}). This consumption is not "
-            "covered by any validation contract."
-        )
-    num_samples = len(ds)
-    target_subset = min(subset_size, num_samples)
+    try:
+        # S2-12 (2026-11-03): diagnostic script — consumption stays gate-free, but
+        # a dataset without a valid validation receipt must be loudly flagged.
+        _ok, _reasons, _rcpt = verify_receipt(dir_path, deep=False)
+        if not _ok:
+            print_warning(
+                f"UNCERTIFIED DATA: stockfish_eval is consuming {dir_path} without a valid "
+                f"validation receipt ({'; '.join(_reasons[:4])}). This consumption is not "
+                "covered by any validation contract."
+            )
+        num_samples = len(ds)
+        if num_samples == 0:
+            print(f"Dataset {dir_path} has 0 samples; skipping target generation.")
+            return
 
-    print("=" * 60)
-    print("STOCKFISH VALUE TARGET GENERATION")
-    print(f"Dataset directory: {dir_path} ({num_samples} total samples)")
-    print(f"Subset size:       {target_subset} positions")
-    print(f"Node limit:        {node_limit} nodes/position")
-    print(f"Threads:           {threads}")
-    print(f"Hash (MB):         {hash_mb}")
-    print(f"UCI_ShowWDL:       {show_wdl}")
-    print(f"MultiPV:           {multipv}")
-    print(f"Policy targets:    {generate_policy_targets}")
-    print("=" * 60)
+        is_syzygy = getattr(ds, "is_syzygy", False)
+        outcomes_arr = np.array(ds.outcomes, dtype=np.uint8)
+        moves_arr = np.array(ds.moves, dtype=np.int16)
+        plies_arr = np.array(ds.plies, dtype=np.int16)
+        planes_shape = tuple(int(x) for x in ds.planes.shape[1:])
 
-    is_syzygy = getattr(ds, "is_syzygy", False)
+        # Candidate indices (optionally skipping early opening plies masked by value loss)
+        if skip_opening_plies > 0:
+            eligible = np.flatnonzero(plies_arr >= skip_opening_plies)
+        else:
+            eligible = np.arange(num_samples, dtype=np.int64)
+
+        target_subset = min(subset_size, len(eligible))
+
+        print("=" * 60)
+        print("STOCKFISH VALUE TARGET GENERATION")
+        print(f"Dataset directory: {dir_path} ({num_samples} total samples)")
+        print(f"Subset size:       {target_subset} positions")
+        print(f"Node limit:        {node_limit} nodes/position")
+        print(f"Threads:           {threads}")
+        print(f"Workers:           {workers}")
+        print(f"Hash (MB):         {hash_mb}")
+        print(f"UCI_ShowWDL:       {show_wdl}")
+        print(f"MultiPV:           {multipv}")
+        print(f"Policy targets:    {generate_policy_targets}")
+        print(f"Blend weight:      {blend_weight}")
+        if skip_opening_plies > 0:
+            print(f"Skip opening plies:< {skip_opening_plies}")
+        print("=" * 60)
+
+        # Pick deterministic random subset of indices without loading planes into RAM
+        if target_subset == len(eligible):
+            subset_indices = eligible
+        else:
+            rng = np.random.RandomState(42)
+            subset_indices = rng.choice(eligible, size=target_subset, replace=False)
+    finally:
+        # Close all read-only memmap handles on dir_path before writing or replacing
+        # target files (required on Windows to avoid PermissionError).
+        ds.close()
+
     val_targets_path = dir_path / "value_targets.bin"
-    # Initialize all targets with pure game outcome
-    val_targets = np.memmap(val_targets_path, dtype=np.float32, mode="w+", shape=(num_samples, 3))
-    for i in range(num_samples):
-        outcome = int(ds.outcomes[i])
-        val_targets[i] = blend_targets((0.0, 0.0, 0.0), outcome, is_syzygy=is_syzygy) if is_syzygy else outcome_to_one_hot(outcome)
-
-    policy_targets = None
+    val_targets_part = dir_path / "value_targets.bin.part"
+    done_mask_part = dir_path / "value_targets.done.bin"
     policy_targets_path = dir_path / "policy_targets.bin"
-    if generate_policy_targets:
-        policy_targets = np.memmap(
-            policy_targets_path, dtype=np.float32, mode="w+", shape=(num_samples, NUM_ACTIONS)
+    policy_targets_part = dir_path / "policy_targets.bin.part"
+
+    val_targets: Optional[np.memmap] = None
+    done_mask: Optional[np.memmap] = None
+    policy_targets: Optional[np.memmap] = None
+    planes_mm: Optional[np.memmap] = None
+    succeeded = False
+
+    try:
+        resuming = (
+            resume
+            and val_targets_part.is_file()
+            and done_mask_part.is_file()
+            and val_targets_part.stat().st_size == num_samples * 3 * 4
+            and done_mask_part.stat().st_size == num_samples
         )
-        policy_targets[:] = 0.0
-        for i in range(num_samples):
-            mv = int(ds.moves[i])
-            if 0 <= mv < NUM_ACTIONS:
-                policy_targets[i, mv] = 1.0
+        if resuming:
+            val_targets = np.memmap(
+                val_targets_part, dtype=np.float32, mode="r+", shape=(num_samples, 3)
+            )
+            done_mask = np.memmap(
+                done_mask_part, dtype=np.uint8, mode="r+", shape=(num_samples,)
+            )
+            already_done = int(np.count_nonzero(done_mask[subset_indices]))
+            print(f"Resuming from checkpoint: {already_done} / {target_subset} already evaluated.")
+        else:
+            # Vectorized initialization of all targets with pure game outcome
+            val_targets = np.memmap(
+                val_targets_part, dtype=np.float32, mode="w+", shape=(num_samples, 3)
+            )
+            done_mask = np.memmap(
+                done_mask_part, dtype=np.uint8, mode="w+", shape=(num_samples,)
+            )
+            done_mask[:] = 0
+            if is_syzygy:
+                for i in range(num_samples):
+                    outcome = int(outcomes_arr[i])
+                    if 0 <= outcome <= 4:
+                        val_targets[i] = blend_targets(
+                            (0.0, 0.0, 0.0), outcome, is_syzygy=True, blend_weight=blend_weight
+                        )
+                    else:
+                        val_targets[i] = (0.0, 0.0, 0.0)
+            else:
+                val_targets[:] = 0.0
+                valid_mask = outcomes_arr <= 2
+                valid_idx = np.flatnonzero(valid_mask)
+                val_targets[valid_idx, outcomes_arr[valid_idx]] = 1.0
+            val_targets.flush()
+            done_mask.flush()
 
-    # Side-to-move resolution (audit SLQ-13): prefer the per-row stm sidecar;
-    # ply parity is only valid for PGN-rooted game rows.
-    stm_path = dir_path / "stm.bin"
-    stms = np.fromfile(stm_path, dtype=np.uint8) if stm_path.is_file() else None
+        if generate_policy_targets:
+            pol_mode = "r+" if (resuming and policy_targets_part.is_file()) else "w+"
+            policy_targets = np.memmap(
+                policy_targets_part,
+                dtype=np.float32,
+                mode=pol_mode,
+                shape=(num_samples, NUM_ACTIONS),
+            )
+            if pol_mode == "w+":
+                policy_targets[:] = 0.0
+                for i in range(num_samples):
+                    mv = int(moves_arr[i])
+                    if 0 <= mv < NUM_ACTIONS:
+                        policy_targets[i, mv] = 1.0
 
-    # Pick deterministic random subset of indices
-    rng = np.random.RandomState(42)
-    subset_indices = rng.choice(num_samples, size=target_subset, replace=False)
+        # Side-to-move resolution (audit SLQ-13): prefer the per-row stm sidecar;
+        # ply parity is only valid for PGN-rooted game rows.
+        stm_path = dir_path / "stm.bin"
+        stms = np.fromfile(stm_path, dtype=np.uint8) if stm_path.is_file() else None
 
-    with StockfishEvaluator(
-        stockfish_path, threads=threads, show_wdl=show_wdl, multipv=multipv, hash_mb=hash_mb
-    ) as sf:
-        for count, idx in enumerate(subset_indices):
-            idx = int(idx)
-            ply = int(ds.plies[idx])
-            outcome = int(ds.outcomes[idx])
+        if resuming:
+            pending_mask = done_mask[subset_indices] == 0
+            pending_indices = subset_indices[pending_mask]
+        else:
+            pending_indices = subset_indices
 
-            # Positions in first 10 plies get no value loss, but can still be evaluated
-            is_white = bool(stms[idx]) if stms is not None else ply % 2 == 0
-            planes = np.array(ds.planes[idx], dtype=np.float32)
-            fen = decode_planes_to_fen(planes, is_white_to_move=is_white, ply=ply)
+        total_pending = len(pending_indices)
+        t_eval0 = time.monotonic()
 
+        if total_pending == 0:
+            print("All target positions already evaluated.")
+        elif workers <= 1:
+            planes_mm = np.memmap(
+                dir_path / "planes.bin",
+                dtype=np.float32,
+                mode="r",
+                shape=(num_samples, *planes_shape),
+            )
+            with StockfishEvaluator(
+                stockfish_path, threads=threads, show_wdl=show_wdl, multipv=multipv, hash_mb=hash_mb
+            ) as sf:
+                for count, idx in enumerate(pending_indices):
+                    idx = int(idx)
+                    ply = int(plies_arr[idx])
+                    outcome = int(outcomes_arr[idx])
+                    is_white = bool(stms[idx]) if stms is not None else ply % 2 == 0
+                    planes = np.array(planes_mm[idx], dtype=np.float32)
+                    fen = decode_planes_to_fen(planes, is_white_to_move=is_white, ply=ply)
+
+                    try:
+                        res = sf.evaluate_fen_rich(fen, nodes=node_limit)
+                        sf_wdl = (
+                            res["wdl"] if res["wdl"] is not None else centipawns_to_wdl(res["cp"])
+                        )
+                        blended = blend_targets(
+                            sf_wdl, outcome, is_syzygy=is_syzygy, blend_weight=blend_weight
+                        )
+                        val_targets[idx] = blended
+                        if policy_targets is not None and res["pvs"]:
+                            soft_pol = build_sparse_policy_target(
+                                fen, res["pvs"], temperature=policy_temperature
+                            )
+                            if soft_pol is not None:
+                                policy_targets[idx] = soft_pol
+                    except (TimeoutError, RuntimeError, ValueError):
+                        pass
+
+                    done_mask[idx] = 1
+                    if (count + 1) % 500 == 0 or (count + 1) == total_pending:
+                        dt = max(1e-6, time.monotonic() - t_eval0)
+                        rate = (count + 1) / dt
+                        eta_s = (total_pending - (count + 1)) / max(1e-6, rate)
+                        print(
+                            f"Evaluated {count + 1} / {total_pending} positions "
+                            f"({rate:.1f} pos/s, ETA {eta_s / 60:.1f}m)..."
+                        )
+                        if (count + 1) % 10000 == 0:
+                            val_targets.flush()
+                            done_mask.flush()
+        else:
+            planes_path_str = str(dir_path / "planes.bin")
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                initializer=_init_sf_worker,
+                initargs=(
+                    planes_path_str,
+                    num_samples,
+                    planes_shape,
+                    str(stockfish_path),
+                    threads,
+                    show_wdl,
+                    multipv,
+                    hash_mb,
+                    node_limit,
+                    is_syzygy,
+                    blend_weight,
+                    generate_policy_targets,
+                    policy_temperature,
+                ),
+            ) as pool:
+                # Stream chunks in bounded windows so we never queue millions of futures in RAM
+                window = max(workers * 4, 32)
+                done_count = 0
+                next_log = 5000
+                next_flush = 25000
+                chunk_starts = range(0, total_pending, chunk_size)
+                it_starts = iter(chunk_starts)
+
+                def _submit_chunk(start: int):
+                    sl = pending_indices[start : start + chunk_size]
+                    payload = [
+                        (
+                            int(i),
+                            int(plies_arr[int(i)]),
+                            int(outcomes_arr[int(i)]),
+                            bool(stms[int(i)]) if stms is not None else (int(plies_arr[int(i)]) % 2 == 0),
+                        )
+                        for i in sl
+                    ]
+                    return pool.submit(_eval_sf_chunk, payload)
+
+                in_flight = set()
+                for _ in range(window):
+                    s = next(it_starts, None)
+                    if s is None:
+                        break
+                    in_flight.add(_submit_chunk(s))
+
+                while in_flight:
+                    for fut in as_completed(in_flight):
+                        in_flight.remove(fut)
+                        chunk_res = fut.result()
+                        for idx, blended_wdl, soft_pol in chunk_res:
+                            if blended_wdl is not None:
+                                val_targets[idx] = blended_wdl
+                            if policy_targets is not None and soft_pol is not None:
+                                policy_targets[idx] = soft_pol
+                            done_mask[idx] = 1
+                        done_count += len(chunk_res)
+
+                        s = next(it_starts, None)
+                        if s is not None:
+                            in_flight.add(_submit_chunk(s))
+
+                        if done_count >= next_log or done_count == total_pending:
+                            dt = max(1e-6, time.monotonic() - t_eval0)
+                            rate = done_count / dt
+                            eta_s = (total_pending - done_count) / max(1e-6, rate)
+                            print(
+                                f"Evaluated {done_count} / {total_pending} positions "
+                                f"({rate:.1f} pos/s, ETA {eta_s / 60:.1f}m)..."
+                            )
+                            while next_log <= done_count:
+                                next_log += 5000
+                        if done_count >= next_flush:
+                            val_targets.flush()
+                            done_mask.flush()
+                            while next_flush <= done_count:
+                                next_flush += 25000
+                        break
+
+        val_targets.flush()
+        done_mask.flush()
+        if policy_targets is not None:
+            policy_targets.flush()
+        succeeded = True
+    finally:
+        for mm in (val_targets, done_mask, policy_targets, planes_mm):
+            if mm is not None:
+                try:
+                    mm.flush()
+                except (ValueError, OSError):
+                    pass
+                if hasattr(mm, "_mmap") and mm._mmap is not None:
+                    try:
+                        mm._mmap.close()
+                    except (AttributeError, ValueError, OSError):
+                        pass
+        del val_targets, done_mask, policy_targets, planes_mm
+
+    if succeeded:
+        val_targets_part.replace(val_targets_path)
+        if done_mask_part.exists():
             try:
-                res = sf.evaluate_fen_rich(fen, nodes=node_limit)
-                sf_wdl = res["wdl"] if res["wdl"] is not None else centipawns_to_wdl(res["cp"])
-                blended = blend_targets(sf_wdl, outcome, is_syzygy=is_syzygy)
-                val_targets[idx] = blended
-                if policy_targets is not None and res["pvs"]:
-                    soft_pol = build_sparse_policy_target(
-                        fen, res["pvs"], temperature=policy_temperature
-                    )
-                    if soft_pol is not None:
-                        policy_targets[idx] = soft_pol
-            except (TimeoutError, RuntimeError, ValueError):
+                done_mask_part.unlink()
+            except OSError:
                 pass
-
-            if (count + 1) % 500 == 0 or (count + 1) == target_subset:
-                print(f"Evaluated {count + 1} / {target_subset} positions...")
-
-    val_targets.flush()
-    print(f"\nSaved Stockfish blended value targets to {val_targets_path}")
-    if policy_targets is not None:
-        policy_targets.flush()
-        print(f"Saved Stockfish sparse soft policy targets to {policy_targets_path}")
+        print(f"\nSaved Stockfish blended value targets to {val_targets_path}")
+        if generate_policy_targets and policy_targets_part.exists():
+            policy_targets_part.replace(policy_targets_path)
+            print(f"Saved Stockfish sparse soft policy targets to {policy_targets_path}")
+    else:
+        if not resume:
+            for part_p in (val_targets_part, done_mask_part, policy_targets_part):
+                if part_p.exists():
+                    try:
+                        part_p.unlink()
+                    except OSError:
+                        pass
 
 
 def main() -> None:
@@ -596,6 +961,7 @@ def main() -> None:
     )
     parser.add_argument("--nodes", type=int, default=10000, help="Nodes per position.")
     parser.add_argument("--threads", type=int, default=1, help="Stockfish threads.")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel Stockfish worker processes.")
     parser.add_argument("--multipv", type=int, default=1, help="Stockfish MultiPV count.")
     parser.add_argument(
         "--no-wdl",
@@ -621,6 +987,18 @@ def main() -> None:
         default=64,
         help="Stockfish Hash table size in MB (forwarded to the engine's Hash option).",
     )
+    parser.add_argument(
+        "--skip-opening-plies",
+        type=int,
+        default=0,
+        help="Skip positions with ply < N (already masked by value loss during training).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Resume from existing value_targets.bin.part + value_targets.done.bin checkpoint.",
+    )
 
     args = parser.parse_args()
     generate_value_targets_for_dataset(
@@ -634,6 +1012,9 @@ def main() -> None:
         generate_policy_targets=args.policy_targets,
         policy_temperature=args.policy_temperature,
         hash_mb=args.hash_mb,
+        workers=args.workers,
+        skip_opening_plies=args.skip_opening_plies,
+        resume=args.resume,
     )
 
 

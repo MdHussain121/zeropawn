@@ -96,8 +96,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - **Nature:** External engine executable invoked out-of-process via standard UCI pipes (`tools/stockfish.exe` or system PATH), utilizing NNUE (Efficiently Updatable Neural Network) evaluation technology and evaluation networks
 - **License:** GNU General Public License v3.0 (GPLv3)
-- **Copyright:** Copyright (c) 2008-2024 Stockfish Developers (see https://github.com/official-stockfish/Stockfish/blob/master/AUTHORS)
+- **Copyright:** Copyright (c) 2004-2024 Stockfish Developers (see https://github.com/official-stockfish/Stockfish/blob/master/AUTHORS)
 - **NNUE Technology & Evaluation:** NNUE evaluation was originally developed by Yu Nasu for computer shogi and ported/adapted for Stockfish by the Stockfish team; Stockfish NNUE code and evaluation networks are licensed under GPLv3 (with associated training datasets under CC0/GPLv3)
+- **Bundled `incbin` (inside Stockfish):** `incbin` by Dale Weiler is dedicated to the public domain under the **UNLICENSE** (https://github.com/graphitemaster/incbin)
 - **Upstream Repository:** https://github.com/official-stockfish/Stockfish
 
 *Notice regarding process separation:*  

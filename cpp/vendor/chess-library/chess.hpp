@@ -3443,6 +3443,21 @@ class Board {
             return false;
         }
 
+        // An en-passant target is only legal when the target and the double-push
+        // origin are empty and an enemy pawn occupies the captured square.
+        // Keeping an invalid target generated phantom captures and could
+        // overwrite a piece (ZC-068).
+        if (ep_sq_ != Square::NO_SQ) {
+            const bool white_to_move = (stm_ == Color::WHITE);
+            const int  ep_index      = static_cast<int>(ep_sq_.index());
+            const Square captured_sq = Square(ep_index + (white_to_move ? -8 : 8));
+            const Square origin_sq   = Square(ep_index + (white_to_move ? 8 : -8));
+            const Piece  enemy_pawn  = Piece(PieceType::PAWN, white_to_move ? Color::BLACK : Color::WHITE);
+            if (at(ep_sq_) != Piece::NONE || at(origin_sq) != Piece::NONE || at(captured_sq) != enemy_pawn) {
+                ep_sq_ = Square::NO_SQ;
+            }
+        }
+
         parse_castling(castling);
 
         if (ep_sq_ != Square::NO_SQ && !((ep_sq_.rank() == Rank::RANK_3 && stm_ == Color::BLACK) ||

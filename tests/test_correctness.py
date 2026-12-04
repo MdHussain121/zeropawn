@@ -78,7 +78,11 @@ def test_correctness_replay_100_games_and_policy_and_outcomes(tmp_path):
     worker.start()
 
     start_time = time.time()
-    timeout = 240.0  # 4 minutes maximum under CPU load
+    # Generous wall-clock bound only: this test asserts the correctness of every
+    # generated game, not throughput. 240 s was hit at 92/100 games when the
+    # whole suite is running (threads sharing the CPU), which is a load-induced
+    # flake rather than a behavioural failure.
+    timeout = 480.0  # 8 minutes maximum under heavy CPU load
     while len(all_game_summaries) < num_games_target and (time.time() - start_time) < timeout:
         time.sleep(0.5)
 

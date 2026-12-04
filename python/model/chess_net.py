@@ -77,6 +77,10 @@ class ChessNet(nn.Module):
             raise ValueError(
                 f"Unsupported policy_head_type: {policy_head_type!r}. Expected 'conv73' or 'linear'."
             )
+        if policy_head_type == "conv73" and num_actions != 4672:
+            raise ValueError(
+                f"policy_head_type='conv73' requires num_actions=4672 (64*73), got {num_actions}"
+            )
         self.num_actions = num_actions
         self.num_filters = num_filters
         self.num_blocks = num_blocks
@@ -319,7 +323,9 @@ def load_state_dict_weights(
         ("arch_num_actions", "num_actions", "num_actions", int, "num_actions"),
     )
     for primary_key, alt_key, attr, cast, label in _meta_checks:
-        val = state_dict.get(primary_key, state_dict.get(alt_key))
+        val = state_dict.get(primary_key)
+        if val is None:
+            val = state_dict.get(alt_key)
         expected = getattr(model, attr)
         if val is not None and cast(val) != expected:
             val_repr = repr(val) if cast is str else val

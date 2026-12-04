@@ -28,6 +28,7 @@ and hard time-boundary enforcement.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -90,6 +91,9 @@ def allocate_clock_ms(
     time plus the increment, bounded to [100, 10000] ms); when the GUI sends
     ``movestogo``, spend 1/moves-to-go of the remaining clock instead.
     """
+    # NaN/Inf clock inputs used to raise ValueError inside int()/min() (ZC-173).
+    if not math.isfinite(total_ms) or not math.isfinite(inc_ms):
+        return 0.0
     if total_ms <= 0:
         return 0.0
 
@@ -115,12 +119,16 @@ def allocate_clock_ms(
     # so the 100ms floor does not overcommit and cause immediate forfeit (ZC-114).
     # Regardless of increment, allocated time must never exceed remaining_time - safety_margin (ZC-115).
     # Maintain move_overhead safety margin to accommodate leaf eval batch latency (ZC-116).
+    # One uniform upper bound for every clock size. The old ``<200ms`` branch
+    # applied a 100ms floor without subtracting the move overhead, so a short
+    # clock could be overcommitted past the safety margin (ZC-082).
+    safety_margin = max(0.0, float(move_overhead_ms))
+    max_spendable = max(1.0, total_ms - safety_margin)
     if total_ms < 200.0:
-        allocated = min(total_ms * 0.5, max(100.0, allocated))
-    else:
-        safety_margin = max(0.0, float(move_overhead_ms))
-        max_spendable = max(1.0, total_ms - safety_margin)
-        allocated = max(100.0, min(allocated, max_spendable))
+        # On a very short clock, never commit more than half the remaining time
+        # (the flag-fall risk the 100ms floor used to create).
+        max_spendable = max(1.0, min(max_spendable, total_ms * 0.5))
+    allocated = max(min(100.0, max_spendable), min(allocated, max_spendable))
 
     return float(allocated)
 
@@ -146,6 +154,17 @@ class SearchTimeManager:
     def reset(self) -> None:
         """Alias for reset_throughput (ZC-290)."""
         self.reset_throughput()
+
+    def clock_budget_ms(
+        self,
+        total_ms: float,
+        inc_ms: float,
+        moves_to_go: Optional[int] = None,
+    ) -> float:
+        """Per-move budget honouring this manager's configured move overhead (ZC-213)."""
+        return allocate_clock_ms(
+            total_ms, inc_ms, moves_to_go, move_overhead_ms=self.move_overhead_ms
+        )
 
     def record(
         self,
@@ -199,7 +218,7 @@ class SearchTimeManager:
 
     def sims_for_budget(self, key: ThroughputKey, allocated_ms: float, purpose: str) -> int:
         """Simulation count expected to complete within ``allocated_ms``."""
-        if allocated_ms <= 0:
+        if not math.isfinite(allocated_ms) or allocated_ms <= 0:
             return 0
         rate = self.estimate_rate(key)
         margin = _ALLOCATION_MARGINS.get(purpose, 0.8)

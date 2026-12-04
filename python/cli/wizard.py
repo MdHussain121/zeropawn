@@ -105,10 +105,23 @@ def build_preset_tokens(
     return command_toks + fixed_flag_toks + arg_list + model_toks, note
 
 
+def wizard_resolved_config(command_name: str, config_path: Optional[str] = None):
+    """Resolve defaults for the wizard, honouring the global --config path.
+
+    ZC-031: the wizard called ``resolve_configuration`` without a config path,
+    so ``zeropawn --config my.json`` then choosing an operation in the
+    interactive menu silently used built-in/env defaults instead of the file.
+    """
+    from python.cli.config import resolve_configuration
+
+    return resolve_configuration(command_name=command_name, config_path=config_path)
+
+
 def run_configuration_wizard(
     op: OperationDef,
     initial_params: Optional[Dict[str, Any]] = None,
     initial_model: Optional[Path] = None,
+    config_path: Optional[str] = None,
 ) -> Optional[Tuple[Dict[str, Any], Optional[Path]]]:
     """Path B: Interactive Configuration Wizard.
 
@@ -123,8 +136,6 @@ def run_configuration_wizard(
     elif op.id in _WIZARD_SESSION_STATE:
         effective_params = dict(_WIZARD_SESSION_STATE[op.id])
     else:
-        from python.cli.config import resolve_configuration
-
         cmd_parts = op.direct_command.split()
         cmd_name = ""
         if cmd_parts:
@@ -133,7 +144,7 @@ def run_configuration_wizard(
             if cmd_parts:
                 cmd_name = cmd_parts[0]
 
-        resolved = resolve_configuration(command_name=cmd_name)
+        resolved = wizard_resolved_config(cmd_name, config_path=config_path)
         for arg in op.arguments:
             rec = resolved.get_record(arg.name)
             if rec is None and hasattr(arg, "flag") and arg.flag:

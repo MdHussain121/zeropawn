@@ -44,7 +44,7 @@ The patch ensures `is_valid()` forms a total bounds check:
 
 ## Patch 2 — Halfmove clock counter widening (`uint8_t` -> `uint16_t`)
 
-Location: `chess.hpp` lines 1898, 1901, and 3128, inside `Board::State` and `Board`.
+Location: `chess.hpp` lines 1898, 1901, and 3131, inside `Board::State` and `Board`.
 
 ```cpp
 // vendored                                             // upstream 0.9.4

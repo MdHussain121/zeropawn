@@ -689,7 +689,10 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
         max_val=10000,
         description="MCTS simulation budget per move during match evaluation",
         applicable_workflows=["match", "eval", "puzzles"],
-        cli_flags=["--mcts-sims", "--sims", "--simulations", "-n"],
+        # No "-n" here: on `match`/`puzzles` the short flag belongs to
+        # eval.games/eval.limit, and sharing it marked mcts_sims as an explicit
+        # CLI override of env/config (ZC-028).
+        cli_flags=["--mcts-sims", "--sims", "--simulations"],
         runtime_dest="MatchRunner.mcts_sims",
         # `search`/`uci`/`bench` consume --sims with the same MCTS-budget
         # semantic but are absent from the display list (the S5-01 test pins
@@ -987,6 +990,18 @@ for cf in CONFIG_REGISTRY.values():
 if "eval.mcts_sims" in CONFIG_REGISTRY:
     ALIAS_MAP["simulations"] = CONFIG_REGISTRY["eval.mcts_sims"]
     ALIAS_MAP["sims"] = CONFIG_REGISTRY["eval.mcts_sims"]
+
+# Short flags that exist on exactly one command's parser and therefore cannot
+# live in ``ConfigField.cli_flags`` (a global entry would mark the field as an
+# explicit CLI override for every command). ``search`` (and its aliases)
+# declares ``--sims``/``-n`` for the MCTS budget (ZC-120), while on
+# ``match``/``puzzles`` ``-n`` belongs to ``eval.games``/``eval.limit``
+# (ZC-028) — so the CLI-tier detector consults this command-scoped map.
+COMMAND_SHORT_FLAGS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "search": {"eval.mcts_sims": ("-n",)},
+    "mcts": {"eval.mcts_sims": ("-n",)},
+    "think": {"eval.mcts_sims": ("-n",)},
+}
 
 
 # ── Provenance Record ──
@@ -1659,6 +1674,10 @@ def resolve_configuration(
                 dash_alias = f"--{cf.alias.replace('_', '-')}"
                 dash_key = f"--{cf.key.replace('.', '-')}"
                 if dash_alias in explicit_flags or dash_key in explicit_flags:
+                    matched = True
+            if not matched:
+                scoped = COMMAND_SHORT_FLAGS.get(command_name, {}).get(cf.key, ())
+                if any(flag in explicit_flags for flag in scoped):
                     matched = True
 
             if matched:

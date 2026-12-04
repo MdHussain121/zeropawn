@@ -44,6 +44,8 @@ class ShmInferenceClient:
         self.req_counter = 0
         self.default_timeout = default_timeout
         self._lock = threading.Lock()
+        # Ping-pong parity for the two slot halves (ZC-048).
+        self._buf_parity = 0
 
     def evaluate_leaves(
         self,
@@ -66,18 +68,35 @@ class ShmInferenceClient:
             timeout = self.default_timeout
 
         num_states = states.shape[0]
+        if num_states <= 0:
+            # An empty batch used to reach the server and make it spin on an
+            # empty slot list (ZC-131).
+            raise ValueError("num_states must be >= 1")
         if num_states > len(self.slots):
             raise ValueError(
                 f"Batch size {num_states} exceeds allocated worker slot capacity {len(self.slots)}"
             )
 
-        assigned_slots = self.slots[:num_states]
         capacity = int(self.shm_pool.capacity)
-        for s in assigned_slots:
+        for s in self.slots[:num_states]:
             if not 0 <= int(s) < capacity:
                 raise ValueError(f"Slot index {s} out of bounds [0, {capacity})")
 
         with self._lock:
+            # ZC-048: a timed-out request can still be queued or mid-chunk on the
+            # server. Alternate between two disjoint halves of the worker's slot
+            # range so the retry writes into the OTHER half and never overwrites
+            # inputs the pending request still references.
+            half = len(self.slots) // 2
+            if half >= num_states:
+                self._buf_parity ^= 1
+                base = self._buf_parity * half
+                assigned_slots = self.slots[base : base + num_states]
+            else:
+                # Batch larger than half the range: a single buffer is all that
+                # fits. The caller's timeout is the only protection left.
+                assigned_slots = self.slots[:num_states]
+
             # 1. Zero-copy write states into worker's shared memory input slice
             self.shm_pool.inputs[assigned_slots] = states
 

@@ -29,6 +29,33 @@ except ImportError:
 from python.eval.match_runner import check_search_mode, require_serial_search
 
 
+def _autocast_ctx(device: Any):
+    """Device-agnostic autocast context.
+
+    ``torch.amp.autocast`` rejects a device string with an index such as
+    ``cuda:0``, which is exactly what a caller passing ``--device cuda:0``
+    supplied (ZC-149).
+    """
+    if str(device).startswith("cuda"):
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def _plays_immediate_checkmate(game: Any, move_uci: str) -> bool:
+    """True when *move_uci* delivers checkmate (an alternative forced mate).
+
+    Puzzles list one canonical mating move, but any forced mate solves the
+    position; exact UCI matching rejected equally valid mates such as Qa8# vs
+    Qh8# (ZC-150).
+    """
+    try:
+        probe = game.clone()
+        probe.make_move_uci(move_uci)
+        return bool(probe.is_checkmate())
+    except Exception:
+        return False
+
+
 @dataclass
 class Puzzle:
     puzzle_id: str
@@ -151,10 +178,11 @@ class PuzzleEvaluator:
     ) -> dict[str, float]:
         """Evaluate top-1 move match from the policy head (masked with legal moves)."""
         solved = 0
+        skipped = 0
         puzzles_to_eval = select_puzzle_subset(self.puzzles, max_puzzles)
         total = len(puzzles_to_eval)
         if total == 0:
-            return {"solve_rate": 0.0, "total": 0, "solved": 0}
+            return {"solve_rate": 0.0, "total": 0, "solved": 0, "skipped": 0}
 
         # Process in batches
         for i in range(0, total, batch_size):
@@ -169,12 +197,15 @@ class PuzzleEvaluator:
                 try:
                     g = zeropawn_cpp.ChessGame(p.fen)
                 except ValueError:
+                    skipped += 1  # malformed row: not part of the denominator (ZC-205)
                     continue
                 # Apply opponent move to reach puzzle position
                 if g.is_legal(p.opponent_move):
                     g.make_move_uci(p.opponent_move)
                     games.append(g)
                     valid_puzzles.append(p)
+                else:
+                    skipped += 1
 
             if not games:
                 continue
@@ -182,10 +213,10 @@ class PuzzleEvaluator:
             # Encode states
             planes_list = [zeropawn_cpp.encode_state(g) for g in games]
             planes_tensor = torch.from_numpy(np.stack(planes_list)).to(self.device)
-            if self.device == "cuda":
+            if str(self.device).startswith("cuda"):
                 planes_tensor = planes_tensor.to(memory_format=torch.channels_last)
 
-            with torch.amp.autocast(self.device, dtype=torch.bfloat16):
+            with _autocast_ctx(self.device):
                 policy_logits, _ = self.model(planes_tensor)
 
             policy_probs = torch.softmax(policy_logits.float(), dim=-1).cpu().numpy()
@@ -193,12 +224,16 @@ class PuzzleEvaluator:
             for j, (g, p) in enumerate(zip(games, valid_puzzles)):
                 best_move = _select_best_legal_move(g, policy_probs[j])
                 if best_move is None:
+                    skipped += 1
                     continue
 
                 puzzle_moves = (
                     p.moves if getattr(p, "moves", None) else [p.opponent_move, p.solution_move]
                 )
                 if best_move != puzzle_moves[1]:
+                    if not _plays_immediate_checkmate(g, best_move):
+                        continue
+                    solved += 1  # alternative forced mate is still a solve (ZC-150)
                     continue
 
                 if len(puzzle_moves) <= 2:
@@ -227,9 +262,9 @@ class PuzzleEvaluator:
 
                     pl = zeropawn_cpp.encode_state(curr_g)
                     t = torch.from_numpy(pl).unsqueeze(0).to(self.device)
-                    if self.device == "cuda":
+                    if str(self.device).startswith("cuda"):
                         t = t.to(memory_format=torch.channels_last)
-                    with torch.amp.autocast(self.device, dtype=torch.bfloat16):
+                    with _autocast_ctx(self.device):
                         lgt, _ = self.model(t)
                     probs = torch.softmax(lgt.float(), dim=-1).squeeze(0).cpu().numpy()
 
@@ -246,11 +281,13 @@ class PuzzleEvaluator:
                 if multi_solved:
                     solved += 1
 
-        solve_rate = solved / total if total > 0 else 0.0
+        effective_total = max(0, total - skipped)
+        solve_rate = solved / effective_total if effective_total > 0 else 0.0
         return {
             "solve_rate": solve_rate,
             "solved": solved,
-            "total": total,
+            "total": effective_total,
+            "skipped": skipped,
         }
 
     def evaluate_mcts(
@@ -281,13 +318,9 @@ class PuzzleEvaluator:
             # round-trip erased move history and zeroed the repetition plane.
             planes = zeropawn_cpp.encode_state(game)
             t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
-            if self.device == "cuda":
+            if str(self.device).startswith("cuda"):
                 t = t.to(memory_format=torch.channels_last)
-            autocast_ctx = (
-                torch.amp.autocast("cuda", dtype=torch.bfloat16)
-                if self.device == "cuda"
-                else nullcontext()
-            )
+            autocast_ctx = _autocast_ctx(self.device)
             with torch.no_grad():
                 with autocast_ctx:
                     p_logits, v_wdl = self.model(t)
@@ -306,13 +339,9 @@ class PuzzleEvaluator:
                 )
             t = torch.from_numpy(np.ascontiguousarray(batch_planes, dtype=np.float32))
             t = t.view(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE).to(self.device, non_blocking=True)
-            if self.device == "cuda":
+            if str(self.device).startswith("cuda"):
                 t = t.to(memory_format=torch.channels_last)
-            autocast_ctx = (
-                torch.amp.autocast("cuda", dtype=torch.bfloat16)
-                if self.device == "cuda"
-                else nullcontext()
-            )
+            autocast_ctx = _autocast_ctx(self.device)
             with torch.no_grad():
                 with autocast_ctx:
                     p_logits, v_wdl = self.model(t)
@@ -355,6 +384,8 @@ class PuzzleEvaluator:
                 best_uci = g.action_to_string(res.best_action)
 
                 if best_uci != expected_player_m:
+                    if _plays_immediate_checkmate(g, best_uci):
+                        break  # alternative forced mate counts as solved (ZC-150)
                     solved_puzzle = False
                     break
                 if not g.is_legal(best_uci):

@@ -34,8 +34,8 @@ def git_head() -> str:
     return git_commit(short=False)
 
 
-def stockfish_version(sf_path: str) -> str:
-    p = subprocess.Popen([sf_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def stockfish_version(sf_path: str | Path) -> str:
+    p = subprocess.Popen([str(sf_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     out, _ = p.communicate("uci\nquit\n", timeout=30)
     name = next((l for l in out.splitlines() if l.startswith("id name")), "?")
     return name
@@ -52,7 +52,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--outdir", default="runs/baseline")
     ap.add_argument("--smoke", action="store_true")
-    ap.add_argument("--stockfish", default="tools/stockfish.exe")
+    ap.add_argument("--stockfish", default=None)
     ap.add_argument("--book", default=None, help="Path to curated opening book JSON")
     ap.add_argument(
         "--no-book", action="store_true", default=True, help="Disable opening book (default: True)"
@@ -129,8 +129,8 @@ def main() -> int:
         "checkpoint_sha256": sha256_file(Path(args.ckpt)),
         "checkpoint_step": ckpt.get("step"),
         "checkpoint_epoch": ckpt.get("epoch"),
-        "stockfish": args.stockfish,
-        "stockfish_version": stockfish_version(args.stockfish),
+        "stockfish": str(runner.stockfish_path),
+        "stockfish_version": stockfish_version(runner.stockfish_path),
         "stockfish_elo": args.elo,
         "stockfish_nodes": args.nodes,
         "openings_file": "data/openings/eval_openings_50.epd",

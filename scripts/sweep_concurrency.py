@@ -113,61 +113,23 @@ def run_single_concurrency_bench(
         position_sink=sink,
     )
 
-    # Instrument aggregator to track capacity vs timeout flushes
+    # Production-path instrumentation only: read the aggregator's own flush
+    # counters and leave its dispatcher alone. The old version monkey-patched
+    # _flush_locked/evaluate_game_state and replaced dispatcher_loop, so the
+    # measured capacity/timeout split described a batching loop production never
+    # runs (ZC-044).
     agg = worker.aggregator
-    flush_counts = {"capacity": 0, "timeout": 0}
-    orig_flush = agg._flush_locked
 
-    def flush_wrapper(source: str):
-        if is_in_counted_phase[0]:
-            with agg.lock:
-                sz = len(agg.pending)
-            if sz > 0:
-                flush_counts[source] += 1
-        orig_flush()
+    def _counter(value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
 
-    orig_eval = agg.evaluate_game_state
-
-    def eval_wrapper(game):
-        if hasattr(game, "num_planes") and game.num_planes() == 3:
-            state = game.encode_state()
-        else:
-            import zeropawn_cpp
-
-            state = zeropawn_cpp.encode_state(game)
-
-        res_box = [None, None]
-        import threading
-
-        evt = threading.Event()
-
-        with agg._req_lock:
-            with agg.lock:
-                agg.pending.append((state, res_box, evt))
-                need_flush = len(agg.pending) >= agg.max_batch_size
-                if not need_flush:
-                    agg.cond.notify()
-            if need_flush:
-                flush_wrapper("capacity")
-
-        if not evt.wait(timeout=60):
-            raise TimeoutError("Timed out waiting for batched inference")
-        return res_box[0], res_box[1]
-
-    def dispatcher_wrapper():
-        while agg.running:
-            with agg.lock:
-                if not agg.pending:
-                    agg.cond.wait(timeout=agg.max_wait_sec)
-                needs_flush = bool(agg.pending)
-            if needs_flush:
-                try:
-                    flush_wrapper("timeout")
-                except Exception:
-                    pass
-
-    agg.evaluate_game_state = eval_wrapper
-    agg.dispatcher_loop = dispatcher_wrapper
+    flush_base = {
+        "capacity": _counter(agg.flush_capacity_count),
+        "timeout": _counter(agg.flush_timeout_count),
+    }
 
     print(f"\n{'=' * 75}")
     print(
@@ -222,6 +184,10 @@ def run_single_concurrency_bench(
                 f"\n>>> Warm-up complete. Starting {counted_sec:.0f}s COUNTED phase for Concurrency {concurrency} <<<\n"
             )
             is_in_counted_phase[0] = True
+            flush_base = {
+                "capacity": _counter(agg.flush_capacity_count),
+                "timeout": _counter(agg.flush_timeout_count),
+            }
             sims_at_warmup_end = worker.live_simulations
             counted_start_time = time.time()
             server.get_window_stats()  # Reset server window stats
@@ -288,6 +254,10 @@ def run_single_concurrency_bench(
 
     avg_batch_sz, avg_lat_ms, fill_rate = server.get_window_stats()
 
+    flush_counts = {
+        "capacity": _counter(agg.flush_capacity_count) - flush_base["capacity"],
+        "timeout": _counter(agg.flush_timeout_count) - flush_base["timeout"],
+    }
     total_flushes = sum(flush_counts.values())
     timeout_flush_pct = (flush_counts["timeout"] / max(1, total_flushes)) * 100.0
 

@@ -42,6 +42,7 @@ from python.eval.match_runner import (
     _compute_material_balance,
 )
 from python.cli.commands_match import _append_match_ledger, _elo_diff_ci
+from tests._env_requirements import require_opening_suite
 
 
 class TestF01CapScoringRemediation:
@@ -259,6 +260,7 @@ class TestF04ValueHeadAdjudicationDefault:
     """F-04: Value-head adjudication must be disabled by default in match play."""
 
     def test_value_adjudication_disabled_by_default(self):
+        require_opening_suite()
         mock_model = MagicMock()
         mock_model.parameters.return_value = [MagicMock()]
         runner = MatchRunner(
@@ -273,6 +275,7 @@ class TestF05OpeningBookProvenance:
     """F-05: Opening book provenance, hash, and missing file warnings."""
 
     def test_missing_book_logs_warning_and_disables(self, caplog):
+        require_opening_suite()
         mock_model = MagicMock()
         mock_model.parameters.return_value = [MagicMock()]
         with caplog.at_level("WARNING"):
@@ -341,6 +344,7 @@ class TestF09OpeningSuiteUniqueness:
     """F-09: Opening suite data/openings/eval_openings_50.epd contains exactly 50 unique legal FENs."""
 
     def test_suite_has_50_unique_positions(self):
+        require_opening_suite()
         path = Path("data/openings/eval_openings_50.epd")
         assert path.exists(), "eval_openings_50.epd must exist"
 

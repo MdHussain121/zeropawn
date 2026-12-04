@@ -113,7 +113,11 @@ def train_opening_step(
         valid_count = val_mask.sum()
         if valid_count > 0:
             per_sample_wdl = -(value_targets.float() * log_wdl).sum(dim=-1)
-            ce_wdl = (per_sample_wdl * val_mask).sum() / valid_count
+            # Normalize by the full batch, like the policy term; dividing by
+            # valid_count up-weighted the WDL loss whenever rows were masked
+            # (ZC-096).
+            batch_n = max(1, int(planes.shape[0]))
+            ce_wdl = (per_sample_wdl * val_mask).sum() / batch_n
         else:
             ce_wdl = torch.tensor(0.0, device=device, dtype=torch.float32)
 
@@ -259,11 +263,13 @@ def train_opening_policy(
     reachable; every override is logged.
     """
     setup_environment()
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    if seed is not None:
+        # torch.manual_seed(None) raises TypeError (ZC-086).
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
     # SA5-03: route the configured seed into the actual batch samplers instead
     # of relying on wherever the process-global RNGs happen to be. Train-side
     # loaders share one generator (reseeded to seed + epoch each epoch); the
@@ -287,6 +293,7 @@ def train_opening_policy(
     from python.train.opening_run_manifest import (
         build_run_manifest,
         finalize_run_manifest,
+        is_trainer_output_artifact,
         receipt_files_digest,
         read_run_manifest,
         require_manifest_for_resume_artifact,
@@ -524,25 +531,26 @@ def train_opening_policy(
         "device_name": device_name,
         "allow_uncertified_data": allow_uncertified_data,
     }
-    previous_manifest = read_run_manifest(provenance.path.parent)
-    if previous_manifest is not None:
-        if not warm_start:
-            manifest_warning = validate_manifest_for_resume(
-                previous_manifest,
-                manifest_dir=provenance.path.parent,
-                dataset_identity=dataset_identity,
-                config=config_record,
-                resume_provenance=provenance,
-                allow_config_drift=allow_resume_config_drift,
-                allow_superseded=allow_superseded_resume,
-            )
-            if manifest_warning:
-                logger.warning("%s", manifest_warning)
-        else:
-            logger.info(
-                "[WARM-START] Warm-start from %s: manifest equality check skipped (ZC-101).",
-                provenance.path,
-            )
+    if is_trainer_output_artifact(provenance.path):
+        previous_manifest = read_run_manifest(provenance.path.parent)
+        if previous_manifest is not None:
+            if not warm_start:
+                manifest_warning = validate_manifest_for_resume(
+                    previous_manifest,
+                    manifest_dir=provenance.path.parent,
+                    dataset_identity=dataset_identity,
+                    config=config_record,
+                    resume_provenance=provenance,
+                    allow_config_drift=allow_resume_config_drift,
+                    allow_superseded=allow_superseded_resume,
+                )
+                if manifest_warning:
+                    logger.warning("%s", manifest_warning)
+            else:
+                logger.info(
+                    "[WARM-START] Warm-start from %s: manifest equality check skipped (ZC-101).",
+                    provenance.path,
+                )
 
     # SA3-03 step 4: persist the run manifest (status "running"). Written only
     # after every validation gate passed, so an invalid resume never rotates

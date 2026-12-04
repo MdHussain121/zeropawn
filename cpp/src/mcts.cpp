@@ -37,17 +37,20 @@ MCTS::MCTS(const MCTSConfig& config)
     // c_puct/virtual_loss/fpu_reduction/dirichlet_weight, batch_size < 1 and
     // max_nodes == 0 were accepted silently (max_nodes == 0 also silently
     // disabled subtree reuse, since any non-empty subtree exceeds the cap).
-    if (config.c_puct < 0.0f) {
-        throw std::invalid_argument("MCTSConfig: c_puct must be >= 0");
+    // NaN passes every ordered comparison (NaN < 0 is false), so a NaN c_puct
+    // silently disabled PUCT and always returned the first legal action (ZC-089).
+    if (!std::isfinite(config.c_puct) || config.c_puct < 0.0f) {
+        throw std::invalid_argument("MCTSConfig: c_puct must be finite and >= 0");
     }
-    if (config.dirichlet_alpha <= 0.0f) {
-        throw std::invalid_argument("MCTSConfig: dirichlet_alpha must be > 0");
+    if (!std::isfinite(config.dirichlet_alpha) || config.dirichlet_alpha <= 0.0f) {
+        throw std::invalid_argument("MCTSConfig: dirichlet_alpha must be finite and > 0");
     }
-    if (config.dirichlet_weight < 0.0f) {
-        throw std::invalid_argument("MCTSConfig: dirichlet_weight must be >= 0");
+    if (!std::isfinite(config.dirichlet_weight) || config.dirichlet_weight < 0.0f ||
+        config.dirichlet_weight > 1.0f) {
+        throw std::invalid_argument("MCTSConfig: dirichlet_weight must be finite and in [0, 1]");
     }
-    if (config.fpu_reduction < 0.0f) {
-        throw std::invalid_argument("MCTSConfig: fpu_reduction must be >= 0");
+    if (!std::isfinite(config.fpu_reduction) || config.fpu_reduction < 0.0f) {
+        throw std::invalid_argument("MCTSConfig: fpu_reduction must be finite and >= 0");
     }
     if (config.virtual_loss < 0) {
         throw std::invalid_argument("MCTSConfig: virtual_loss must be >= 0");
@@ -249,6 +252,7 @@ std::unique_ptr<MCTS::Node> MCTS::create_node_from_info(
     }
 
     node->eval_val = eval_val;
+    node->scored = true;
     return node;
 }
 
@@ -563,6 +567,11 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
             int action_idx = -1;
             bool needs_eval = false;
             float leaf_val = 0.0f;
+            // Policy/value captured at gather time. A cache hit must be held
+            // until the child is constructed: later insertions in this batch may
+            // evict the entry, and re-looking it up then silently fell back to
+            // uniform priors (ZC-053).
+            std::vector<float> cached_policy;
             StateEvalInfo leaf_info;
         };
 
@@ -621,12 +630,35 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
 
                 while (static_cast<int>(candidates.size()) < target_batch && collisions < max_collisions) {
                     Candidate cand;
+                    // Per-candidate RAII guard: apply_action / extract_state_info
+                    // may throw mid-gather, before the candidate joins the batch
+                    // (and thus BatchVirtualLossGuard). Without this, those
+                    // virtual losses leaked (ZC-140).
+                    struct CandidateVirtualLossGuard {
+                        std::vector<std::pair<Node*, int>>& path;
+                        int virtual_loss;
+                        bool released = false;
+                        CandidateVirtualLossGuard(std::vector<std::pair<Node*, int>>& p, int vl)
+                            : path(p), virtual_loss(vl) {}
+                        ~CandidateVirtualLossGuard() {
+                            if (released) return;
+                            for (auto& step : path) {
+                                step.first->virtual_losses[step.second] -= virtual_loss;
+                            }
+                        }
+                    } cand_vl_guard(cand.search_path, config_.virtual_loss);
                     cand.sim_state = root_state.clone();
                     Node* curr_node = root_.get();
                     float parent_q = root_->eval_val;
                     bool collided = false;
 
                     while (!curr_node->is_terminal && !curr_node->legal_actions.empty()) {
+                        // Entering an unscored node means its NN evaluation is
+                        // still pending in this batch: descending would use
+                        // placeholder uniform priors (ZC-054).
+                        if (!curr_node->scored && curr_node != root_.get()) {
+                            ++unscored_descents_;
+                        }
                         int action_idx = select_action(*curr_node, parent_q);
                         if (action_idx < 0) break;
 
@@ -652,6 +684,7 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                             if (collided) {
                                 // Keep virtual loss active for the remainder of batch gathering
                                 // so subsequent rollouts steer to other branches; revert after loop.
+                                cand_vl_guard.released = true;
                                 collided_paths.push_back(std::move(cand.search_path));
                                 break;
                             }
@@ -669,6 +702,8 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                                 if (const CachedEval* cached = cache_lookup(h)) {
                                     cand.needs_eval = false;
                                     cand.leaf_val = cached->value;
+                                    cand.cached_policy = cached->policy;
+                                    ++gather_cache_hits_;
                                 } else {
                                     cand.needs_eval = true;
                                 }
@@ -690,6 +725,7 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                         cand.leaf_val = curr_node->terminal_val;
                     }
 
+                    cand_vl_guard.released = true;
                     candidates.push_back(std::move(cand));
                 }
 
@@ -700,6 +736,18 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                     }
                 }
                 collided_paths.clear();
+
+                // Diagnostic (ZC-053): drop every gathered cache hit just before
+                // construction. Nothing in this batch can re-insert those keys:
+                // a state that hit the cache during this gather is not a leaf of
+                // it, so the insert loop below cannot contain it.
+                if (debug_evict_gathered_hits_) {
+                    for (auto& cand : candidates) {
+                        if (!cand.needs_eval && cand.parent_node != nullptr) {
+                            evict_cached_key(MCTS::cache_key(*cand.sim_state));
+                        }
+                    }
+                }
 
                 if (candidates.empty()) {
                     break;
@@ -740,12 +788,15 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                                 *cand.sim_state, std::move(cand.leaf_info), false, {}, cand.leaf_val
                             );
                         } else {
-                            const uint64_t h = MCTS::cache_key(*cand.sim_state);
-                            const CachedEval* cached = cache_lookup(h);
+                            // Use the policy captured at gather time; the cache
+                            // entry may have been evicted by this batch's own
+                            // insertions (ZC-053).
+                            if (nn_cache_.find(MCTS::cache_key(*cand.sim_state)) == nn_cache_.end()) {
+                                ++gather_hits_evicted_;
+                            }
                             cand.parent_node->children[cand.action_idx] = create_node_from_info(
                                 *cand.sim_state, std::move(cand.leaf_info), false,
-                                cached ? cached->policy : std::vector<float>{},
-                                cached ? cached->value : cand.leaf_val
+                                cand.cached_policy, cand.leaf_val
                             );
                         }
                     }
@@ -828,6 +879,7 @@ std::unique_ptr<MCTS::Node> MCTS::create_unscored_node(const Game& state) {
 void MCTS::set_priors(Node& node, const float* policy, int policy_size, int num_actions, bool is_root) {
     int k = static_cast<int>(node.legal_actions.size());
     if (k == 0) return;
+    node.scored = true;
 
     float p_sum = 0.0f;
     for (int i = 0; i < k; ++i) {
@@ -886,6 +938,45 @@ void MCTS::cache_insert(uint64_t h, std::vector<float> policy, float value) {
     }
     nn_cache_lru_.push_front(h);
     nn_cache_.emplace(h, CachedEval{std::move(policy), value, nn_cache_lru_.begin()});
+}
+
+void MCTS::debug_evict_all_cached_evals() {
+    nn_cache_.clear();
+    nn_cache_lru_.clear();
+}
+
+std::vector<float> MCTS::debug_root_priors() const {
+    if (!root_) return {};
+    return root_->priors;
+}
+
+void MCTS::evict_cached_key(uint64_t h) {
+    auto it = nn_cache_.find(h);
+    if (it == nn_cache_.end()) return;
+    nn_cache_lru_.erase(it->second.lru_it);
+    nn_cache_.erase(it);
+}
+
+std::vector<std::vector<float>> MCTS::debug_all_priors() const {
+    std::vector<std::vector<float>> out;
+    if (!root_) return out;
+    std::vector<const Node*> stack{root_.get()};
+    while (!stack.empty()) {
+        const Node* n = stack.back();
+        stack.pop_back();
+        if (!n->is_terminal && n->priors.size() >= 2) out.push_back(n->priors);
+        for (const auto& child : n->children) {
+            if (child) stack.push_back(child.get());
+        }
+    }
+    return out;
+}
+
+std::vector<float> MCTS::debug_child_priors(int action) const {
+    if (!root_) return {};
+    int idx = find_action_index(*root_, action);
+    if (idx < 0 || !root_->children[idx]) return {};
+    return root_->children[idx]->priors;
 }
 
 SearchResult MCTS::aggregate(const Node& root, int num_legal, int num_actions) const {
@@ -1073,6 +1164,11 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
                 if (curr_node != batch[hit->second].node) {
                     batch[hit->second].duplicate_nodes.push_back(curr_node);
                 }
+                ++batch_duplicates_;
+                // Register the duplicate as pending too: without this entry a
+                // later rollout in this batch descends THROUGH the unscored
+                // transposition using uniform priors (ZC-054).
+                pending_index[curr_node] = hit->second;
                 sims_done++;
                 continue;
             }

@@ -153,7 +153,8 @@ BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
             "games": 20,
             "mcts_sims": 50,
             "search_mode": "batched",
-            "batch_size": "auto",
+            # MCTS search batch, not the training batch (ZC-109).
+            "mcts_batch_size": "auto",
         },
         "model": "default",
         "is_builtin": True,

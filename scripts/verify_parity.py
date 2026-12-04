@@ -226,8 +226,11 @@ def verify_cpp_golden() -> tuple[bool, str]:
         return [{k: v for k, v in item.items() if k != "cache_size"} for item in items]
 
     if before_data is None:
-        print("  ✓ C++ Golden evaluations (stub) verified across all 20 FENs (no baseline snapshot file).")
-        return True, "C++ Golden stub evaluations verified across 20 FENs"
+        # Without the baseline snapshot there is nothing to compare against. The
+        # old path printed a checkmark and returned True, so a checkout with no
+        # docs/rename/before/ snapshot "passed" parity vacuously (ZC-041).
+        print(f"  ✗ Missing baseline snapshot: {before_file}")
+        return False, f"Missing baseline snapshot {before_file}; parity cannot be verified"
 
     if srv is not None and _strip_cache(golden_results["stub"]) == _strip_cache(before_data.get("stub", [])) and _strip_cache(golden_results["model"]) == _strip_cache(before_data.get("model", [])):
         print("  ✓ C++ Golden evaluations (stub & model) 100% IDENTICAL across all 20 FENs.")
@@ -302,7 +305,10 @@ def verify_checkpoints() -> tuple[bool, str]:
     # Verify locked warm-start checkpoint SHA-256
     LOCKED_BEST_MODEL_SHA = "79a72ef746f4bfda2555fe7d0ec04970be7ccd4a39e282e16a05594ed15bc36b"
     best_info = after_info.get("models/checkpoints_scaled/best_model.pt")
-    if best_info and best_info.get("sha256") != LOCKED_BEST_MODEL_SHA:
+    if best_info is None:
+        # ZC-041: the locked warm-start artifact is required, not optional.
+        return False, "Required locked checkpoint models/checkpoints_scaled/best_model.pt is missing"
+    if best_info.get("sha256") != LOCKED_BEST_MODEL_SHA:
         return (
             False,
             f"best_model.pt SHA mismatch: expected {LOCKED_BEST_MODEL_SHA}, got {best_info.get('sha256')}",
@@ -365,8 +371,10 @@ def verify_puzzles() -> tuple[bool, str]:
 
     model_path = REPO_ROOT / "models" / "checkpoints_scaled" / "best_model.pt"
     if not model_path.is_file():
-        print("  ! Notice: best_model.pt not present, skipping 10-puzzle model evaluation")
-        return True, "Skipped (best_model.pt not present)"
+        # ZC-041: a missing required checkpoint used to return True ("Skipped"),
+        # so a checkout without the artifact reported parity it never checked.
+        print(f"  ✗ Required checkpoint missing: {model_path}")
+        return False, f"Required checkpoint missing: {model_path}"
 
     net = ChessNet(num_blocks=12, num_filters=128)
     ck = torch.load(model_path, map_location="cpu", weights_only=True)
@@ -380,8 +388,9 @@ def verify_puzzles() -> tuple[bool, str]:
     after_file.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
     if before_data is None:
-        print(f"  ✓ Puzzle evaluation completed: {results}")
-        return True, f"Puzzle evaluation completed ({results})"
+        # ZC-041: without the baseline snapshot there is nothing to compare.
+        print(f"  ✗ Missing baseline snapshot: {before_file}")
+        return False, f"Missing baseline snapshot {before_file}; parity cannot be verified"
 
     if results == before_data:
         print(f"  ✓ Puzzle evaluation 100% IDENTICAL: {results}")
@@ -400,8 +409,9 @@ def verify_selfplay() -> tuple[bool, str]:
 
     ckpt_path = REPO_ROOT / "models" / "checkpoints_scaled" / "best_model.pt"
     if not ckpt_path.is_file():
-        print("  ! Notice: best_model.pt not present, skipping 2-game self-play evaluation")
-        return True, "Skipped (best_model.pt not present)"
+        # ZC-041: missing required checkpoint must fail, not "pass" by skipping.
+        print(f"  ✗ Required checkpoint missing: {ckpt_path}")
+        return False, f"Required checkpoint missing: {ckpt_path}"
     server = InferenceServer(checkpoint_path=str(ckpt_path), device="cpu")
     client = DirectInferenceClient(server)
     aggregator = WorkerBatchAggregator(client, max_batch_size=8)
@@ -440,6 +450,11 @@ def verify_selfplay() -> tuple[bool, str]:
 
     after_file = AFTER_DIR / "selfplay_2games.json"
     after_file.write_text(json.dumps(games_data, indent=2), encoding="utf-8")
+
+    if before_data is None:
+        # ZC-041: no baseline snapshot means the seed contract was not compared.
+        print(f"  ✗ Missing baseline snapshot: {before_file}")
+        return False, f"Missing baseline snapshot {before_file}; parity cannot be verified"
 
     if games_data == before_data:
         print(f"  ✓ 2-Game Self-Play 100% IDENTICAL: {games_data}")

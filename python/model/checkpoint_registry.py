@@ -70,6 +70,9 @@ class CheckpointInfo:
     best_val_loss: Optional[float] = None
     num_params: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # Architecture read from the weights themselves (blocks, stem filters).
+    # Header keys are advisory only; this is what the tensors actually are (ZC-023).
+    derived_arch: Optional[tuple[int, int]] = None
 
 
 def compute_sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
@@ -112,7 +115,21 @@ def inspect_checkpoint(path: str | Path) -> CheckpointInfo:
         raise WarmStartValidationError(
             f"{path}: checkpoint weights contain no tensors; it cannot be authenticated."
         )
+
+    # Derive the architecture from the payload instead of trusting the header (ZC-023).
+    derived_arch: Optional[tuple[int, int]] = None
+    stem = state.get("stem_conv.weight")
+    stem_filters = int(stem.shape[0]) if hasattr(stem, "shape") and len(stem.shape) >= 1 else None
+    block_indices = {
+        int(k.split(".")[1])
+        for k in state
+        if k.startswith("blocks.") and k.split(".")[1].isdigit()
+    }
+    derived_blocks = max(block_indices) + 1 if block_indices else None
+    if derived_blocks is not None and stem_filters is not None:
+        derived_arch = (derived_blocks, stem_filters)
     return CheckpointInfo(
+        derived_arch=derived_arch,
         path=Path(path),
         sha256=compute_sha256(path),
         step=ck.get("step"),
@@ -270,6 +287,30 @@ def upsert_registry_entry(
                 entry_path_obj = p.resolve()
             except OSError:
                 entry_path_obj = None
+
+        # Reject an upsert that would alias two distinct existing entries: one
+        # matched by id, another by file (ZC-025).
+        by_id: Optional[Dict[str, Any]] = None
+        by_file: Optional[Dict[str, Any]] = None
+        for rec in entries:
+            if entry_id and rec.get("id") == entry_id:
+                by_id = rec
+            rec_file = rec.get("file") or rec.get("path")
+            if rec_file and entry_path_obj is not None:
+                try:
+                    rp = Path(rec_file)
+                    if not rp.is_absolute():
+                        rp = Path(repo_root) / rp
+                    if rp.resolve() == entry_path_obj:
+                        by_file = rec
+                except OSError:
+                    pass
+        if by_id is not None and by_file is not None and by_id is not by_file:
+            raise ValueError(
+                f"Refusing to upsert registry entry {entry_id!r}: id matches "
+                f"{by_id.get('file')!r} but file matches entry {by_file.get('id')!r}. "
+                "Two records would become aliases of one artifact."
+            )
 
         for idx, rec in enumerate(entries):
             same = False
@@ -464,6 +505,14 @@ def verify_checkpoint_identity(
             "entry_id": same_path.get("id"),
             "detail": "entry is declared missing but a file is present at its path",
         }
+    if status == "verified" and not recorded_sha:
+        # "verified" without a digest is an unverifiable claim (ZC-024).
+        return {
+            "status": "unverified",
+            "sha256": sha,
+            "entry_id": same_path.get("id"),
+            "detail": "registry entry is 'verified' but records no sha256",
+        }
     return {
         "status": "verified",
         "sha256": sha,
@@ -474,6 +523,20 @@ def verify_checkpoint_identity(
 
 
 def _check_architecture(info: CheckpointInfo) -> None:
+    expected = (
+        EXPECTED_ARCHITECTURE["num_blocks"],
+        EXPECTED_ARCHITECTURE["num_filters"],
+    )
+    # The weights are ground truth: a header that disagrees with the tensors (or
+    # omits them entirely) must not authenticate a mismatched network (ZC-023).
+    if info.derived_arch is not None:
+        if info.derived_arch != expected:
+            raise WarmStartValidationError(
+                f"{info.path}: weight tensors are {info.derived_arch[0]}x{info.derived_arch[1]}, "
+                f"not the required {expected[0]}x{expected[1]}."
+            )
+        return
+
     arch = info.metadata.get("arch") or {}
     # Trainer checkpoints store num_blocks/num_filters at the top level.
     num_blocks = info.metadata.get("num_blocks", arch.get("num_blocks"))
@@ -630,6 +693,13 @@ def validate_warm_start(
                 f"but registry entry {entry.get('id')!r} recorded sha256={entry['sha256']}. "
                 "Checkpoint on disk appears corrupted or modified."
             )
+
+    if entry is not None and entry.get("status") == "verified" and not entry.get("sha256"):
+        # A "verified" record with no digest verifies nothing (ZC-024).
+        raise WarmStartValidationError(
+            f"Warm-start {p} is registered as 'verified' but its entry records no sha256; "
+            "a verified artifact must carry the digest it was verified against."
+        )
 
     status = entry.get("status") if entry else None
     if status != "verified":

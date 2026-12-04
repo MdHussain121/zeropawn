@@ -15,6 +15,8 @@ import hashlib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from tests._env_requirements import require_puzzle_csv
+
 import pytest
 
 from python.cli.commands_cleanup import register_parser as register_cleanup_parser, run_dry_run
@@ -133,6 +135,7 @@ def test_zc232_eval_reliability_fails_closed_when_default_missing():
 
 def test_zc233_keyboard_interrupt_supervised(tmp_path):
     """ZC-233: KeyboardInterrupt in supervised training loop returns exit code 130."""
+    require_puzzle_csv()
     args = argparse.Namespace(
         epochs=1,
         batch_size=32,
@@ -188,6 +191,7 @@ def test_zc233_keyboard_interrupt_connect4():
 
 def test_zc233_keyboard_interrupt_rl_run(tmp_path):
     """ZC-233: KeyboardInterrupt in RL training orchestrator returns exit code 130."""
+    require_puzzle_csv()
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command")
     register_train_parser(sub)

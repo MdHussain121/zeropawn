@@ -52,14 +52,19 @@ class StubGameWorker:
         burst_k: int,
         dummy_state: np.ndarray,
         duration_sec: float,
+        measure_from: float = 0.0,
     ) -> None:
         self.thread_id = thread_id
         self.aggregator = aggregator
         self.burst_k = burst_k
         self.dummy_state = dummy_state
         self.duration_sec = duration_sec
+        # Warm-up requests (CUDA context creation, first-touch allocations) were
+        # averaged into the tail latencies, inflating p95/p99 (ZC-043).
+        self.measure_from = measure_from
         self.latencies_ms: List[float] = []
         self.total_requests = 0
+        self.timed_out_requests = 0
         self.running = True
 
     def run(self) -> None:
@@ -85,9 +90,14 @@ class StubGameWorker:
 
             # Wait for each request event individually and measure turnaround latency from dispatch (ZC-149)
             for evt in events:
-                evt.wait(timeout=10.0)
+                if not evt.wait(timeout=10.0):
+                    # A dropped request was previously recorded as a ~10 s latency,
+                    # dominating the percentiles (ZC-043).
+                    self.timed_out_requests += 1
+                    continue
                 t_done = time.perf_counter()
-                self.latencies_ms.append((t_done - t0) * 1000.0)
+                if t_done >= self.measure_from:
+                    self.latencies_ms.append((t_done - t0) * 1000.0)
             self.total_requests += k
 
 
@@ -130,6 +140,8 @@ def run_burst_trial(
     disp_thread.start()
 
     dummy_state = np.zeros((19, 8, 8), dtype=np.float32)
+    warmup_sec = min(3.0, max(0.0, duration_sec * 0.1))
+    measure_from = time.perf_counter() + warmup_sec
     workers = [
         StubGameWorker(
             thread_id=i,
@@ -137,6 +149,7 @@ def run_burst_trial(
             burst_k=burst_k,
             dummy_state=dummy_state,
             duration_sec=duration_sec,
+            measure_from=measure_from,
         )
         for i in range(num_games)
     ]
@@ -193,6 +206,8 @@ def run_burst_trial(
         "estimated_unbox_wait_ms": round(est_unbox_ms, 2),
         "timeout_flushes": aggregator.flush_timeout_count,
         "capacity_flushes": aggregator.flush_capacity_count,
+        "timed_out_requests": sum(w.timed_out_requests for w in workers),
+        "warmup_sec": round(warmup_sec, 2),
     }
     if device_type == "cuda":
         res["gpu_inference_latency_ms"] = round(avg_inference_latency_ms, 2)

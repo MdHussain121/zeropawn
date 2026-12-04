@@ -353,11 +353,13 @@ class QuarantineManager:
 
             # Compute SHA256 (for very large binary buffers > 250MB, hash first 50MB to remain responsive)
             sha = ""
+            hash_warning: Optional[str] = None
             if compute_hash:
                 max_b = 50 * 1024 * 1024 if sz > 250 * 1024 * 1024 else None
                 sha = compute_file_sha256(p, max_bytes=max_b)
                 if max_b and sz > max_b:
-                    sha += " (partial 50MB)"
+                    # Keep the digest itself clean; a suffix made the hash unmatchable (ZC-010).
+                    hash_warning = "sha256 covers only the first 50MB of this file"
 
             # Proposed destination inside quarantine
             item_id = f"ART-{counter:04d}"
@@ -378,6 +380,7 @@ class QuarantineManager:
                     safe_to_quarantine=True,
                     status="candidate",
                     proposed_destination=prop_dest,
+                    warning=hash_warning,
                 )
             )
 
@@ -540,8 +543,10 @@ class QuarantineManager:
         manifest = CleanupManifest(
             manifest_id=manifest_id,
             created_at=datetime.now().isoformat(),
-            repo_root=str(self.repo_root),
-            quarantine_root=str(self.quarantine_dir),
+            # Persist repo-relative roots so a manifest generated on one machine
+            # stays portable (ZC-085).
+            repo_root=".",
+            quarantine_root="quarantine",
             total_candidates_count=len(candidates),
             total_candidates_bytes=total_bytes,
             total_candidates_formatted=self._format_bytes(total_bytes),
@@ -821,7 +826,12 @@ class QuarantineManager:
         overwrite: bool = False,
     ) -> Dict[str, Any]:
         """Restore files from an archive back to their original workspace locations."""
-        archive_dir = self.quarantine_dir / archive_name
+        quarantine_root = self.quarantine_dir.resolve()
+        archive_dir = (self.quarantine_dir / archive_name).resolve()
+        # Containment: an archive name must resolve to a direct child of the
+        # quarantine directory, never `../models` or an absolute path (ZC-011).
+        if archive_dir.parent != quarantine_root:
+            raise ValueError(f"Invalid archive name '{archive_name}': must name a direct child of quarantine/.")
         if not archive_dir.is_dir():
             raise FileNotFoundError(f"Quarantine archive '{archive_name}' not found.")
 
@@ -840,11 +850,18 @@ class QuarantineManager:
         restored_count = 0
         skipped_count = 0
         total_restored_bytes = 0
+        repo_root = self.repo_root.resolve()
 
         for it in items_to_restore:
             rel = it["original_rel_path"]
-            archived_file = archive_dir / rel
-            dest_file = self.repo_root / rel
+            archived_file = (archive_dir / rel).resolve()
+            dest_file = (self.repo_root / rel).resolve()
+
+            # Both paths must stay inside their roots (ZC-011).
+            if not archived_file.is_relative_to(archive_dir) or not dest_file.is_relative_to(repo_root):
+                logger.warning("Restore rejected for traversal outside the archive/repo: %r", rel)
+                skipped_count += 1
+                continue
 
             if not archived_file.is_file():
                 skipped_count += 1
@@ -860,6 +877,14 @@ class QuarantineManager:
             os.replace(archived_file, dest_file)
             restored_count += 1
             total_restored_bytes += sz
+            it["status"] = "restored"
+
+        if restored_count:
+            m_data["execution_status"] = "rolled_back"
+            m_data["restored_at"] = datetime.now().isoformat()
+            tmp_manifest = manifest_file.with_name(manifest_file.name + ".tmp")
+            tmp_manifest.write_text(json.dumps(m_data, indent=2), encoding="utf-8")
+            os.replace(tmp_manifest, manifest_file)
 
         return {
             "restored_files": restored_count,
@@ -876,7 +901,9 @@ class QuarantineManager:
         if not authorized:
             raise PermissionError("Physical purge requires explicit separate user authorization.")
 
-        archive_dir = self.quarantine_dir / archive_name
+        archive_dir = (self.quarantine_dir / archive_name).resolve()
+        if archive_dir.parent != self.quarantine_dir.resolve():
+            raise ValueError(f"Invalid archive name '{archive_name}': must name a direct child of quarantine/.")
         if not archive_dir.is_dir():
             raise FileNotFoundError(f"Quarantine archive '{archive_name}' not found.")
 
@@ -888,3 +915,23 @@ class QuarantineManager:
             "physical_disk_space_reclaimed_bytes": tot_bytes,
             "formatted_reclaimed": self._format_bytes(tot_bytes),
         }
+
+
+def is_checkpoint_disqualified(path, *, repo_root=None) -> bool:
+    """True when *path*'s content matches a quarantined/disqualified artifact (ZC-010).
+
+    Loaders call this before serving weights so a quarantined checkpoint cannot
+    be reintroduced through an explicit path.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        sha = compute_file_sha256(p)
+    except OSError:
+        return False
+    try:
+        manager = QuarantineManager(repo_root=repo_root)
+    except Exception:  # pragma: no cover - unreadable registry must not block loads
+        return False
+    return manager.is_disqualified_hash(sha)

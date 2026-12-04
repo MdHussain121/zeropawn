@@ -240,39 +240,39 @@ def run_paced_combined(concurrency: int = 6, duration_sec: float = 60.0):
     t_start = time.time()
     last_step_num = 0
 
-    print(f"Running paced combined benchmark for {duration_sec}s with max_reuse_ratio=8...")
-    while (time.time() - t_start) < duration_sec:
-        # Pacing condition from Phase4Orchestrator
-        target_max_step = max(500, int((buffer.total_added * max_reuse_ratio) / batch_size))
-        if trainer.step_num >= target_max_step:
-            time.sleep(0.02)
-            continue
+    try:
+        print(f"Running paced combined benchmark for {duration_sec}s with max_reuse_ratio=8...")
+        while (time.time() - t_start) < duration_sec:
+            # Pacing condition from Phase4Orchestrator
+            target_max_step = max(500, int((buffer.total_added * max_reuse_ratio) / batch_size))
+            if trainer.step_num >= target_max_step:
+                time.sleep(0.02)
+                continue
 
-        if torch.cuda.is_available() and device == "cuda":
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        trainer.train_step()
-        if torch.cuda.is_available() and device == "cuda":
-            torch.cuda.synchronize()
-        train_active_time += time.perf_counter() - t0
-        total_train_steps += 1
+            if torch.cuda.is_available() and device == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            trainer.train_step()
+            if torch.cuda.is_available() and device == "cuda":
+                torch.cuda.synchronize()
+            train_active_time += time.perf_counter() - t0
+            total_train_steps += 1
+    finally:
+        worker.stop()
+        elapsed = time.time() - t_start
+        import shutil
 
-    worker.stop()
-    elapsed = time.time() - t_start
+        # Explicitly close buffer to release Windows file and memory-map handles before rmtree (ZC-245)
+        if hasattr(buffer, "close"):
+            buffer.close()
+        shutil.rmtree(buf_dir, ignore_errors=True)
 
-    sims_per_sec = worker.live_simulations / elapsed
-    train_steps_per_sec = total_train_steps / elapsed
+    sims_per_sec = worker.live_simulations / max(elapsed, 1e-6)
+    train_steps_per_sec = total_train_steps / max(elapsed, 1e-6)
     train_samples_per_sec = train_steps_per_sec * batch_size
-    train_time_fraction = (train_active_time / elapsed) * 100.0
+    train_time_fraction = (train_active_time / max(elapsed, 1e-6)) * 100.0
 
     avg_batch_sz, avg_latency_ms, fill_rate = server.get_window_stats()
-
-    import shutil
-
-    # Explicitly close buffer to release Windows file and memory-map handles before rmtree (ZC-245)
-    if hasattr(buffer, "close"):
-        buffer.close()
-    shutil.rmtree(buf_dir, ignore_errors=True)
 
     print("\n--- COMBINED MODE UNDER REAL PACING (REUSE RATIO 8, 50k BUFFER) ---")
     print(f"Self-play Sims/sec: {sims_per_sec:.1f}")

@@ -53,6 +53,14 @@ except Exception:
     pass
 
 
+def _strip_ply_suffix(puzzle_id: str) -> str:
+    """Drop a trailing ``_plyN`` shard suffix so expanded IDs stay quarantined (ZC-002)."""
+    idx = puzzle_id.rfind("_ply")
+    if idx != -1 and puzzle_id[idx + 4 :].isdigit():
+        return puzzle_id[:idx]
+    return puzzle_id
+
+
 def load_benchmark_quarantine_ids(
     benchmark_path: Optional[Union[str, Path]] = None,
 ) -> set[str]:
@@ -71,6 +79,7 @@ def load_benchmark_quarantine_ids(
 
     benchmark_names = [
         "eval_puzzles.csv",
+        "eval_certified_1200_1800.csv",
         "certified_benchmark.csv",
         "lichess_puzzles_1000_1200_1600.csv",
     ]
@@ -592,8 +601,16 @@ class MistakeLearner:
                             anchor_penalty += (param - ref_param).pow(2).sum()
                     total_loss += self.reference_anchor_weight * anchor_penalty
 
+            if not torch.isfinite(total_loss.detach()):
+                logger.warning("Non-finite loss; skipping optimizer step (ZC-012)")
+                self.optimizer.zero_grad(set_to_none=True)
+                continue
             total_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=0.5)
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=0.5)
+            if not torch.isfinite(grad_norm):
+                logger.warning("Non-finite gradient norm; skipping optimizer step (ZC-012)")
+                self.optimizer.zero_grad(set_to_none=True)
+                continue
             self.optimizer.step()
             losses.append(float(total_loss.item()))
 
@@ -616,7 +633,12 @@ class MistakeLearner:
         """Iterate through puzzles, identify mistakes live, train on them, and measure mastery."""
         # Quarantine benchmark puzzles to prevent evaluation contamination (ZC-026)
         quarantine_ids = load_benchmark_quarantine_ids()
-        clean_puzzles = [p for p in puzzles if p.puzzle_id not in quarantine_ids]
+        clean_puzzles = [
+            p
+            for p in puzzles
+            if p.puzzle_id not in quarantine_ids
+            and _strip_ply_suffix(p.puzzle_id) not in quarantine_ids
+        ]
         if len(clean_puzzles) < len(puzzles):
             logger.warning(
                 "Quarantine filtered out %d benchmark puzzles from training pool",

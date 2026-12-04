@@ -1,7 +1,9 @@
 """Tests for Task 1: Inference Server (Python, PyTorch, bfloat16, hot-reloading)."""
 
 import os
+import queue
 import tempfile
+import threading
 import time
 from pathlib import Path
 import multiprocessing as mp
@@ -87,6 +89,46 @@ def test_direct_inference_client(tmp_path):
     assert policy.shape == (16, 4672)
     assert wdl.shape == (16, 3)
     assert version == server.model_version
+
+
+def test_zc048_timeout_retry_does_not_overwrite_pending_request():
+    """ZC-048: a retry after a timeout must not reuse the pending request's slots.
+
+    The server can still hold (or be chunking) the timed-out request. Writing the
+    retry into the same shared-memory inputs makes the server evaluate a torn mix
+    of two batches. The client ping-pongs between two disjoint slot halves.
+    """
+    shm_prefix = f"zeropawn_zc048_{os.getpid()}"
+    pool = SharedMemoryPool(name_prefix=shm_prefix, capacity=8, create=True)
+    try:
+        req_q: "queue.Queue" = queue.Queue()
+        completion = threading.Event()  # never set: every request times out
+        client = ShmInferenceClient(
+            worker_id=0,
+            shm_pool=pool,
+            request_queue=req_q,
+            completion_event=completion,
+            slot_range=range(0, 8),
+            default_timeout=0.01,
+        )
+        first_states = np.full((3, *PLANES_SHAPE), 1.0, dtype=np.float32)
+        second_states = np.full((3, *PLANES_SHAPE), 2.0, dtype=np.float32)
+
+        with pytest.raises(TimeoutError):
+            client.evaluate_leaves(first_states)
+        with pytest.raises(TimeoutError):
+            client.evaluate_leaves(second_states)
+
+        first_slots = list(req_q.get_nowait()[1])
+        second_slots = list(req_q.get_nowait()[1])
+        assert set(first_slots).isdisjoint(second_slots), (
+            f"retry reused slots of the pending request: {first_slots} vs {second_slots}"
+        )
+        # The first (still-queued) request's inputs must be intact.
+        assert np.all(pool.inputs[first_slots] == 1.0)
+        assert np.all(pool.inputs[second_slots] == 2.0)
+    finally:
+        pool.close()
 
 
 def _worker_subroutine(

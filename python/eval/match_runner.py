@@ -449,8 +449,12 @@ class StockfishPlayer:
     """Wrapper around Stockfish engine subprocess communicating via UCI."""
 
     def __init__(
-        self, stockfish_path: Union[str, Path] = "tools/stockfish.exe", nodes: int = 1000
+        self, stockfish_path: Optional[Union[str, Path]] = None, nodes: int = 1000
     ) -> None:
+        if stockfish_path is None:
+            from python.data.stockfish_eval import get_default_stockfish_path
+
+            stockfish_path = get_default_stockfish_path()
         s = str(stockfish_path)
         if "\x00" in s:
             raise ValueError("Invalid stockfish path: NUL byte not allowed.")
@@ -485,7 +489,9 @@ class StockfishPlayer:
             [str(self.stockfish_path)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            # An unread stderr PIPE eventually fills and deadlocks the engine;
+            # diagnostics are worth less than a running match (ZC-137).
+            stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
         )
@@ -576,7 +582,12 @@ class StockfishPlayer:
         while True:
             line = self.readline(timeout=30.0)
             if not line:
-                break
+                # A timed-out/blank read means the engine is wedged; restart it
+                # so the next game has a working opponent instead of an
+                # instantly-failing one (ZC-137).
+                logger.warning("Stockfish produced no reply; restarting subprocess")
+                self._start_process()
+                return ""
             if line.startswith("bestmove"):
                 parts = line.split()
                 if len(parts) >= 2:
@@ -653,7 +664,7 @@ class MatchRunner:
         self,
         model: ChessNet,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
-        stockfish_path: Union[str, Path] = "tools/stockfish.exe",
+        stockfish_path: Optional[Union[str, Path]] = None,
         stockfish_nodes: int = 1000,
         mcts_sims: int = 50,
         c_puct: float = 2.0,
@@ -696,6 +707,10 @@ class MatchRunner:
         self.enable_value_adjudication = enable_value_adjudication
         self.cap_policy = cap_policy
 
+        if stockfish_path is None:
+            from python.data.stockfish_eval import get_default_stockfish_path
+
+            stockfish_path = get_default_stockfish_path()
         self.stockfish_path = Path(stockfish_path)
         self.stockfish_nodes = stockfish_nodes
         self.mcts_sims = mcts_sims
@@ -947,17 +962,14 @@ class MatchRunner:
 
             # 50-move rule: 100 plies (50 full moves) without capture or pawn move is a genuine draw.
             # Countdown truncation at 60 plies is an artificial match limit, marked inconclusive (ZC-103).
+            # Play to the real 100-halfmove rule. The former 60-ply countdown
+            # aborted half of every long endgame as "inconclusive", making
+            # 50-move draws unreachable in match results (ZC-050).
             if game.half_move_clock() >= 100:
                 return _finish(
                     "1/2-1/2",
                     reason="fifty_move_rule",
                     outcome_class="genuine_draw",
-                )
-            elif game.half_move_clock() >= 60:
-                return _finish(
-                    "inconclusive",
-                    reason="fifty_move_countdown",
-                    outcome_class="inconclusive",
                 )
 
             # NOTE: ChessGame.side_to_move() returns bool (True = White to move).
@@ -988,21 +1000,36 @@ class MatchRunner:
                         ctx.mcts.reset_root()
                 else:
                     # Do NOT call clear() here — retain transposition cache across plies!
-                    if (
-                        self.search_mode == "batched"
-                        and hasattr(ctx.mcts, "search_batched")
-                        and not getattr(self, "reuse_tree", False)
-                    ):
-                        res = ctx.mcts.search_batched(
-                            game, self.mcts_sims, self.batch_size, self._batched_eval_callback
+                    try:
+                        if (
+                            self.search_mode == "batched"
+                            and hasattr(ctx.mcts, "search_batched")
+                            and not getattr(self, "reuse_tree", False)
+                        ):
+                            res = ctx.mcts.search_batched(
+                                game, self.mcts_sims, self.batch_size, self._batched_eval_callback
+                            )
+                        else:
+                            res = ctx.mcts.search(
+                                game, self.mcts_sims, self._eval_callback, self._eval_batch_callback
+                            )
+                        move_uci = game.action_to_string(res.best_action)
+                        root_val = res.root_value
+                        last_engine_action = res.best_action
+                    except Exception as exc:
+                        # An engine failure is a forfeit, not a reason to abort the
+                        # whole match or silently drop the game (ZC-052).
+                        logger.exception("Engine failure during match game: %s", exc)
+                        adjudication_info["engine_error"] = f"{type(exc).__name__}: {exc}"
+                        try:
+                            ctx.mcts.reset_root()
+                        except Exception:
+                            pass
+                        return _finish(
+                            "0-1" if engine_is_white else "1-0",
+                            reason="engine_crash",
+                            outcome_class="forfeit",
                         )
-                    else:
-                        res = ctx.mcts.search(
-                            game, self.mcts_sims, self._eval_callback, self._eval_batch_callback
-                        )
-                    move_uci = game.action_to_string(res.best_action)
-                    root_val = res.root_value
-                    last_engine_action = res.best_action
 
                 # Adjudication checks based on root value. Convert to absolute White perspective (ZC-106)
                 # to prevent evaluation flipping sign every half-move and blocking adjudication.
@@ -1143,18 +1170,26 @@ class MatchRunner:
         start_time = time.time()
 
         # Create persistent worker contexts
-        contexts = [
-            MatchWorkerContext(
-                self.stockfish_path,
-                self.stockfish_nodes,
-                self.c_puct,
-                seed=self.seed,
-                stockfish_elo=self.stockfish_elo,
-                reuse_tree=self.reuse_tree,
-                batch_size=self.batch_size,
-            )
-            for _ in range(self.num_workers)
-        ]
+        # Build the pool defensively: a failure part-way through used to leak
+        # every Stockfish subprocess already started (ZC-198).
+        contexts: list[MatchWorkerContext] = []
+        try:
+            for _ in range(self.num_workers):
+                contexts.append(
+                    MatchWorkerContext(
+                        self.stockfish_path,
+                        self.stockfish_nodes,
+                        self.c_puct,
+                        seed=self.seed,
+                        stockfish_elo=self.stockfish_elo,
+                        reuse_tree=self.reuse_tree,
+                        batch_size=self.batch_size,
+                    )
+                )
+        except Exception:
+            for ctx in contexts:
+                ctx.close()
+            raise
         ctx_queue: queue.Queue[MatchWorkerContext] = queue.Queue()
         for ctx in contexts:
             ctx_queue.put(ctx)

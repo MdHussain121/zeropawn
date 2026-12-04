@@ -233,7 +233,10 @@ class SyzygySupervisionGenerator:
 
             child_wdl = self.probe_wdl(child)
             if child_wdl is None:
-                continue
+                # A child outside the installed table set makes the ranking
+                # incomplete; scoring only the probeable children labelled a
+                # blunder as the sole "optimal" move (ZC-079). Drop the position.
+                return None
 
             # Child WDL is from opponent's perspective!
             # Keep separate classes (+1 / -1) instead of collapsing to draw.
@@ -480,10 +483,15 @@ class SyzygySupervisionGenerator:
             positions = self.generate_synthetic_endgame_positions(count=synthetic_count, seed=seed)
 
         samples: List[SyzygyPositionSample] = []
+        seen_states: set[bytes] = set()
         for idx, board in enumerate(positions):
             s = self.create_training_sample(board, game_id=idx + 1000)
             if s is not None:
-                samples.append(s)
+                # Cross-split position deduplication (ZC-135)
+                key = s.planes.tobytes()
+                if key not in seen_states:
+                    seen_states.add(key)
+                    samples.append(s)
 
         if not samples:
             raise RuntimeError("No valid Syzygy training samples could be generated.")

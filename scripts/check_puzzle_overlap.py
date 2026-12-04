@@ -180,15 +180,37 @@ def load_shard_keys(shard_dirs: Sequence[Path]) -> set[bytes]:
     return keys
 
 
-def eval_plane_keys(eval_rows: Sequence[dict[str, str]]) -> list[bytes]:
-    """Digest keys for each eval puzzle FEN (encoded through the shared C++ encoder)."""
+def eval_plane_row_keys(eval_rows: Sequence[dict[str, str]]) -> list[list[bytes]]:
+    """Digest keys for every ply of each eval puzzle (shared C++ encoder).
+
+    The pre-move setup FEN alone misses the solved position and the continuation
+    plies, so a training corpus built from the solution moves looked disjoint
+    (ZC-005). One digest per reachable puzzle ply closes that gap.
+    """
     import zeropawn_cpp
 
-    keys: list[bytes] = []
+    per_row: list[list[bytes]] = []
     for row in eval_rows:
-        game = zeropawn_cpp.ChessGame(row["FEN"])
-        keys.append(_plane_key(zeropawn_cpp.encode_state(game)))
-    return keys
+        fens = get_puzzle_fens(row) or ([row["FEN"]] if row.get("FEN") else [])
+        row_keys: list[bytes] = []
+        for fen in fens:
+            try:
+                game = zeropawn_cpp.ChessGame(fen)
+                row_keys.append(_plane_key(zeropawn_cpp.encode_state(game)))
+            except Exception:
+                continue
+        per_row.append(row_keys)
+    return per_row
+
+
+def eval_plane_keys(eval_rows: Sequence[dict[str, str]]) -> list[bytes]:
+    """One digest per eval puzzle (its setup position).
+
+    Multi-ply contamination is detected with :func:`eval_plane_row_keys`, which
+    returns every reachable ply; this helper keeps the long-standing one-key-
+    per-row shape for callers that align it with their input rows.
+    """
+    return [row_keys[0] if row_keys else b"" for row_keys in eval_plane_row_keys(eval_rows)]
 
 
 def evaluate(
@@ -287,16 +309,17 @@ def main(argv: Iterable[str] | None = None) -> int:
         eval_rows.extend(read_rows(path))
     train_ids, train_fens = load_overlap_keys(train_paths)
 
-    plane_keys: list[bytes] | None = None
+    plane_keys: list[list[bytes]] | None = None
+    shard_keys: set[bytes] = set()
     shard_key_count = 0
     if shard_dirs:
         shard_keys = load_shard_keys(shard_dirs)
         shard_key_count = len(shard_keys)
-        plane_keys = eval_plane_keys(eval_rows)
+        plane_keys = eval_plane_row_keys(eval_rows)
 
     stats = evaluate(eval_rows, train_ids, train_fens)
     if plane_keys is not None:
-        plane_hits = sum(1 for k in plane_keys if k in shard_keys)
+        plane_hits = sum(1 for row_keys in plane_keys if any(k in shard_keys for k in row_keys))
         stats["shard_planes"] = plane_hits
         stats["either"] = max(stats["either"], plane_hits)
     pct = (100.0 * stats["either"] / stats["total"]) if stats["total"] else 0.0
@@ -317,8 +340,17 @@ def main(argv: Iterable[str] | None = None) -> int:
     print("=" * 68)
 
     if args.output:
+        # Binary shard overlaps must be excluded from the certified subset too
+        # (ZC-004); the CSV-ID/FEN filter alone certified contaminated rows.
+        subset_pool = eval_rows
+        if plane_keys is not None:
+            subset_pool = [
+                row
+                for row, row_keys in zip(eval_rows, plane_keys)
+                if not any(k in shard_keys for k in row_keys)
+            ]
         subset = certified_subset(
-            eval_rows,
+            subset_pool,
             train_ids,
             train_fens,
             max_puzzles=args.max_puzzles,
@@ -342,10 +374,18 @@ def main(argv: Iterable[str] | None = None) -> int:
         # certified claim must hold for the file on disk, not just the intent.
         output_rows = read_rows(output)
         verify = evaluate(output_rows, train_ids, train_fens)
-        if verify["either"] != 0 or len(output_rows) != len(subset):
+        output_shard_hits = 0
+        if shard_dirs:
+            output_shard_hits = sum(
+                1
+                for row_keys in eval_plane_row_keys(output_rows)
+                if any(k in shard_keys for k in row_keys)
+            )
+        if verify["either"] != 0 or output_shard_hits != 0 or len(output_rows) != len(subset):
             print(
                 f"ERROR: certified output verification failed "
-                f"(rows {len(output_rows)}/{len(subset)}, overlap {verify['either']}); "
+                f"(rows {len(output_rows)}/{len(subset)}, overlap {verify['either']}, "
+                f"shard overlap {output_shard_hits}); "
                 "refusing to write a certification manifest",
                 file=sys.stderr,
             )
@@ -361,7 +401,20 @@ def main(argv: Iterable[str] | None = None) -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "generator": "scripts/check_puzzle_overlap.py",
             "eval_sources": [{"path": str(p), "sha256": _sha256(p)} for p in eval_paths],
-            "train_sources": [{"path": str(p), "sha256": _sha256(p)} for p in train_paths],
+            "train_sources": [
+                {"path": str(p), "sha256": _sha256(p)} for p in train_paths
+            ]
+            + [
+                {
+                    "path": str(d),
+                    "kind": "shard_dir",
+                    "metadata_sha256": _sha256(d / "metadata.json")
+                    if (d / "metadata.json").is_file()
+                    else None,
+                    "planes_sha256": _sha256(d / "planes.bin"),
+                }
+                for d in shard_dirs
+            ],
             "candidate_puzzles": stats["total"],
             "overlap_by_id": stats["id"],
             "overlap_by_fen": stats["fen"],
@@ -373,17 +426,18 @@ def main(argv: Iterable[str] | None = None) -> int:
             "min_rating": args.min_rating,
             "max_rating": args.max_rating,
             "overlap_in_output": verify["either"],
+            "shard_overlap_in_output": output_shard_hits,
+            "train_shard_positions": shard_key_count,
             "identity_rule": (
                 "PuzzleId equality, or canonical FEN key (placement, side to move, "
                 "castling rights, en-passant target; halfmove/fullmove clocks excluded)"
             ),
             "scope": (
-                "source-ID and starting-FEN separation of the selected output from the "
-                "listed training CSVs, verified against the serialized output file"
+                "source-ID and per-ply position separation of the selected output from the "
+                "listed training CSVs and binary training shards, verified against the "
+                "serialized output file"
             ),
             "limitations": [
-                "does not compare serialized puzzle continuation/solver positions against "
-                "binary training artifacts",
                 "does not establish independence from game-data positions, unlisted source "
                 "versions, or external corpora",
                 "does not reconstruct historical adaptive evaluation use of other puzzle sets",

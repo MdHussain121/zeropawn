@@ -481,6 +481,9 @@ def test_rl_trainer_loss_equivalence_with_defaults(tmp_path):
         full_p_logits.masked_fill(~legal_mask, -1e9), dim=-1
     )
     expected_entropy_reg = -(expected_log_probs.exp() * expected_log_probs).sum(dim=-1).mean()
+    # With batch-normalized policy loss, the entropy bonus shares that
+    # denominator: entropy_reg * n_full / B (ZC-064).
+    expected_entropy_reg = expected_entropy_reg * (full_mask.sum().item() / planes.shape[0])
     expected_total_loss = expected_pol_loss + 0.5 * expected_wdl_loss - 0.005 * expected_entropy_reg
 
     # Run actual train step on model2

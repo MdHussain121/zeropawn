@@ -78,15 +78,23 @@ def _create_synthetic_dataset(
 
 
 def test_tactical_value_target_masking(tmp_path):
-    """Verify that tactical dataset positions always have value_target [0,0,0], outcome -1, ply 0."""
+    """Tactical rows expose the masked contract, not a -1 remap.
+
+    A tactical shard without value labels loads every row as value-unavailable:
+    the label keeps the OUTCOME_UNAVAILABLE sentinel (ZC-167: remapping it to -1
+    made masked rows look like corrupt labels), the value target is all zeros
+    (SLQ-06).
+    """
     t_dir = _create_synthetic_dataset(tmp_path / "tactics", n=10, is_tactical=True)
     with BinaryChessDataset(t_dir, is_tactical=True) as ds:
         assert ds.is_tactical is True
         for i in range(len(ds)):
             s = ds[i]
             assert s["is_tactical"].item() is True
-            assert s["outcome"].item() == -1
+            assert s["outcome"].item() == OUTCOME_UNAVAILABLE
             assert torch.allclose(s["value_target"], torch.zeros(3))
+            # A label-less tactical shard has no ply provenance either, so the
+            # loader keeps the historical ply 0 for these rows.
             assert s["ply"].item() == 0
 
 
@@ -208,9 +216,10 @@ def test_position_data_roundtrip_serialization(tmp_path):
         assert torch.allclose(s2["value_target"], torch.tensor([0.0, 0.0, 1.0]))
         assert s2["is_tactical"].item() is False
 
-        # Tactical sample: outcome remapped to -1, value_target masked to [0, 0, 0]
+        # Tactical sentinel row: the label stays OUTCOME_UNAVAILABLE (ZC-167)
+        # and its value target is masked to [0, 0, 0].
         s3 = ds[3]
-        assert s3["outcome"].item() == -1
+        assert s3["outcome"].item() == OUTCOME_UNAVAILABLE
         assert torch.allclose(s3["value_target"], torch.tensor([0.0, 0.0, 0.0]))
         assert s3["is_tactical"].item() is True
         assert s3["move"].item() == 40

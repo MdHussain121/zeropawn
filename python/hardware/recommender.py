@@ -150,8 +150,9 @@ def recommend_configuration(
         torch_threads = max(2, min(4, hw.cpu_physical_cores // 2))
         rationale["torch_num_threads"] = "Conservative intra-op threading to prevent GIL contention"
     else:
-        # CPU-only workload
-        concurrency = max(2, min(8, hw.cpu_physical_cores - 1))
+        # CPU-only workload. A single physical core cannot host two workers
+        # without oversubscribing it (ZC-130), so the floor is one worker.
+        concurrency = max(1, min(8, max(1, hw.cpu_physical_cores - 1)))
         rationale["concurrency"] = (
             f"CPU-only mode: bounded to {concurrency} workers to prevent compute starvation"
         )
@@ -254,7 +255,23 @@ def recommend_configuration(
         inference_max_wait_ms=max_wait_ms,
         watchdog_rss_gb=watchdog_rss,
         watchdog_free_ram_gb=free_ram_floor,
-        use_separate_cuda_streams=use_streams,
+        # Streams stay on for the static CUDA recommendation, but a calibration
+        # that measured them as unusable turns them off (ZC-045).
+        use_separate_cuda_streams=use_streams
+        and not (
+            calib is not None and not calib.skipped and not calib.cuda_stream_concurrency_verified
+        ),
         rationale=rationale,
-        confidence="high" if (calib and not calib.skipped) else "medium",
+        # A missing, skipped, OOM-ing or warning calibration must not yield the
+        # top confidence label (ZC-045).
+        confidence=(
+            "high"
+            if (
+                calib is not None
+                and not calib.skipped
+                and calib.vram_headroom_verified
+                and not calib.warnings
+            )
+            else "medium"
+        ),
     )

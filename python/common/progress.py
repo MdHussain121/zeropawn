@@ -77,7 +77,9 @@ def _flush_print_to(msg: str, stream: str) -> None:
     """
     try:
         print(ascii_safe(msg), flush=True, file=getattr(sys, stream))
-    except (BrokenPipeError, IOError):
+    except (BrokenPipeError, IOError, ValueError):
+        # ValueError: I/O operation on closed file (the stream was already torn
+        # down) — same recovery, instead of aborting the training run (ZC-178).
         try:
             setattr(sys, stream, open(os.devnull, "w"))
         except Exception:

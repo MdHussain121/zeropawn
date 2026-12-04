@@ -392,7 +392,10 @@ def run_config_diff(args: argparse.Namespace) -> int:
 
 def run_config_export(args: argparse.Namespace) -> int:
     preset_dict = get_preset_by_id(args.preset) if args.preset else None
-    resolved = resolve_configuration(preset_dict=preset_dict)
+    # Honour the global --config path (ZC-112).
+    resolved = resolve_configuration(
+        preset_dict=preset_dict, config_path=getattr(args, "config", None)
+    )
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -460,6 +463,7 @@ def run_config_resolved(args: argparse.Namespace) -> int:
     resolved = resolve_configuration(
         command_name=getattr(args, "command", "train"),
         preset_dict=preset_dict,
+        config_path=getattr(args, "config", None),
     )
     table = resolved.summary_table(show_all=getattr(args, "all", False))
     console.print(table)

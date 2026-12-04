@@ -145,6 +145,19 @@ def _validate_meta(metadata: Dict[str, Any]) -> tuple[int, tuple[int, ...]]:
         raise ValueError(f"Invalid dataset metadata num_samples: {e}") from e
     if not 0 <= num_samples <= 1_000_000_000:
         raise ValueError(f"num_samples {num_samples} out of range [0, 1e9]")
+    # A stale schema version means the array layout may differ from what this
+    # loader assumes; every consumer must fail closed (ZC-032).
+    from python.data.dataset_contract import SCHEMA_VERSION
+
+    recorded_schema = metadata.get("schema_version")
+    # Legacy metadata without the key is accepted (its arrays are validated
+    # structurally below); a RECORDED version that disagrees is stale layout
+    # and must fail closed (ZC-032).
+    if recorded_schema is not None and str(recorded_schema) != SCHEMA_VERSION:
+        raise ValueError(
+            f"dataset schema_version {recorded_schema!r} != supported {SCHEMA_VERSION!r}; "
+            "rebuild or migrate the dataset before loading it"
+        )
     planes_shape = tuple(metadata.get("planes_shape", list(PLANES_SHAPE)))
     if tuple(planes_shape) != PLANES_SHAPE:
         raise ValueError(f"planes_shape must be {list(PLANES_SHAPE)}, got {list(planes_shape)}")
@@ -383,6 +396,9 @@ class BinaryChessDataset(Dataset):
         # Optional DTZ distance-to-zero targets: (N,) float32
         dtz_targets_path = self.data_dir / "dtz_targets.bin"
         if dtz_targets_path.exists() and self.num_samples > 0:
+            _check_st_size(
+                dtz_targets_path, self.num_samples * 4, sample_stride=4, exact=True
+            )
             dtz_mm = np.memmap(
                 dtz_targets_path,
                 dtype=np.float32,
@@ -443,9 +459,10 @@ class BinaryChessDataset(Dataset):
         sample: dict[str, Any] = {
             "planes": torch.from_numpy(planes_np),
             "move": torch.tensor(move, dtype=torch.long),
-            "outcome": torch.tensor(
-                -1 if outcome == OUTCOME_UNAVAILABLE else outcome, dtype=torch.long
-            ),
+            # Keep OUTCOME_UNAVAILABLE (255) intact: remap_syzygy_outcomes and
+            # the value-loss mask key on the sentinel, and mapping it to -1
+            # made unavailable rows look like corrupt labels (ZC-167).
+            "outcome": torch.tensor(outcome, dtype=torch.long),
             "game_id": torch.tensor(game_id_val, dtype=torch.int64),
             # Stored ply passes through for every row (SLQ-06): supervision is
             # decided by the WDL loss mask (ply >= 10 and target sum > 0) and the
@@ -767,44 +784,57 @@ class GpuResidentDataLoader:
                 self.data_dir / "plies.bin", self.num_samples * 2, sample_stride=2, exact=True
             )
 
-        # Open memmaps
-        planes_m = np.memmap(
-            self.data_dir / "planes.bin",
-            dtype=np.float32,
-            mode="r",
-            shape=(self.num_samples, *self.planes_shape),
-        )
-        moves_m = np.memmap(
-            self.data_dir / "moves.bin",
-            dtype=np.int16,
-            mode="r",
-            shape=(self.num_samples,),
-        )
-        plies_m = np.memmap(
-            self.data_dir / "plies.bin",
-            dtype=np.int16,
-            mode="r",
-            shape=(self.num_samples,),
-        )
-        self._memmaps.extend([planes_m, moves_m, plies_m])
+        # Open memmaps. An empty split has zero-byte .bin files, and
+        # np.memmap refuses to map an empty file, so use in-memory empties
+        # (ZC-134).
+        if self.num_samples > 0:
+            planes_m = np.memmap(
+                self.data_dir / "planes.bin",
+                dtype=np.float32,
+                mode="r",
+                shape=(self.num_samples, *self.planes_shape),
+            )
+            moves_m = np.memmap(
+                self.data_dir / "moves.bin",
+                dtype=np.int16,
+                mode="r",
+                shape=(self.num_samples,),
+            )
+            plies_m = np.memmap(
+                self.data_dir / "plies.bin",
+                dtype=np.int16,
+                mode="r",
+                shape=(self.num_samples,),
+            )
+            self._memmaps.extend([planes_m, moves_m, plies_m])
+        else:
+            planes_m = np.zeros((0, *self.planes_shape), dtype=np.float32)
+            moves_m = np.zeros((0,), dtype=np.int16)
+            plies_m = np.zeros((0,), dtype=np.int16)
 
         # Packed legal-action masks (schema-2 datasets). The GPU path MUST
         # consume the same mask stream as BinaryChessDataset (audit SLQ-05):
         # without it the legal-masked policy loss can never activate on the
         # production CUDA default path.
-        masks_m: Optional[np.memmap] = None
+        masks_m: Optional[Union[np.ndarray, np.memmap]] = None
         masks_path = self.data_dir / "masks.bin"
         if masks_path.exists():
-            _check_st_size(
-                masks_path, self.num_samples * MASK_PACKED_BYTES, sample_stride=MASK_PACKED_BYTES
-            )
-            masks_m = np.memmap(
-                masks_path,
-                dtype=np.uint8,
-                mode="r",
-                shape=(self.num_samples, MASK_PACKED_BYTES),
-            )
-            self._memmaps.append(masks_m)
+            if self.num_samples > 0:
+                _check_st_size(
+                    masks_path, self.num_samples * MASK_PACKED_BYTES, sample_stride=MASK_PACKED_BYTES
+                )
+                masks_m = np.memmap(
+                    masks_path,
+                    dtype=np.uint8,
+                    mode="r",
+                    shape=(self.num_samples, MASK_PACKED_BYTES),
+                )
+                self._memmaps.append(masks_m)
+            else:
+                _check_st_size(
+                    masks_path, 0, sample_stride=MASK_PACKED_BYTES, exact=True
+                )
+                masks_m = np.zeros((0, MASK_PACKED_BYTES), dtype=np.uint8)
 
         stm_arr: Optional[np.ndarray] = None
         stm_path = self.data_dir / "stm.bin"
@@ -820,23 +850,29 @@ class GpuResidentDataLoader:
                     except (AttributeError, ValueError, OSError):
                         logger.debug("stm memmap close failed", exc_info=True)
             else:
+                _check_st_size(stm_path, self.num_samples * 1, sample_stride=1, exact=True)
                 stm_arr = np.array([], dtype=np.uint8)
 
-        targets_m: Optional[np.memmap] = None
+        targets_m: Optional[Union[np.ndarray, np.memmap]] = None
         policy_targets_m: Optional[np.memmap] = None
         outcomes_m: Optional[Union[np.ndarray, np.memmap]] = None
 
         val_targets_path = self.data_dir / "value_targets.bin"
         if val_targets_path.exists():
             if self.num_samples > 0:
-                _check_st_size(val_targets_path, self.num_samples * 3 * 4, sample_stride=3 * 4)
-            targets_m = np.memmap(
-                val_targets_path,
-                dtype=np.float32,
-                mode="r",
-                shape=(self.num_samples, 3),
-            )
-            self._memmaps.append(targets_m)
+                _check_st_size(
+                    val_targets_path, self.num_samples * 3 * 4, sample_stride=3 * 4, exact=True
+                )
+                targets_m = np.memmap(
+                    val_targets_path,
+                    dtype=np.float32,
+                    mode="r",
+                    shape=(self.num_samples, 3),
+                )
+                self._memmaps.append(targets_m)
+            else:
+                _check_st_size(val_targets_path, 0, sample_stride=3 * 4, exact=True)
+                targets_m = np.zeros((0, 3), dtype=np.float32)
 
         policy_targets_path = self.data_dir / "policy_targets.bin"
         if policy_targets_path.exists() and self.num_samples > 0:
@@ -844,6 +880,7 @@ class GpuResidentDataLoader:
                 policy_targets_path,
                 self.num_samples * NUM_ACTIONS * 4,
                 sample_stride=NUM_ACTIONS * 4,
+                exact=True,
             )
             policy_targets_m = np.memmap(
                 policy_targets_path,
@@ -856,14 +893,17 @@ class GpuResidentDataLoader:
         outcomes_path = self.data_dir / "outcomes.bin"
         if outcomes_path.exists():
             if self.num_samples > 0:
-                _check_st_size(outcomes_path, self.num_samples * 1, sample_stride=1)
-            outcomes_m = np.memmap(
-                outcomes_path,
-                dtype=np.uint8,
-                mode="r",
-                shape=(self.num_samples,),
-            )
-            self._memmaps.append(outcomes_m)
+                _check_st_size(outcomes_path, self.num_samples * 1, sample_stride=1, exact=True)
+                outcomes_m = np.memmap(
+                    outcomes_path,
+                    dtype=np.uint8,
+                    mode="r",
+                    shape=(self.num_samples,),
+                )
+                self._memmaps.append(outcomes_m)
+            else:
+                _check_st_size(outcomes_path, 0, sample_stride=1, exact=True)
+                outcomes_m = np.zeros((0,), dtype=np.uint8)
         elif self.is_tactical:
             # Tactical shards may legitimately ship without outcome labels;
             # treat every row as value-unavailable in memory. The source
@@ -944,7 +984,11 @@ class GpuResidentDataLoader:
         t_policy_targets_m: Optional[np.memmap] = None
         master_moves_m = moves_m
         t_moves_raw: Optional[np.ndarray] = None
-        if self.tactics_dir is not None and self.tactics_dir.exists() and self.tactics_dir.is_dir():
+        if self.tactics_dir is not None and not self.tactics_dir.is_dir():
+            # A requested tactics stream that is absent must fail closed; the
+            # old silent skip trained on master-only data (ZC-136).
+            raise FileNotFoundError(f"tactics_dir not found: {self.tactics_dir}")
+        if self.tactics_dir is not None and self.tactics_dir.is_dir():
             t_meta_path = self.tactics_dir / "metadata.json"
             if not t_meta_path.exists():
                 t_meta_path = self.tactics_dir / "meta.json"
@@ -1386,7 +1430,13 @@ class GpuResidentDataLoader:
             )
 
             if targets_m is not None:
-                t_chunk = torch.from_numpy(np.array(targets_m[start:end], dtype=np.float32))
+                t_np = np.array(targets_m[start:end], dtype=np.float32)
+                if outcomes_m is not None:
+                    out_chunk = np.asarray(outcomes_m[start:end], dtype=np.uint8)
+                    unavail_mask = out_chunk == OUTCOME_UNAVAILABLE
+                    if unavail_mask.any():
+                        t_np[unavail_mask] = 0.0
+                t_chunk = torch.from_numpy(t_np)
             else:
                 out_chunk = np.array(outcomes_m[start:end], dtype=np.uint8)
                 # Single mapping source of truth (3-class master vs 5-class

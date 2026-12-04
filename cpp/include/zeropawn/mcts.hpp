@@ -70,6 +70,14 @@ public:
     // Clear the NN evaluation cache and reset retained tree.
     void clear();
     void set_seed(uint64_t seed);
+    // Serial (batch_size == 1) and internal-batched (batch_size > 1) search are
+    // NOT required to agree move-for-move or node-for-node (ZC-199). The batched
+    // path applies virtual losses to pending leaves and deduplicates
+    // transpositions inside a batch, so at equal simulation budget it explores a
+    // different (equal or larger) set of nodes and yields a different visit
+    // distribution. Both budgets are exact and both distributions are valid
+    // policy targets; code must not treat the difference as a bug or compare the
+    // two paths by node count.
     SearchResult search(
         const Game& root_state,
         int num_simulations,
@@ -110,6 +118,36 @@ public:
     static void reset_node_alloc_stats();
     int total_active_virtual_losses() const;
 
+    // Diagnostics used by the native tests.
+    // Priors of the retained root's child for `action`; empty when the child is
+    // not expanded (or no root is retained).
+    std::vector<float> debug_child_priors(int action) const;
+    // Priors of the retained root itself; empty when no root is retained.
+    std::vector<float> debug_root_priors() const;
+    // Priors of every non-terminal retained node with >= 2 legal actions.
+    std::vector<std::vector<float>> debug_all_priors() const;
+    // Number of rollouts in search_batched() that descended through a node whose
+    // NN evaluation was still pending in the current batch. Must stay 0: such a
+    // node has only uniform placeholder priors, so descending through it wastes
+    // simulations and builds a tree from unscored policy (ZC-054).
+    int debug_unscored_descents() const { return unscored_descents_; }
+    // Number of candidates that hit the NN cache during gather (ZC-053 path).
+    int debug_gather_cache_hits() const { return gather_cache_hits_; }
+    // Number of intra-batch transpositions deduplicated (ZC-054 path).
+    int debug_batch_duplicates() const { return batch_duplicates_; }
+    // Gather-time cache hits whose entry was evicted again before the child was
+    // constructed -- the exact window ZC-053 fixes.
+    int debug_gather_hits_evicted() const { return gather_hits_evicted_; }
+    // Drop every cached evaluation (diagnostic).
+    void debug_evict_all_cached_evals();
+    // When enabled, every cache hit gathered in a batch has its entry dropped
+    // after the gather and before any child is constructed -- the exact window
+    // ZC-053 is about. A state that hit the cache during a gather cannot also be
+    // a leaf of that gather (later candidates reaching it hit as well), so the
+    // batch's own inserts cannot re-populate the dropped key: the window is
+    // exercised deterministically instead of left to LRU luck.
+    void debug_set_evict_gathered_hits(bool enabled) { debug_evict_gathered_hits_ = enabled; }
+
 private:
     struct Node {
         uint64_t state_hash = 0;
@@ -122,6 +160,8 @@ private:
         bool is_terminal = false;
         float terminal_val = 0.0f;
         float eval_val = 0.0f;
+        // False until an NN evaluation has supplied this node's policy/value.
+        bool scored = false;
 
         static inline std::atomic<int64_t> alloc_count{0};
         static inline std::atomic<int64_t> free_count{0};
@@ -146,6 +186,15 @@ private:
     std::unique_ptr<Node> root_;
     int last_retained_visits_ = 0;
     bool is_searching_ = false;
+    // Count of rollouts that descended through an unscored pending node (ZC-054).
+    int unscored_descents_ = 0;
+    int gather_cache_hits_ = 0;
+    int batch_duplicates_ = 0;
+    int gather_hits_evicted_ = 0;
+    bool debug_evict_gathered_hits_ = false;
+
+    // Remove one cached evaluation and its LRU list node.
+    void evict_cached_key(uint64_t h);
 
     static void safe_delete_tree(std::unique_ptr<Node>& root);
     static size_t count_nodes(const Node* node);

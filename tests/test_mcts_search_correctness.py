@@ -781,7 +781,7 @@ def test_s8_puct_cpuct_zero_first_action_tie_break():
 
 
 def test_s8_puct_root_fpu_base_zero_spreading():
-    """Root FPU base is fixed 0.0 (independent of root eval). With constant +0.9
+    """Root FPU uses parent_q = root.eval_val (not fixed 0.0). With constant +0.9
     evaluations, root children are explored broadly rather than repeatedly visiting
     the first child."""
     g = zeropawn_cpp.ChessGame()
@@ -795,7 +795,41 @@ def test_s8_puct_root_fpu_base_zero_spreading():
     res = m.search(g, 10, high_eval)
     raw = np.array(res.action_visits) * 10.0
     explored_children = int((raw > 0).sum())
-    assert explored_children == 10, "Root FPU base-0 must explore all 10 distinct children"
+    assert explored_children == 10, "Root FPU must explore all 10 distinct children"
+
+
+def test_s8_puct_root_fpu_base_discriminates_root_eval():
+    """ZC-169: Root FPU base equals root.eval_val - fpu, not 0.0 - fpu.
+    When child 0 scores 0.0 (worse than +0.7 root_fpu when root_eval=+0.9,
+    better than -1.1 root_fpu when root_eval=-0.9), root_eval flips whether
+    MCTS keeps revisiting child 0 or spreads to unvisited children."""
+    g = zeropawn_cpp.ChessGame()
+    cfg = _make_cfg(c_puct=0.2, fpu=0.2, noise=False)
+    num_act = g.num_actions()
+    legal = g.legal_actions()
+    priors = [0.0] * num_act
+    for a in legal:
+        priors[a] = 1.0 / len(legal)
+
+    def run_with_root_eval(root_val: float) -> float:
+        m = zeropawn_cpp.MCTS(cfg)
+        calls = 0
+
+        def eval_fn(game):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return priors, root_val
+            # Child evaluates to 0.0 from child's perspective (so Q = 0.0 for root).
+            return priors, 0.0
+
+        res = m.search(g, 6, eval_fn)
+        return float(max(res.action_visits))
+
+    # When root_eval=+0.9, root_fpu=+0.7 > Q(child0)=0.0 -> spreads (max_frac < 0.5).
+    # When root_eval=-0.9, root_fpu=-1.1 < Q(child0)=0.0 -> concentrates (max_frac >= 0.5).
+    assert run_with_root_eval(+0.9) < 0.5
+    assert run_with_root_eval(-0.9) >= 0.5
 
 
 def test_s8_virtual_loss_and_alloc_free_hygiene():
@@ -814,9 +848,7 @@ def test_s8_virtual_loss_and_alloc_free_hygiene():
             raise RuntimeError("Injected mid-search failure")
         return [1.0 / g.num_actions()] * g.num_actions(), 0.0
 
-    try:
+    with pytest.raises(RuntimeError, match="Injected mid-search failure"):
         m.search(g, 30, failing_after_3_eval)
-    except Exception:
-        pass
 
     assert m.total_active_virtual_losses() == 0, "Virtual losses must be fully unwound"

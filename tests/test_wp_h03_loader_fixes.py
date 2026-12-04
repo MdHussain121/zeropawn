@@ -168,7 +168,7 @@ def test_zc059_checkmate_puzzle_retains_outcome(tmp_path: Path):
 
     s1 = ds[1]
     assert s1["is_tactical"].item() is True
-    assert s1["outcome"].item() == -1, "Unavailable outcome must be -1"
+    assert s1["outcome"].item() == 255, "Unavailable outcome must be OUTCOME_UNAVAILABLE (255)"
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +299,9 @@ def test_zc062_opening_dataset_masks_deep_plies(tmp_path: Path):
                 assert torch.allclose(vt, torch.zeros(3)), (
                     f"Sample at ply {ply} must have masked [0,0,0] value target"
                 )
-                assert outcome == -1, f"Sample at ply {ply} must have outcome -1 (masked)"
+                # OUTCOME_UNAVAILABLE (255) is the canonical masked sentinel;
+                # mapping it to -1 broke remap_syzygy_outcomes (ZC-167).
+                assert outcome == 255, f"Sample at ply {ply} must have outcome 255 (masked)"
             else:
                 assert torch.isclose(vt.sum(), torch.tensor(1.0)), (
                     f"Sample at ply {ply} must have valid prior"

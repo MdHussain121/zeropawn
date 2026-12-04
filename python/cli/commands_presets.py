@@ -182,7 +182,10 @@ def run_preset_exec(args: argparse.Namespace) -> int:
             cli_args=sub_args,
             preset_dict=p,
             config_path=getattr(sub_args, "config", None),
-            raw_argv=cmd_tokens,
+            # Only user-supplied overrides are Tier 1. Passing the preset's own
+            # expanded tokens as raw_argv promoted preset values above
+            # ZEROPAWN_* environment variables (ZC-029).
+            raw_argv=list(getattr(args, "extra_args", None) or []),
         )
         setattr(sub_args, "_resolved_config", resolved)
         propagate_resolved_to_args(resolved, sub_args, parser=parser)

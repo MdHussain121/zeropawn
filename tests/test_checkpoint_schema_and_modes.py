@@ -86,6 +86,23 @@ def test_current_format_requires_all_fields(tmp_path):
         validate_checkpoint_schema(incomplete, path=p, expected_family="rl")
 
 
+def test_zc104_current_format_rejects_null_or_empty_metadata(tmp_path):
+    """ZC-104: presence alone does not make provenance/step/dims valid."""
+    p = tmp_path / "invalid_meta.pt"
+    for overrides, match in (
+        ({"provenance": None}, "provenance must be a non-empty mapping"),
+        ({"provenance": {}}, "provenance must be a non-empty mapping"),
+        ({"step": None}, "step must be a non-negative integer"),
+        ({"step": -1}, "step must be a non-negative integer"),
+        ({"num_blocks": 0}, "num_blocks must be a positive integer"),
+        ({"num_filters": None}, "num_filters must be a positive integer"),
+    ):
+        with pytest.raises(CheckpointSchemaError, match=match):
+            validate_checkpoint_schema(
+                _rl_payload(**overrides), path=p, expected_family="rl"
+            )
+
+
 def test_newer_format_is_rejected_not_reinterpreted(tmp_path):
     future = _rl_payload(checkpoint_format=CURRENT_RL_FORMAT + 1)
     with pytest.raises(CheckpointSchemaError, match="supports at most"):
@@ -200,7 +217,13 @@ def test_pickled_object_payload_is_refused_without_execution(tmp_path):
 def test_copied_artifact_does_not_inherit_designation(tmp_path):
     """Registry matching is path-first: a byte-identical copy is not the artifact."""
     real = tmp_path / "real.pt"
-    torch.save({"model": _small_state(), "num_blocks": 12, "num_filters": 128, "step": 1}, real)
+    # Real 12x128 weights: warm-start authentication derives the architecture
+    # from the tensors themselves (ZC-023), so a dummy 2x32 net can no longer
+    # stand in for a project checkpoint.
+    torch.save(
+        {"model": _small_state(12, 128), "num_blocks": 12, "num_filters": 128, "step": 1},
+        real,
+    )
     (tmp_path / "docs").mkdir()
     from python.model.checkpoint_registry import compute_sha256
 

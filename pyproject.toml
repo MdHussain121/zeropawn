@@ -1,5 +1,8 @@
+# pybind11 is a build requirement so a clean/offline `pip install .` can resolve
+# CMake's find_package(pybind11 CONFIG) from the build environment instead of a
+# git clone (ZC-060).
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "pybind11>=2.12"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -69,8 +72,12 @@ py-modules = ["chessrl_cpp"]
 where = ["."]
 include = ["python*", "zeropawn*"]
 
+# ZC-059: the extension itself is installed by build_ext into the package root;
+# shipping python/_native/*.pyd|*.so|*.dylib too put the same binary in the wheel
+# twice (and could ship a stale staged copy). Only the Windows runtime DLLs are
+# package data.
 [tool.setuptools.package-data]
-python = ["_data/*.json", "_native/*.pyd", "_native/*.dll", "_native/*.so", "_native/*.dylib"]
+python = ["_data/*.json", "_native/*.dll"]
 
 [tool.ruff]
 line-length = 100

@@ -428,7 +428,7 @@ def try_parse_kv(text: str) -> Optional[Dict[str, Any]]:
 def compare_transcripts(
     out_d: str,
     out_c: str,
-    rel_tol: float = 0.20,
+    rel_tol: float = 0.02,
     abs_tol: float = 1e-3,
     tolerances: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> List[str]:
@@ -522,7 +522,7 @@ def check_op(op, keep=False):
             if section not in out_d:
                 failures.append(f"{name}: direct output missing required {section!r}")
     if cmd_args is None:
-        print(f"    direct exit={rc_d} (no cmd path; sections checked)")
+        print(f"    [SMOKE-ONLY] direct exit={rc_d} (no cmd parity path; sections checked)")
         return failures
     rc_c, st_c, out_c, err_c = run_capture(["CHESS"] + cmd_args, stdin, timeout)
     if st_c == "TIMEOUT":

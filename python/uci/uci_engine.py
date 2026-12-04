@@ -576,8 +576,11 @@ class UCIEngine:
             self._bestmove_emitted = True
             return "0000"
 
-        # Check opening book first if enabled
-        if self.use_book and self.opening_book is not None:
+        # Check opening book first if enabled. A book hit answers immediately, so
+        # it must not short-circuit `go infinite`, which is explicitly waiting
+        # for `stop` (ZC-174).
+        infinite_search = deadline_ms is None and sims >= 2_000_000_000
+        if self.use_book and self.opening_book is not None and not infinite_search:
             # True game ply (remediation CR-07): the bare position's own ply
             # (startpos -> 0; a FEN at fullmove N -> (N-1)*2 [+1 for black])
             # plus the moves replayed after it. history_len() alone reports 0
@@ -1078,21 +1081,54 @@ class UCIEngine:
 
             args = tokens[1:]
             arg_dict = {}
+            # Parse by explicit UCI `go` keywords, not by "does the value start
+            # with '-'": a negative clock (or a searchmoves list) desynchronized
+            # the old heuristic and silently dropped wtime/btime (ZC-083).
+            value_keywords = {
+                "searchmoves",
+                "wtime",
+                "btime",
+                "winc",
+                "binc",
+                "movestogo",
+                "depth",
+                "nodes",
+                "mate",
+                "movetime",
+            }
             i = 0
             while i < len(args):
-                k = args[i]
-                if k.lower() in ("infinite", "ponder"):
-                    arg_dict[k.lower()] = True
+                k = args[i].lower()
+                if k in ("infinite", "ponder"):
+                    arg_dict[k] = True
                     i += 1
-                elif (
-                    i + 1 < len(args)
-                    and not args[i + 1].startswith("-")
-                ):
+                elif k == "searchmoves":
+                    moves: list[str] = []
+                    i += 1
+                    while i < len(args) and args[i].lower() not in value_keywords | {
+                        "infinite",
+                        "ponder",
+                    }:
+                        moves.append(args[i])
+                        i += 1
+                    arg_dict["searchmoves"] = moves
+                elif k in value_keywords and i + 1 < len(args):
                     arg_dict[k] = args[i + 1]
                     i += 2
                 else:
                     arg_dict[k] = True
                     i += 1
+
+            sims, deadline_ms, infinite = self.allocate_time(arg_dict, side)
+            # Wait for any in-flight search BEFORE mutating the ponder flags:
+            # clearing _is_pondering first made a still-running ponder search
+            # believe a ponderhit arrived (ZC-215).
+            if not self._wait_for_running_search():
+                logger.error(
+                    "Refusing 'go': previous search has not finished; its bestmove "
+                    "will be emitted when it completes"
+                )
+                return True
 
             if arg_dict.get("ponder"):
                 self._is_pondering = True
@@ -1100,14 +1136,6 @@ class UCIEngine:
             else:
                 self._is_pondering = False
                 self._ponder_event.set()
-
-            sims, deadline_ms, infinite = self.allocate_time(arg_dict, side)
-            if not self._wait_for_running_search():
-                logger.error(
-                    "Refusing 'go': previous search has not finished; its bestmove "
-                    "will be emitted when it completes"
-                )
-                return True
             # Readiness contract: a designated model must be initialized before
             # a search runs (this also gives a GUI that skips isready one
             # bounded recovery attempt). A failed initialization must never
@@ -1119,7 +1147,11 @@ class UCIEngine:
                 reason = self._init_error or "initialization incomplete"
                 logger.error("Refusing 'go': engine not initialized (%s)", reason)
                 self._write_stdout(f"info string engine not initialized: {reason}\n")
-                self._wait_for_ponder()
+                # Fail closed immediately. Waiting for a ponderhit here blocked
+                # the single-threaded stdio loop forever because no search was
+                # running to ever produce one (ZC-007).
+                self._is_pondering = False
+                self._ponder_event.set()
                 self._write_stdout("bestmove 0000\n")
                 return True
             self._start_search(sims, deadline_ms)

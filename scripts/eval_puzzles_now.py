@@ -30,6 +30,7 @@ from python.common.progress import (
 from python.model.chess_net import ChessNet
 from python.eval.puzzles import PuzzleEvaluator, load_puzzles
 from python.eval.baselines import get_baseline_for_model, set_baseline_for_model
+from python.data.eval_certification import verify_eval_certification
 
 
 def main() -> None:
@@ -86,6 +87,16 @@ def main() -> None:
         "--update-baseline",
         action="store_true",
         help="Update the baseline for this model in puzzle_baselines.json with this result.",
+    )
+    parser.add_argument(
+        "--allow-uncertified",
+        action="store_true",
+        default=False,
+        help=(
+            "Evaluate an uncertified/edited puzzle file. Without this flag a puzzle set "
+            "whose certification manifest is missing or stale is refused, so a headline "
+            "number cannot be produced from data that was edited after certification."
+        ),
     )
     args = parser.parse_args()
 
@@ -199,6 +210,28 @@ def main() -> None:
         format_kv_line([("net", f"{num_blocks}x{num_filters} (M)"), ("step", f"{step} (M)")])
     )
 
+    certified, cert_reasons, _manifest = verify_eval_certification(args.puzzles)
+    # The script's own default is the overlapping Lichess export (ZC-062); any
+    # set carrying a stale manifest is equally headline-bearing. Arbitrary
+    # explicit paths without a manifest are reported, not silently promoted.
+    manifest_present = Path(str(args.puzzles) + ".certified.json").is_file()
+    is_headline_set = Path(args.puzzles).name == "lichess_puzzles_1000_1200_1600.csv"
+    if not certified:
+        if not args.allow_uncertified and (manifest_present or is_headline_set):
+            _fail(
+                "puzzle set is not certified",
+                "; ".join(cert_reasons) or "certification manifest is invalid",
+                "re-certify the eval set, or pass --allow-uncertified to produce a "
+                "non-headline number (ZC-062)",
+            )
+        emit_report(
+            event_line(
+                "WARNING",
+                "evaluating an UNCERTIFIED puzzle set (not a headline result): "
+                + "; ".join(cert_reasons),
+            )
+        )
+
     puzzles = load_puzzles(args.puzzles)
     emit_report(format_kv_line([("puzzles", f"{len(puzzles)} (M)"), ("file", args.puzzles)]))
 
@@ -249,7 +282,8 @@ def main() -> None:
             diff_mcts = mcts_rate - model_baseline
             dir_mcts = "+" if diff_mcts >= 0 else ""
             vs_mcts_str = (
-                f"; vs_baseline {dir_mcts}{diff_mcts:.2f}% (D, baseline {model_baseline:.2f}%)"
+                f"; vs_policy_baseline {dir_mcts}{diff_mcts:.2f}% "
+                f"(D, policy_baseline {model_baseline:.2f}%)"
             )
         else:
             vs_mcts_str = "; vs_baseline N/A (no baseline recorded)"

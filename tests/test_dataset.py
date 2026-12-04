@@ -92,14 +92,10 @@ def test_build_binary_dataset_and_loader(tmp_path):
     stream = io.StringIO(SAMPLE_GAMES_PGN)
 
     train_count, val_count, removed = build_binary_dataset(stream, out_dir)
-    assert train_count > 0 or val_count > 0
+    assert train_count > 0
 
-    # Loader half — explicit skip instead of a silent conditional pass when the
-    # deterministic hash split put every sample game into the val split
-    # (audit 2026-11-28 W8 conditional-pass list).
     train_dir = out_dir / "train"
-    if not (train_dir / "metadata.json").exists() or train_count == 0:
-        pytest.skip("all sample games hashed into the val split; no train split produced")
+    assert (train_dir / "metadata.json").exists()
     ds = BinaryChessDataset(train_dir)
     assert len(ds) == train_count
     sample = ds[0]

@@ -19,6 +19,7 @@ Canonical Representation:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -168,13 +169,20 @@ class OpeningCorpus:
             pos.moves[uci] = MoveEvidence(uci=uci, san=san)
 
         ev = pos.moves[uci]
-        ev.frequency += max(1, count)  # Accumulate frequency by sum (ZC-276)
         ev.sources.add(source)
+        if game_id and game_id in ev.distinct_game_ids:
+            # The same game/move reaching the corpus twice must not inflate the
+            # frequency or mint another distinct game (ZC-018).
+            self.records_accepted += 1
+            return True
+        ev.frequency += max(1, count)  # Accumulate frequency by sum (ZC-276)
         if game_id:
             ev.distinct_game_ids.add(game_id)
         else:
-            # Fallback game id per occurrence if not supplied
-            ev.distinct_game_ids.add(f"{source}_{pos.canonical_key}_{ev.frequency}")
+            # Fallback game id per accepted occurrence, not per frequency unit.
+            ev.distinct_game_ids.add(
+                f"{source}_{pos.canonical_key}_{len(ev.distinct_game_ids)}"
+            )
 
         self.records_accepted += 1
         return True
@@ -323,10 +331,11 @@ class OpeningCorpus:
 
                 game_id = game.headers.get("Site", "")
                 if not game_id or not game_id.startswith("http"):
-                    w = game.headers.get("White", "W")
-                    b = game.headers.get("Black", "B")
-                    d = game.headers.get("Date", "D")
-                    game_id = f"{d}_{w}_{b}_{games_ingested}"
+                    # A non-URL Site (commonly "?") plus the ingest counter made
+                    # every duplicate PGN a new game, inflating frequencies
+                    # (ZC-018). Key the game by its own moves instead.
+                    movetext = " ".join(node.move.uci() for node in game.mainline())
+                    game_id = "pgn_" + hashlib.sha256(movetext.encode("utf-8")).hexdigest()[:16]
 
                 eco = game.headers.get("ECO")
                 name = game.headers.get("Opening")

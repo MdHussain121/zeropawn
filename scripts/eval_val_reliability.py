@@ -13,6 +13,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from python.constants import BOARD_SIZE, NUM_PLANES
 from python.model.chess_net import ChessNet
 
 
@@ -44,11 +45,12 @@ def evaluate_val_set(
 
     total_avail = meta["num_samples"]
     num_samples = min(total_avail, max_samples) if max_samples else total_avail
+    planes_shape = tuple(meta.get("planes_shape", (NUM_PLANES, BOARD_SIZE, BOARD_SIZE)))
     print(f"Loaded validation set: {num_samples} samples from {val_path}")
 
     # Memory map planes and outcomes
     planes_mm = np.memmap(
-        val_path / "planes.bin", dtype=np.float32, mode="r", shape=(num_samples, 19, 8, 8)
+        val_path / "planes.bin", dtype=np.float32, mode="r", shape=(num_samples, *planes_shape)
     )
     outcomes_mm = np.memmap(
         val_path / "outcomes.bin", dtype=np.uint8, mode="r", shape=(num_samples,)
@@ -59,8 +61,15 @@ def evaluate_val_set(
     state_dict = ckpt.get("model", ckpt.get("state_dict", ckpt))
     num_blocks = ckpt.get("num_blocks", 12)
     num_filters = ckpt.get("num_filters", 128)
+    in_channels = ckpt.get("in_channels") if isinstance(ckpt, dict) else None
+    if in_channels is None and isinstance(state_dict, dict) and "stem_conv.weight" in state_dict:
+        in_channels = int(state_dict["stem_conv.weight"].shape[1])
+    if in_channels is None:
+        in_channels = int(planes_shape[0])
 
-    model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).to(device)
+    model = ChessNet(in_channels=in_channels, num_blocks=num_blocks, num_filters=num_filters).to(
+        device
+    )
     model.load_state_dict(state_dict)
     model.eval()
 

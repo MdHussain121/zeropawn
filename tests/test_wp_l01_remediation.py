@@ -18,12 +18,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def test_zc263_uci_uppercase_underpromotion():
     """Verify uppercase underpromotion moves are parsed correctly and not aliased."""
-    try:
-        import python  # noqa: F401 - injects DLL paths on Windows
-        import zeropawn_cpp
-        ChessGame = zeropawn_cpp.ChessGame
-    except ImportError:
-        pytest.skip("zeropawn_cpp native module not compiled/available")
+    import python  # noqa: F401 - injects DLL paths on Windows
+    import zeropawn_cpp
+
+    ChessGame = zeropawn_cpp.ChessGame
 
     # White promotion test
     g = ChessGame()
@@ -73,14 +71,12 @@ def test_zc263_uci_uppercase_underpromotion():
 
 def test_zc264_mcts_root_aggregation():
     """Verify MCTS search() correctly aggregates root visits and values."""
-    try:
-        import python  # noqa: F401
-        import zeropawn_cpp
-        ChessGame = zeropawn_cpp.ChessGame
-        MCTS = zeropawn_cpp.MCTS
-        MCTSConfig = zeropawn_cpp.MCTSConfig
-    except ImportError:
-        pytest.skip("zeropawn_cpp native module not compiled/available")
+    import python  # noqa: F401
+    import zeropawn_cpp
+
+    ChessGame = zeropawn_cpp.ChessGame
+    MCTS = zeropawn_cpp.MCTS
+    MCTSConfig = zeropawn_cpp.MCTSConfig
 
     cfg = MCTSConfig()
     cfg.batch_size = 1

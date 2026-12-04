@@ -163,6 +163,25 @@ def test_future_schema_version_is_rejected(tmp_path):
         ReplayBuffer(buffer_dir=tmp_path / "b", capacity=8)
 
 
+def test_uncommitted_shard_flush_is_rejected(tmp_path):
+    """ZC-019: a flush that died before its commit marker must not load.
+
+    Mid-flush the buffer publishes commit_state="pending" and only commits after
+    every shard is durable. A crash in that window leaves torn planes/visits on
+    disk, so load must fail closed instead of validating them as good.
+    """
+    buf = ReplayBuffer(buffer_dir=tmp_path / "b", capacity=8, create_new=True)
+    buf.add_positions([_pos(1)])
+    buf.close()
+    meta_path = tmp_path / "b" / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta.get("commit_state") == "committed", "a finished flush must commit"
+    meta["commit_state"] = "pending"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(BufferIntegrityError):
+        ReplayBuffer(buffer_dir=tmp_path / "b", capacity=8)
+
+
 def test_oversized_and_truncated_shards_are_rejected(tmp_path):
     buf = ReplayBuffer(buffer_dir=tmp_path / "b", capacity=8, create_new=True)
     buf.add_positions([_pos(1)])

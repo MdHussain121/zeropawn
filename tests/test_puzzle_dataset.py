@@ -114,15 +114,39 @@ def test_build_puzzle_dataset(dummy_puzzle_csv: Path, tmp_path: Path):
     assert sample["value_target"].shape == (3,)
 
 
+def test_zc118_build_record_carries_per_split_output_hashes(
+    dummy_puzzle_csv: Path, tmp_path: Path
+) -> None:
+    """ZC-118: the puzzle builder's build_record.json must hash the shards it
+    wrote instead of emitting an empty ``outputs`` map."""
+    from python.data.dataset_contract import sha256_file
+
+    out_dir = tmp_path / "zc118_out"
+    build_puzzle_dataset(
+        csv_path=dummy_puzzle_csv, output_dir=out_dir, min_rating=1500, val_ratio=0.5
+    )
+
+    record = json.loads((out_dir / "build_record.json").read_text(encoding="utf-8"))
+    outputs = record["outputs"]
+    assert outputs["train"], "train split has no recorded output hashes (ZC-118)"
+    assert outputs["val"], "val split has no recorded output hashes (ZC-118)"
+    for split in ("train", "val"):
+        assert "planes.bin" in outputs[split]
+        assert "metadata.json" in outputs[split]
+        actual = sha256_file(out_dir / split / "planes.bin")
+        assert outputs[split]["planes.bin"] == actual
+
+
 def _certify_for_gate(root: Path) -> None:
     """Certify a builder-produced dataset the way production does (audit S2-03.1):
     exhaustive validate_split per split + a validation receipt at the dataset
     root, so the P2-8 fail-closed consumption gate inside train_opening_policy
-    certifies the bytes. ``check_build_record=False`` because the puzzle
-    builder's BuildRecord carries no per-split output hashes (provenance
-    agreement is exercised on the real rebuilt dataset); the full plane scan
-    is required because a bounded scan reports BOUNDED => overall='incomplete'
-    (P2-5), which is not certifiable."""
+    certifies the bytes. ``check_build_record=False`` here: the builder records
+    dataset-root output hashes (ZC-118) while ``_check_build_record`` resolves
+    the record next to the split directory, so provenance agreement is covered
+    by the dedicated builder test instead. The full plane scan is required
+    because a bounded scan reports BOUNDED => overall='incomplete' (P2-5),
+    which is not certifiable."""
     from python.data.dataset_validation import validate_split, write_receipt
 
     reports = {}

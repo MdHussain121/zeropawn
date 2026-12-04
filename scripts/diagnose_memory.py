@@ -74,9 +74,6 @@ from python.common.progress import (
     summary_block,
 )
 
-# Single logging setup: rotating file for everything, WARNING+ on stderr.
-# (No logging.basicConfig: one setup path, no duplicate lines.)
-setup_logging(log_dir="logs", log_filename="diagnose_memory.log")
 logger = logging.getLogger("memory_diag")
 
 
@@ -137,7 +134,7 @@ def run_memory_diagnostic(
         min_batch_size=min(48, concurrency * 2),
         max_batch_size=128,
         max_wait_ms=1.5,
-        use_bfloat16=True,
+        use_bfloat16=(device.type == "cuda"),
     )
     client = DirectInferenceClient(server)
 
@@ -315,6 +312,11 @@ def run_memory_diagnostic(
                 next_sample += sample_interval_sec
     finally:
         worker.stop()
+        if hasattr(server, "close"):
+            try:
+                server.close()
+            except Exception:
+                pass
         try:
             buffer.close()
         except Exception:

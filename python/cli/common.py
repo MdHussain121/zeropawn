@@ -200,7 +200,10 @@ def setup_environment() -> None:
                 os.environ["PATH"] = f"{candidate};{os.environ.get('PATH', '')}"
             break
 
-    setup_logging()
+    # Logging is configured explicitly by the CLI entry point, not on import:
+    # importing this module (e.g. for `--version` or a library use) must not
+    # create a rotating log file directory next to the package, which in an
+    # installed wheel is site-packages (ZC-147).
 
 
 def setup_logging(
@@ -530,6 +533,12 @@ def get_available_checkpoints() -> list[dict[str, Any]]:
                 key = str(f)
             if key in seen or not f.is_file():
                 continue
+            # Never advertise a quarantined/disqualified artifact as selectable (ZC-010).
+            from python.common.quarantine import is_checkpoint_disqualified
+
+            if is_checkpoint_disqualified(f, repo_root=REPO_ROOT):
+                logger.warning("Skipping quarantined checkpoint %s", f)
+                continue
             seen.add(key)
             stat = f.stat()
             size_mb = stat.st_size / (1024 * 1024)
@@ -623,6 +632,15 @@ def load_engine_model(
     path = safe_resolve(checkpoint_path)
     if not path.is_file():
         raise FileNotFoundError(f"Model checkpoint not found at: {path}")
+
+    # Refuse to serve a quarantined/disqualified artifact (ZC-010).
+    from python.common.quarantine import is_checkpoint_disqualified
+
+    if is_checkpoint_disqualified(path, repo_root=REPO_ROOT):
+        raise ValueError(
+            f"Refusing to load quarantined/disqualified checkpoint '{path}'. "
+            "See the quarantine ledger for the remediation recipe."
+        )
 
     try:
         ckpt = torch.load(path, map_location="cpu", weights_only=True)

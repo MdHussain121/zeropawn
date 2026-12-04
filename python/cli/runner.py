@@ -87,11 +87,6 @@ def _stream_reader(
             stream.close()
         except Exception:
             pass
-        if log_fp:
-            try:
-                log_fp.close()
-            except Exception:
-                pass
 
 
 def terminate_process_tree(proc: subprocess.Popen, timeout: float = 3.0) -> None:

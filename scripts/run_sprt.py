@@ -53,7 +53,7 @@ sys.path.insert(0, str(ROOT))
 import python  # noqa: F401
 import zeropawn_cpp
 from python.cli.common import REPO_ROOT, get_default_checkpoint_path
-from python.eval.sprt import compute_sprt_llr
+from python.eval.sprt import compute_sprt_llr, compute_sprt_llr_pentanomial
 from python.model.chess_net import ChessNet
 
 DEFAULT_OPENINGS_PATH = (REPO_ROOT / "data" / "openings" / "eval_openings_50.epd").resolve()
@@ -114,6 +114,88 @@ def sprt_tally(games: list) -> dict:
     return counts
 
 
+def sprt_paired_games(games: list) -> tuple[list, list[float]]:
+    """Split completed games into color-reversed opening pairs for the pentanomial test.
+
+    The harness submits games in pairs (same opening, colors reversed), so
+    consecutive records form the independent unit the pentanomial GSPRT needs
+    (ZC-078). A pair is used only when BOTH games are scorable: a capped or
+    uncounted game makes the pair's score incomplete, and the audit requires
+    excluding such pairs from primary scoring rather than imputing them.
+
+    Returns ``(paired_games, pair_scores)`` where each pair score is the mean of
+    the two candidate game scores (1.0 win, 0.5 draw, 0.0 loss).
+    """
+    paired_games: list = []
+    pair_scores: list[float] = []
+    for start in range(0, len(games) - 1, 2):
+        pair = games[start : start + 2]
+        classes = [classify_game_record(g) for g in pair]
+        if any(c in ("capped", "uncounted") for c in classes):
+            continue
+        values = []
+        for cls in classes:
+            # classify_game_record returns singular class names.
+            if cls in ("decisive_win", "forfeit_win"):
+                values.append(1.0)
+            elif cls in ("decisive_loss", "forfeit_loss"):
+                values.append(0.0)
+            else:
+                values.append(0.5)
+        paired_games.extend(pair)
+        pair_scores.append(sum(values) / 2.0)
+    return paired_games, pair_scores
+
+
+def primary_sprt(
+    games: list,
+    elo0: float,
+    elo1: float,
+    variance: str,
+    alpha: float = 0.05,
+    beta: float = 0.05,
+) -> dict:
+    """Primary SPRT: pentanomial on opening pairs, trinomial only as a fallback.
+
+    The pentanomial test is the primary decision when at least one complete
+    color-reversed pair exists. With fewer than two scorable games (e.g. a
+    resumed state mid-pair) there is no pair, so the trinomial test is used and
+    the returned dict records ``test="trinomial"`` explicitly (ZC-078).
+    """
+    paired_games, pair_scores = sprt_paired_games(games)
+    if pair_scores:
+        # Displayed score/Elo/n use EVERY scorable game (the existing summary
+        # contract); only the LLR/decision is pair-based. A pair containing a
+        # capped/uncounted game still contributes its scorable game to the
+        # tally but not to the LLR, which is recorded via ``pairs``.
+        counts = sprt_tally(games)
+        return compute_sprt_llr_pentanomial(
+            pair_scores,
+            elo0=elo0,
+            elo1=elo1,
+            alpha=alpha,
+            beta=beta,
+            variance=variance,
+            wins=counts["wins"],
+            draws=counts["draws"],
+            losses=counts["losses"],
+        )
+    counts = sprt_tally(games)
+    result = compute_sprt_llr(
+        counts["wins"],
+        counts["draws"],
+        counts["losses"],
+        elo0=elo0,
+        elo1=elo1,
+        alpha=alpha,
+        beta=beta,
+        variance=variance,
+    )
+    result["test"] = "trinomial"
+    result["pairs"] = 0
+    return result
+
+
 def capped_sensitivity(
     games: list,
     elo0: float = 0.0,
@@ -121,6 +203,7 @@ def capped_sensitivity(
     alpha: float = 0.05,
     beta: float = 0.05,
     variance: str = "empirical",
+    primary_result: Optional[dict] = None,
 ) -> dict:
     """Sensitivity of the SPRT decision to the capped-game scoring policy (S5-05).
 
@@ -138,8 +221,16 @@ def capped_sensitivity(
     losses = counts["losses"]
     capped = counts["capped_games"]
 
-    primary = compute_sprt_llr(
-        wins, draws, losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta, variance=variance
+    # The "primary" entry must be the actual primary decision, which is now
+    # pentanomial over opening pairs. The counterfactual policies below fold
+    # capped games into the tally (destroying pair structure), so they stay
+    # trinomial and are reported alongside only.
+    primary = (
+        primary_result
+        if primary_result is not None
+        else compute_sprt_llr(
+            wins, draws, losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta, variance=variance
+        )
     )
     as_draw = compute_sprt_llr(
         wins, draws + capped, losses, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta, variance=variance
@@ -561,9 +652,7 @@ class SprtMatchRunner:
 
         counts = _tally()
         cand_wins, cand_draws, cand_losses = counts["wins"], counts["draws"], counts["losses"]
-        sprt = compute_sprt_llr(
-            cand_wins, cand_draws, cand_losses, elo0=elo0, elo1=elo1, variance=variance_mode
-        )
+        sprt = primary_sprt(games_played, elo0=elo0, elo1=elo1, variance=variance_mode)
 
         if len(games_played) >= max_games or sprt["decision"] != "CONTINUE":
             final_status = sprt["decision"] if sprt["decision"] != "CONTINUE" else "INCONCLUSIVE"
@@ -582,9 +671,23 @@ class SprtMatchRunner:
                 "capped_candidate_black": counts["capped_candidate_black"],
                 "uncounted_games": counts["uncounted_games"],
                 "capped_sensitivity": capped_sensitivity(
-                    games_played, elo0=elo0, elo1=elo1, variance=variance_mode
+                    games_played,
+                    elo0=elo0,
+                    elo1=elo1,
+                    variance=variance_mode,
+                    primary_result=sprt,
                 ),
                 "pgn_path": str(pgn_file),
+                # The early-return path omitted the gate keys entirely, so a
+                # consumer reading the resumed result crashed or read stale
+                # values from the previous run (ZC-163).
+                "elo_ci_lower": sprt.get("elo_lo"),
+                "promotion_eligible": bool(
+                    sprt.get("decision") == "ACCEPT_H1" and (sprt.get("elo_lo") or 0.0) > 0.0
+                ),
+                "promoted": bool(
+                    sprt.get("decision") == "ACCEPT_H1" and (sprt.get("elo_lo") or 0.0) > 0.0
+                ),
             }
 
         print(
@@ -675,9 +778,7 @@ class SprtMatchRunner:
 
             counts = _tally()
             cand_wins, cand_draws, cand_losses = counts["wins"], counts["draws"], counts["losses"]
-            sprt = compute_sprt_llr(
-                cand_wins, cand_draws, cand_losses, elo0=elo0, elo1=elo1, variance=variance_mode
-            )
+            sprt = primary_sprt(games_played, elo0=elo0, elo1=elo1, variance=variance_mode)
             elo_str = f"{sprt['elo_diff']:+.1f}" if sprt["elo_diff"] is not None else "N/A"
             lo_str = f"{sprt['elo_lo']:+.1f}" if sprt["elo_lo"] is not None else "N/A"
             hi_str = f"{sprt['elo_hi']:+.1f}" if sprt["elo_hi"] is not None else "N/A"
@@ -773,7 +874,11 @@ class SprtMatchRunner:
             "capped_candidate_black": counts["capped_candidate_black"],
             "uncounted_games": counts["uncounted_games"],
             "capped_sensitivity": capped_sensitivity(
-                games_played, elo0=elo0, elo1=elo1, variance=variance_mode
+                games_played,
+                elo0=elo0,
+                elo1=elo1,
+                variance=variance_mode,
+                primary_result=sprt,
             ),
             # Audit RL-20: adjudication provenance for the SPRT evidence
             # (value-cutoff counts keyed on the recorded reason, matching
@@ -788,7 +893,14 @@ class SprtMatchRunner:
         }
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the SPRT CLI parser.
+
+    ZC-031: ``--max-games`` defaults to 1000 so a +30 Elo promotion gate can
+    actually reach the upper SPRT threshold (a 200-game cap had <0.5% power
+    in a high-draw regime); the default is pinned by
+    ``test_zc031_sprt_default_max_games_supports_target_power``.
+    """
     parser = argparse.ArgumentParser(description="SPRT match runner (screen or promotion test)")
     parser.add_argument(
         "--candidate",
@@ -832,6 +944,11 @@ def main() -> int:
         default=False,
         help="Enable root-value ±0.92 adjudication (default False, matching MatchRunner)",
     )
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     try:

@@ -27,6 +27,7 @@ import torch
 
 from python.cli.common import REPO_ROOT
 from python.eval.stats import delta_method_elo_ci
+from tests._env_requirements import require_opening_suite
 from python.model.chess_net import ChessNet
 from python.train.learn_from_mistakes import (
     MistakeLearner,
@@ -115,6 +116,7 @@ def test_zc213_load_puzzle_items_skips_illegal_moves(tmp_path: Path):
 
 def test_zc215_match_runner_opponent_book_lookup_configuration():
     """ZC-215: MatchRunner configures opponent book lookup and applies rules fairly."""
+    require_opening_suite()
     from python.eval.match_runner import MatchRunner
 
     model = ChessNet(num_blocks=2, num_filters=32)
@@ -140,6 +142,7 @@ def test_zc215_match_runner_opponent_book_lookup_configuration():
 
 def test_zc215_match_runner_plays_opponent_book_move():
     """ZC-215: When opening_book returns a move on opponent's turn, it is played without calling stockfish."""
+    require_opening_suite()
     from python.eval.match_runner import MatchRunner
 
     model = ChessNet(num_blocks=2, num_filters=32)

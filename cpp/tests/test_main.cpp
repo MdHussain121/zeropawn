@@ -3,6 +3,8 @@
 #include <vector>
 #include <cstdlib>
 #include <numeric>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include "zeropawn/stub.h"
 #include "zeropawn/chess_game.hpp"
@@ -590,6 +592,458 @@ void test_mcts_batching() {
 
     std::cout << "[PASS] test_mcts_batching\n";
 }
+// A tiny deterministic game used to inject an exception from apply_action in
+// the middle of batched leaf gathering (ZC-140). It is a chain of MAX_DEPTH
+// states, one legal action each, and throws on a chosen global apply count.
+class ThrowingGame : public zeropawn::Game {
+public:
+    static constexpr int MAX_DEPTH = 6;
+
+    explicit ThrowingGame(int depth = 0, int throw_at = -1,
+                          std::shared_ptr<int> calls = nullptr)
+        : depth_(depth), throw_at_(throw_at),
+          calls_(calls ? calls : std::make_shared<int>(0)) {}
+
+    std::unique_ptr<zeropawn::Game> clone() const override {
+        return std::make_unique<ThrowingGame>(depth_, throw_at_, calls_);
+    }
+    std::vector<int> legal_actions() const override {
+        if (is_terminal()) return {};
+        return {0};
+    }
+    void apply_action(int) override {
+        if (throw_at_ >= 0 && ++*calls_ == throw_at_) {
+            throw std::runtime_error("injected apply_action failure");
+        }
+        ++depth_;
+    }
+    bool is_terminal() const override { return depth_ >= MAX_DEPTH; }
+    float terminal_value() const override { return 0.0f; }
+    uint64_t get_hash() const override {
+        return 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(depth_ + 1);
+    }
+    int num_planes() const override { return 1; }
+    int state_size() const override { return 1; }
+    int num_actions() const override { return 1; }
+    void encode_state(float* out) const override { out[0] = static_cast<float>(depth_); }
+    std::string action_to_string(int) const override { return "0"; }
+    int string_to_action(const std::string&) const override { return 0; }
+
+private:
+    int depth_;
+    int throw_at_;
+    std::shared_ptr<int> calls_;
+};
+
+
+// Two commuting actions: "play 0" and "play 1". The position is identified by
+// the multiset of plays (order-insensitive hash), so different action orders
+// transposed into one another -- the condition that produces gather-time cache
+// hits on a real board (ZC-053).
+class CommutingGame : public zeropawn::Game {
+public:
+    static constexpr int MAX_PLAYS = 6;
+
+    explicit CommutingGame(int a = 0, int b = 0) : a_(a), b_(b) {}
+
+    std::unique_ptr<zeropawn::Game> clone() const override {
+        return std::make_unique<CommutingGame>(a_, b_);
+    }
+    std::vector<int> legal_actions() const override {
+        if (is_terminal()) return {};
+        return {0, 1};
+    }
+    void apply_action(int action) override {
+        if (action == 0) ++a_; else ++b_;
+    }
+    bool is_terminal() const override { return a_ + b_ >= MAX_PLAYS; }
+    float terminal_value() const override { return 0.0f; }
+    uint64_t get_hash() const override {
+        return 0x100000001B3ULL * static_cast<uint64_t>(a_ + 7 * b_ + 1);
+    }
+    int num_planes() const override { return 1; }
+    int state_size() const override { return 1; }
+    int num_actions() const override { return 2; }
+    void encode_state(float* out) const override {
+        out[0] = static_cast<float>(a_ + 7 * b_);
+    }
+    std::string action_to_string(int action) const override {
+        return action == 0 ? "a" : "b";
+    }
+    int string_to_action(const std::string& s) const override {
+        return s == "a" ? 0 : (s == "b" ? 1 : -1);
+    }
+
+private:
+    int a_ = 0;
+    int b_ = 0;
+};
+
+void test_zc089_config_rejects_nonfinite() {
+    auto expect_raise = [](const char* what, auto mutate) {
+        zeropawn::MCTSConfig cfg;
+        mutate(cfg);
+        bool raised = false;
+        try {
+            zeropawn::MCTS mcts(cfg);
+        } catch (const std::invalid_argument&) {
+            raised = true;
+        }
+        TEST_CHECK(raised, what);
+    };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    expect_raise("NZ89: NaN c_puct must raise", [nan](zeropawn::MCTSConfig& c) { c.c_puct = nan; });
+    expect_raise("NZ89: +Inf c_puct must raise", [inf](zeropawn::MCTSConfig& c) { c.c_puct = inf; });
+    expect_raise("NZ89: NaN dirichlet_alpha must raise",
+                 [nan](zeropawn::MCTSConfig& c) { c.dirichlet_alpha = nan; });
+    expect_raise("NZ89: Inf dirichlet_weight must raise",
+                 [inf](zeropawn::MCTSConfig& c) { c.dirichlet_weight = inf; });
+    expect_raise("NZ89: NaN fpu_reduction must raise",
+                 [nan](zeropawn::MCTSConfig& c) { c.fpu_reduction = nan; });
+    expect_raise("NZ89: dirichlet_weight 1.5 must raise",
+                 [](zeropawn::MCTSConfig& c) { c.dirichlet_weight = 1.5f; });
+
+    zeropawn::MCTSConfig ok;
+    ok.dirichlet_weight = 1.0f;
+    ok.c_puct = 0.0f;
+    zeropawn::MCTS mcts(ok);
+    TEST_CHECK(mcts.get_config().dirichlet_weight == 1.0f, "NZ89: boundary weight 1.0 accepted");
+    std::cout << "[PASS] test_zc089_config_rejects_nonfinite\n";
+}
+
+void test_zc141_history_aliasing_rejected() {
+    using zeropawn::ChessGame;
+    ChessGame a;
+    ChessGame b;
+    const char* seq_a[] = {"g1f3", "g8f6", "f3g1", "f6g8"};
+    const char* seq_b[] = {"b1c3", "b8c6", "c3b1", "c6b8"};
+    for (const char* m : seq_a) TEST_CHECK(a.make_move_uci(m), "NZ141: line A move legal");
+    for (const char* m : seq_b) TEST_CHECK(b.make_move_uci(m), "NZ141: line B move legal");
+
+    TEST_CHECK(a.get_fen() == b.get_fen(), "NZ141: both lines must reach the same FEN");
+    TEST_CHECK(a.get_hash() == b.get_hash(), "NZ141: board hashes are history-free");
+    TEST_CHECK(a.draw_history_key() != b.draw_history_key(),
+               "NZ141: draw-history keys must differ for different move histories");
+    TEST_CHECK(zeropawn::MCTS::cache_key(a) != zeropawn::MCTS::cache_key(b),
+               "NZ141: NN-cache keys must differ for different move histories");
+
+    auto dummy = [](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+        return {std::vector<float>(static_cast<size_t>(g.num_actions()),
+                                   1.0f / static_cast<float>(g.num_actions())),
+                0.0f};
+    };
+    zeropawn::MCTSConfig cfg;
+    cfg.reuse_tree = true;
+    cfg.seed = 7;
+    zeropawn::MCTS mcts(cfg);
+    auto r1 = mcts.search(a, 40, dummy);
+    TEST_CHECK(mcts.has_retained_root(), "NZ141: tree retained after first search");
+    auto r2 = mcts.search(b, 20, dummy);
+    TEST_CHECK(r2.retained_visits == 0,
+               "NZ141: root built for a different move history must not be reused");
+    TEST_CHECK(r1.new_simulations == 40 && r2.new_simulations == 20,
+               "NZ141: budgets stay exact");
+    std::cout << "[PASS] test_zc141_history_aliasing_rejected\n";
+}
+
+void test_zc053_cache_eviction_preserves_priors() {
+    // Every state's NN policy puts 0.9 on its first legal action and spreads the
+    // rest, so a node built from an evaluation always has priors[0] == 0.9. If a
+    // gather-time cache hit is evicted before construction and the construction
+    // re-looks the policy up (the ZC-053 bug), the node falls back to uniform
+    // priors instead.
+    //
+    // Reaching that window by LRU luck alone is not reproducible (an earlier
+    // version of this test never failed with the fix reverted). The debug switch
+    // below drops every gathered hit after the gather and before any child is
+    // built, which is exactly the audited ordering: the dropped keys cannot be
+    // re-inserted by this batch because a state that hit the cache during the
+    // gather is never a leaf of that same gather.
+    zeropawn::MCTSConfig cfg;
+    cfg.batch_size = 16;
+    cfg.reuse_tree = true;
+    cfg.seed = 11;
+    cfg.nn_cache_cap = 8;  // < batch_size: a batch's own inserts can evict hits
+
+    auto skewed = [](const zeropawn::Game& g)
+        -> std::pair<std::vector<float>, float> {
+        std::vector<float> policy(static_cast<size_t>(g.num_actions()), 0.0f);
+        auto legal = g.legal_actions();
+        if (!legal.empty()) {
+            policy[legal[0]] = 0.9f;
+            if (legal.size() > 1) {
+                float rest = 0.1f / static_cast<float>(legal.size() - 1);
+                for (size_t i = 1; i < legal.size(); ++i) policy[legal[i]] = rest;
+            }
+        }
+        return {policy, 0.0f};
+    };
+
+    zeropawn::MCTS mcts(cfg);
+    mcts.debug_set_evict_gathered_hits(true);
+    CommutingGame game;
+
+    auto res = mcts.search(game, 600, skewed);
+    TEST_CHECK(res.new_simulations == 600, "NZ53: exact simulation budget under cache pressure");
+    TEST_CHECK(mcts.debug_gather_cache_hits() > 0,
+               "NZ53: the gather-time cache-hit path must actually be exercised");
+    TEST_CHECK(mcts.debug_gather_hits_evicted() > 0,
+               "NZ53: gathered hits must actually be evicted before construction");
+
+    int checked = 0;
+    for (const auto& priors : mcts.debug_all_priors()) {
+        if (priors.size() < 2) continue;
+        ++checked;
+        TEST_CHECK(std::abs(priors[0] - 0.9f) < 1e-4f,
+                   "NZ53: cached policy must survive intra-batch cache eviction");
+    }
+    TEST_CHECK(checked > 0, "NZ53: at least one expanded node was inspected");
+    std::cout << "[PASS] test_zc053_cache_eviction_preserves_priors (hits="
+              << mcts.debug_gather_cache_hits()
+              << ", evicted-before-construction="
+              << mcts.debug_gather_hits_evicted() << ")" << std::endl;
+}
+
+void test_zc054_no_unscored_descents() {
+    auto uniform = [](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+        return {std::vector<float>(static_cast<size_t>(g.num_actions()),
+                                   1.0f / static_cast<float>(g.num_actions())),
+                0.0f};
+    };
+    // ZC-054 asked for dup_node to join pending_index. Instrumented sweeps show
+    // the duplicate_node branch is unreachable in this checkout: a repeated state
+    // inside a batch either hits the NN cache, or the rollout collides at the
+    // unscored parent first. The registration is kept as a defensive invariant,
+    // and this test pins both facts: the invariant holds (0 unscored descents)
+    // and the branch is indeed never entered (0 duplicates).
+    struct Case { const char* name; int batch; int sims; size_t cap; bool connect4; };
+    const Case cases[] = {
+        {"c4/b8/s30/default (audit repro)", 8, 30, 0, true},
+        {"c4/b8/s300/default", 8, 300, 0, true},
+        {"comm/b16/s400/cap2", 16, 400, 2, false},
+    };
+    for (const auto& c : cases) {
+        zeropawn::MCTSConfig cfg;
+        cfg.batch_size = c.batch;
+        cfg.seed = 42;
+        cfg.nn_cache_cap = c.cap;
+        zeropawn::MCTS mcts(cfg);
+        int budget = c.sims;
+        if (c.connect4) {
+            zeropawn::Connect4 game;
+            auto res = mcts.search(game, budget, uniform);
+            TEST_CHECK(res.new_simulations == budget, "NZ54: exact simulation budget");
+        } else {
+            CommutingGame game;
+            auto res = mcts.search(game, budget, uniform);
+            TEST_CHECK(res.new_simulations == budget, "NZ54: exact simulation budget");
+        }
+        TEST_CHECK(mcts.debug_batch_duplicates() == 0,
+                   "NZ54: duplicate_node branch is not reached in this checkout");
+        TEST_CHECK(mcts.debug_unscored_descents() == 0,
+                   "NZ54: no rollout may descend through an unscored pending node");
+        TEST_CHECK(mcts.total_active_virtual_losses() == 0, "NZ54: no leaked virtual losses");
+        std::cout << "[INFO] ZC-054 " << c.name
+                  << ": duplicates=" << mcts.debug_batch_duplicates()
+                  << " unscored_descents=" << mcts.debug_unscored_descents() << std::endl;
+    }
+    std::cout << "[PASS] test_zc054_no_unscored_descents" << std::endl;
+}
+
+void test_zc140_gather_exception_reverts_virtual_loss() {
+    auto dummy = [](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+        return {std::vector<float>(static_cast<size_t>(g.num_actions()), 1.0f), 0.0f};
+    };
+    // Throw on the 2nd apply_action: mid-gather, before that candidate joins the
+    // batch, which is exactly the path the batch-wide guard could not cover.
+    ThrowingGame game(0, 2);
+    zeropawn::MCTSConfig cfg;
+    cfg.batch_size = 4;
+    cfg.reuse_tree = true;
+    cfg.seed = 5;
+    zeropawn::MCTS mcts(cfg);
+
+    bool caught = false;
+    try {
+        mcts.search(game, 20, dummy);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    TEST_CHECK(caught, "NZ140: injected apply_action failure must propagate");
+    TEST_CHECK(mcts.total_active_virtual_losses() == 0,
+               "NZ140: virtual losses from an aborted candidate must be reverted");
+    std::cout << "[PASS] test_zc140_gather_exception_reverts_virtual_loss\n";
+}
+
+void test_zc199_batched_serial_divergence_documented() {
+    auto dummy = [](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+        return {std::vector<float>(static_cast<size_t>(g.num_actions()),
+                                   1.0f / static_cast<float>(g.num_actions())),
+                0.0f};
+    };
+    zeropawn::ChessGame game;
+    zeropawn::MCTSConfig serial_cfg;
+    serial_cfg.batch_size = 1;
+    serial_cfg.seed = 42;
+    serial_cfg.reuse_tree = true;
+    zeropawn::MCTSConfig batched_cfg;
+    batched_cfg.batch_size = 8;
+    batched_cfg.seed = 42;
+    batched_cfg.reuse_tree = true;
+    zeropawn::MCTS serial_mcts(serial_cfg);
+    zeropawn::MCTS batched_mcts(batched_cfg);
+
+    auto r1 = serial_mcts.search(game, 32, dummy);
+    auto r8 = batched_mcts.search(game, 32, dummy);
+    TEST_CHECK(r1.new_simulations == 32 && r8.new_simulations == 32,
+               "NZ199: both paths spend the exact budget");
+    float sum1 = 0.0f, sum8 = 0.0f;
+    for (float v : r1.action_visits) sum1 += v;
+    for (float v : r8.action_visits) sum8 += v;
+    TEST_CHECK(std::abs(sum1 - 1.0f) < 1e-4f, "NZ199: serial distribution normalized");
+    TEST_CHECK(std::abs(sum8 - 1.0f) < 1e-4f, "NZ199: batched distribution normalized");
+    TEST_CHECK(r1.best_action >= 0 && r8.best_action >= 0, "NZ199: both return a legal move");
+    TEST_CHECK(serial_mcts.live_node_count() > 1 && batched_mcts.live_node_count() > 1,
+               "NZ199: both paths build a tree");
+    // Node counts and visit distributions are allowed to differ (virtual loss +
+    // intra-batch dedup); see the documented contract in mcts.hpp.
+    std::cout << "[PASS] test_zc199_batched_serial_divergence_documented (serial_nodes="
+              << serial_mcts.live_node_count()
+              << ", batched_nodes=" << batched_mcts.live_node_count() << ")\n";
+}
+
+void test_zc042_castling_right_dropped_for_displaced_rook() {
+    // ZC-042: the vendored parser's findRookOnSide fallback binds a castling
+    // right to a rook that is NOT on its home square, so movegen emits e1c1 and
+    // makeMove asserts. ChessGame::set_fen drops any right whose king or rook is
+    // displaced; this test pins that the displaced-rook position has no
+    // castling move while the home-rank control still does.
+    zeropawn::ChessGame displaced("4k3/8/8/8/8/8/8/1R2K3 w Q - 0 1");
+    bool displaced_castles = false;
+    for (const auto& m : displaced.legal_moves_uci()) {
+        if (m == "e1c1" || m == "e1g1") displaced_castles = true;
+    }
+    TEST_CHECK(!displaced_castles,
+               "NZ42: a displaced rook must not grant a castling move");
+
+    zeropawn::ChessGame home("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1");
+    bool home_castles = false;
+    for (const auto& m : home.legal_moves_uci()) {
+        if (m == "e1c1") home_castles = true;
+    }
+    TEST_CHECK(home_castles, "NZ42: control position must still allow e1c1");
+    std::cout << "[PASS] test_zc042_castling_right_dropped_for_displaced_rook\n";
+}
+
+void test_zc043_offboard_uci_rejected() {
+    // ZC-043: off-board coordinates used to wrap around (a9b1 -> negative /
+    // aliased square index). move_to_index must return the -1 sentinel.
+    zeropawn::ChessGame game;
+    TEST_CHECK(zeropawn::move_to_index(game, "a9b1") == -1,
+               "NZ43: rank 9 must be rejected");
+    TEST_CHECK(zeropawn::move_to_index(game, "i1g3") == -1,
+               "NZ43: file i must be rejected");
+    TEST_CHECK(zeropawn::move_to_index(game, "a0a1") == -1,
+               "NZ43: rank 0 must be rejected");
+    TEST_CHECK(zeropawn::move_to_index(game, "e2e4") >= 0,
+               "NZ43: a legal on-board move must still encode");
+    std::cout << "[PASS] test_zc043_offboard_uci_rejected\n";
+}
+
+void test_zc044_dirichlet_reapplied_when_subtree_becomes_root() {
+    // ZC-044: promoting a retained subtree to root with advance_root() must
+    // re-apply Dirichlet noise when self-play noise is enabled -- the reused
+    // root already has priors, so a "only if no priors" guard silently drops
+    // exploration noise from turn 2 onward.
+    auto uniform = [](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+        return {std::vector<float>(static_cast<size_t>(g.num_actions()),
+                                   1.0f / static_cast<float>(g.num_actions())),
+                0.0f};
+    };
+    zeropawn::MCTSConfig cfg;
+    cfg.batch_size = 1;
+    cfg.add_noise = true;
+    cfg.dirichlet_weight = 0.25f;
+    cfg.dirichlet_alpha = 1.0f;
+    cfg.seed = 5;
+    cfg.reuse_tree = true;
+    zeropawn::MCTS mcts(cfg);
+    zeropawn::Connect4 game;
+    auto res = mcts.search(game, 200, uniform);
+    const int my_action = res.best_action;
+    TEST_CHECK(my_action >= 0, "NZ44: search must return a move");
+    auto before = mcts.debug_child_priors(my_action);
+    TEST_CHECK(!before.empty(), "NZ44: the promoted child must be expanded");
+
+    zeropawn::Connect4 after_my = game;
+    after_my.apply_action(my_action);
+    TEST_CHECK(mcts.advance_root(my_action, after_my),
+               "NZ44: advance_root must succeed");
+    auto after = mcts.debug_root_priors();
+    TEST_CHECK(after.size() == before.size(), "NZ44: promoted root keeps its action set");
+    bool differs = false;
+    for (size_t i = 0; i < after.size() && i < before.size(); ++i) {
+        if (std::abs(after[i] - before[i]) > 1e-6f) differs = true;
+    }
+    TEST_CHECK(differs,
+               "NZ44: Dirichlet noise must be re-applied to the promoted root's priors");
+
+    // Control: with noise disabled the promoted priors are carried over unchanged.
+    zeropawn::MCTSConfig quiet_cfg = cfg;
+    quiet_cfg.add_noise = false;
+    quiet_cfg.seed = 5;
+    zeropawn::MCTS quiet(quiet_cfg);
+    zeropawn::Connect4 game2;
+    auto res2 = quiet.search(game2, 200, uniform);
+    const int quiet_action = res2.best_action;
+    auto quiet_before = quiet.debug_child_priors(quiet_action);
+    zeropawn::Connect4 quiet_after_state = game2;
+    quiet_after_state.apply_action(quiet_action);
+    TEST_CHECK(quiet.advance_root(quiet_action, quiet_after_state),
+               "NZ44: control advance_root must succeed");
+    auto quiet_after = quiet.debug_root_priors();
+    bool same = quiet_after.size() == quiet_before.size();
+    for (size_t i = 0; same && i < quiet_after.size(); ++i) {
+        same = std::abs(quiet_after[i] - quiet_before[i]) <= 1e-6f;
+    }
+    TEST_CHECK(same, "NZ44: without noise the priors must be carried over unchanged");
+    std::cout << "[PASS] test_zc044_dirichlet_reapplied_when_subtree_becomes_root\n";
+}
+
+void test_zc045_max_nodes_cap_preserves_result() {
+    // ZC-045: exceeding max_nodes must cap the RETAINED tree without destroying
+    // the search result. The audited ordering reset the root before aggregation
+    // and returned an uninitialized move; here the aggregate is computed first
+    // and the move/visit distribution must still be valid.
+    auto uniform = [](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+        return {std::vector<float>(static_cast<size_t>(g.num_actions()),
+                                   1.0f / static_cast<float>(g.num_actions())),
+                0.0f};
+    };
+    zeropawn::MCTSConfig cfg;
+    cfg.batch_size = 1;
+    cfg.max_nodes = 5;
+    cfg.reuse_tree = true;
+    cfg.seed = 3;
+    zeropawn::MCTS mcts(cfg);
+    zeropawn::Connect4 game;
+    auto res = mcts.search(game, 300, uniform);
+    TEST_CHECK(res.new_simulations == 300, "NZ45: the full budget must still be spent");
+    TEST_CHECK(res.best_action >= 0, "NZ45: a node-capped search must return a real move");
+    auto legal = game.legal_actions();
+    bool legal_best = false;
+    for (int a : legal) if (a == res.best_action) legal_best = true;
+    TEST_CHECK(legal_best, "NZ45: the returned move must be legal at the root");
+    float total = 0.0f;
+    for (float v : res.action_visits) total += v;
+    TEST_CHECK(std::abs(total - 1.0f) < 1e-4f,
+               "NZ45: the visit distribution must be normalized");
+    TEST_CHECK(!mcts.has_retained_root(),
+               "NZ45: the node cap must still be enforced on the retained tree");
+    std::cout << "[PASS] test_zc045_max_nodes_cap_preserves_result\n";
+}
+
 void test_search_batched() {
     zeropawn::ChessGame game;
     zeropawn::MCTSConfig config;
@@ -965,8 +1419,12 @@ void test_chess_rules_remediation() {
         TEST_CHECK(g.get_fen() == counter_pre_fen, "rejected counter must not mutate state");
     }
     TEST_CHECK(g.set_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), "halfmove 0 accepted");
-    TEST_CHECK(g.set_fen("4k3/8/8/8/8/8/8/4K3 w - - 255 32768"), "counter upper bounds accepted");
-    TEST_CHECK(g.half_move_clock() == 255 && g.full_move_number() == 32768,
+    // ZC-217: fullmove 32768 overflowed the 16-bit ply counter on the next move,
+    // so 32767 is the largest accepted value.
+    TEST_CHECK(!g.set_fen("4k3/8/8/8/8/8/8/4K3 w - - 255 32768"),
+               "fullmove 32768 must be rejected");
+    TEST_CHECK(g.set_fen("4k3/8/8/8/8/8/8/4K3 w - - 255 32767"), "counter upper bounds accepted");
+    TEST_CHECK(g.half_move_clock() == 255 && g.full_move_number() == 32767,
                "boundary counters stored exactly");
 
     // ------------------------------------------------------------------
@@ -1196,6 +1654,16 @@ int main() {
     test_wp_l01_remediation();
     test_move_to_index_promo_sentinel();
     test_aggregate_zero_visits_reports_no_action();
+    test_zc089_config_rejects_nonfinite();
+    test_zc141_history_aliasing_rejected();
+    test_zc053_cache_eviction_preserves_priors();
+    test_zc054_no_unscored_descents();
+    test_zc140_gather_exception_reverts_virtual_loss();
+    test_zc199_batched_serial_divergence_documented();
+    test_zc042_castling_right_dropped_for_displaced_rook();
+    test_zc043_offboard_uci_rejected();
+    test_zc044_dirichlet_reapplied_when_subtree_becomes_root();
+    test_zc045_max_nodes_cap_preserves_result();
     std::cout << "\nAll C++ tests passed successfully.\n";
     return 0;
 }

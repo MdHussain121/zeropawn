@@ -92,13 +92,16 @@ class HardwareInfo:
                     f"{self.gpu_total_vram_mb:.0f} MB / {self.gpu_free_vram_mb:.0f} MB",
                 )
             )
-            if self.gpu_temp_c is not None:
-                rows.append(
-                    (
-                        "GPU Telemetry",
-                        f"Temp: {self.gpu_temp_c:.1f}°C | Power: {self.gpu_power_draw_w:.1f}W",
-                    )
+            if self.gpu_temp_c is not None or self.gpu_power_draw_w is not None:
+                # Either telemetry value can be None on a driver that reports only
+                # one of them; formatting None used to raise TypeError (ZC-192).
+                _temp = f"{self.gpu_temp_c:.1f}°C" if self.gpu_temp_c is not None else "n/a"
+                _power = (
+                    f"{self.gpu_power_draw_w:.1f}W"
+                    if self.gpu_power_draw_w is not None
+                    else "n/a"
                 )
+                rows.append(("GPU Telemetry", f"Temp: {_temp} | Power: {_power}"))
             if self.gpu_throttle_reasons and self.gpu_throttle_reasons != "None":
                 rows.append(("GPU Throttle Flags", self.gpu_throttle_reasons))
         else:

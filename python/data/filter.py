@@ -110,9 +110,15 @@ def parse_time_control(tc_str: str) -> Optional[int]:
 
 
 def is_rated(headers: dict[str, str]) -> bool:
-    """Check if game was rated."""
+    """Check if game was rated.
+
+    A substring test made "unrated" (and "Unrated blitz") count as rated
+    because "rated" is contained in it (ZC-115).
+    """
+    import re
+
     event = headers.get("Event", "").lower()
-    if "rated" in event:
+    if re.search(r"(?<!un)rated\b", event):
         return True
     if headers.get("Rated", "").lower() in ("true", "yes", "rated"):
         return True

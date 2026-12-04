@@ -421,7 +421,7 @@ def test_explicit_unregistered_checkpoint_loads_with_warning(tmp_path):
     )
 
 
-def test_explicit_disqualified_checkpoint_warns_loudly(tmp_path):
+def test_explicit_disqualified_checkpoint_is_refused_loudly(tmp_path):
     repo = _make_repo(tmp_path)
     weak = _weak_disqualified_entry(repo)
     _write_registry(repo, [weak])
@@ -431,13 +431,12 @@ def test_explicit_disqualified_checkpoint_warns_loudly(tmp_path):
     old_root = common_mod.REPO_ROOT
     common_mod.REPO_ROOT = repo
     try:
-        _, info = load_engine_model(repo / weak["path"], device="cpu")
+        # No consumer may serve a disqualified artifact, not even when an
+        # operator names it explicitly (ZC-010); the refusal names the reason.
+        with pytest.raises(ValueError, match="(?i)quarantined/disqualified"):
+            load_engine_model(repo / weak["path"], device="cpu")
     finally:
         common_mod.REPO_ROOT = old_root
-    # Explicit disqualified path is honored (operator's call) but never silent.
-    assert info["registry_status"] == "disqualified"
-    assert "DISQUALIFIED" in info["provenance_warning"]
-    assert "superseded_value_head" in info["provenance_warning"]
 
 
 def test_explicit_registered_verified_checkpoint_has_no_warning(tmp_path):
@@ -494,7 +493,9 @@ def test_warm_start_rejects_wrong_architecture_signature(tmp_path):
     _write_checkpoint(p)  # 1x8 net: not the 12x128 project architecture
     with pytest.raises(WarmStartValidationError) as exc:
         validate_warm_start(p, allow_unverified=True)
-    assert "architecture" in str(exc.value).lower() or "parameter count" in str(exc.value)
+    # The rejection is derived from the weight tensors themselves (ZC-023).
+    message = str(exc.value).lower()
+    assert "weight tensors" in message and "12x128" in message
 
 
 # ---------------------------------------------------------------------------

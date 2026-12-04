@@ -1003,7 +1003,9 @@ class TestPresetsRunConfigResolution:
         assert len(calls["resolve"]) == 1, "resolve_configuration must run for presets run"
         rkw = calls["resolve"][0]
         assert rkw["preset_dict"] == p
-        assert rkw["raw_argv"] == tokens
+        # Preset-expanded tokens are Tier 3 config, not user CLI input: only the
+        # user's extra args may be Tier 1 (ZC-029).
+        assert rkw["raw_argv"] == []
         assert rkw["command_name"] == "match"
         assert len(calls["propagate"]) == 1
         assert calls["propagate"][0][0] is fake_resolved

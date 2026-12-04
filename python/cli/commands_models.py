@@ -574,16 +574,19 @@ def run_models_download(args: argparse.Namespace) -> int:
         return sha256_file(path).upper()
 
     MODEL_CATALOG = build_model_catalog()
-    # Accepted checksums = every catalog entry's recorded SHA-256 (the two
-    # orphan "Step 42k warm-start" / "Tactical fine-tune" hashes of the old
-    # VALID_SHAS mapped to no catalog entry and no registry record — removed).
-    VALID_SHAS = {spec["sha256"].upper() for spec in MODEL_CATALOG.values() if spec.get("sha256")}
 
     model_choice = getattr(args, "model", "finetuned")
     verify_only = getattr(args, "verify_only", False)
     custom_output = getattr(args, "output", None)
     custom_url = getattr(args, "url", None)
     allow_superseded = getattr(args, "allow_superseded", False)
+
+    if model_choice != "both" and model_choice not in MODEL_CATALOG:
+        valid_choices = ", ".join(["both", *sorted(MODEL_CATALOG.keys())])
+        console.print(
+            f"[bold red]Unknown model '{model_choice}'. Valid choices: {valid_choices}[/bold red]"
+        )
+        return 1
 
     # Determine which model targets to process
     if custom_output:
@@ -644,7 +647,10 @@ def run_models_download(args: argparse.Namespace) -> int:
                 continue
             console.print("  Verifying SHA-256 ...")
             digest = sha256_of(dest_path)
-            if digest in VALID_SHAS:
+            # Verify against THIS artifact's recorded digest, not any catalog
+            # digest: another model's checksum must not validate this file
+            # (ZC-107).
+            if digest == str(spec.get("sha256", "")).upper():
                 console.print(f"  [bold green]✓ Checksum Verified:[/bold green] {digest}")
             else:
                 console.print(f"  [bold red]✗ Checksum Mismatch:[/bold red] {digest}")
@@ -656,7 +662,7 @@ def run_models_download(args: argparse.Namespace) -> int:
         # artifact is not acquisition — the gate below only guards downloads)
         if dest_path.is_file():
             digest = sha256_of(dest_path)
-            if digest in VALID_SHAS:
+            if digest == str(spec.get("sha256", "")).upper():
                 console.print(
                     f"  [bold green]✓ Checkpoint already exists and verified:[/bold green] {dest_path}"
                 )
@@ -729,7 +735,7 @@ def run_models_download(args: argparse.Namespace) -> int:
                         )
 
             digest = h.hexdigest().upper()
-            if digest not in VALID_SHAS:
+            if digest != str(spec.get("sha256", "")).upper():
                 tmp_path.unlink(missing_ok=True)
                 console.print(
                     f"\n  [bold red]Download failed: SHA-256 mismatch![/bold red] Received: {digest}"

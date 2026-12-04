@@ -386,3 +386,19 @@ def test_runs_recover_never_suggests_a_non_checkpoint(tmp_path, monkeypatch, cap
     # split the printed absolute path (and the filename inside it) across
     # lines on deep checkouts; compare with the wrap newlines removed.
     assert "phase4_ckpt_v5_step997.pt" in out.replace("\n", "")
+
+
+def test_atomic_write_text_preserves_lf_newlines(tmp_path):
+    """Records must be written byte-for-byte, not newline-translated.
+
+    Python text mode rewrites "\\n" as "\\r\\n" on Windows, so a JSON record
+    written here disagreed with the LF-tracked copy it mirrors and tripped
+    ``test_resource_paths.test_staged_registry_matches_tracked_source``.
+    """
+    from python.common.artifacts import atomic_write_text
+
+    target = tmp_path / "record.json"
+    payload = '{\n  "version": 1\n}\n'
+    atomic_write_text(target, payload)
+    assert target.read_bytes() == payload.encode("utf-8")
+    assert b"\r\n" not in target.read_bytes()

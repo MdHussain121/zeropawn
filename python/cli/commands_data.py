@@ -6,6 +6,7 @@ import argparse
 import json
 import shutil
 from pathlib import Path
+from typing import Optional
 
 from rich import box
 from rich.panel import Panel
@@ -343,6 +344,21 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p_opds.add_argument("--val-ratio", type=float, default=0.1, help="Validation ratio")
     p_opds.add_argument("--min-frequency", type=int, default=5, help="Minimum game frequency")
+    p_opds.add_argument(
+        "--epd",
+        type=str,
+        default=None,
+        help=(
+            "Optional training EPD corpus. The evaluation suite "
+            "data/openings/eval_openings_50.epd is deliberately not a default "
+            "source (ZC-017)."
+        ),
+    )
+    p_opds.add_argument(
+        "--allow-eval-source",
+        action="store_true",
+        help="Permit an evaluation-suite EPD (e.g. eval_openings_50.epd) to seed the dataset.",
+    )
     p_opds.set_defaults(func=run_data_build_openings)
 
     # 17. Clean Temporary Datasets
@@ -975,9 +991,12 @@ def run_data_list(args: argparse.Namespace) -> int:
                 try:
                     from python.data.dataset_validation import verify_receipt
 
+                    # verify_receipt returns (ok, reasons, receipt); testing the
+                    # tuple's truthiness always reported VALID (ZC-026).
+                    ok, _reasons, _receipt = verify_receipt(d)
                     status_str = (
                         "[bold green]VALID[/bold green]"
-                        if verify_receipt(d)
+                        if ok
                         else "[bold red]INVALID[/bold red]"
                     )
                 except Exception:
@@ -1467,15 +1486,48 @@ def run_data_build_syzygy(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_opening_epd(epd_arg: Optional[str], allow_eval_source: bool) -> tuple[Optional[Path], Optional[str]]:
+    """Resolve an optional opening EPD source, refusing evaluation suites.
+
+    ZC-017: the evaluation suite ``eval_openings_50.epd`` must never seed the
+    training/self-play opening corpus by default. It used to be ingested
+    unconditionally here (and defaulted in ``book build``), which leaked the
+    evaluation openings into training data.
+
+    Returns ``(path, None)`` on success, ``(None, error_message)`` on refusal,
+    and ``(None, None)`` when no source was requested at all.
+    """
+    if not epd_arg:
+        return None, None
+    path = Path(epd_arg)
+    if not path.is_file() and (REPO_ROOT / path).is_file():
+        path = REPO_ROOT / path
+    if not path.is_file():
+        return None, f"EPD source not found: {epd_arg}"
+    name = path.name.lower()
+    if (name.startswith("eval") or "eval_openings" in name) and not allow_eval_source:
+        return None, (
+            f"Refusing to build the opening dataset from evaluation suite '{path.name}'. "
+            "Pick a training corpus with --epd, or pass --allow-eval-source to "
+            "deliberately contaminate the dataset."
+        )
+    return path, None
+
+
 def run_data_build_openings(args: argparse.Namespace) -> int:
-    from python.cli.common import print_banner, print_success
+    from python.cli.common import print_banner, print_error, print_success
     from python.data.build_opening_dataset import build_opening_dataset
     from python.data.opening_corpus import OpeningCorpus
 
     print_banner("Building Opening Supervision Dataset")
     corpus = OpeningCorpus(min_game_frequency=args.min_frequency)
-    epd_path = REPO_ROOT / "data" / "openings" / "eval_openings_50.epd"
-    if epd_path.is_file():
+    epd_path, epd_error = resolve_opening_epd(
+        getattr(args, "epd", None), bool(getattr(args, "allow_eval_source", False))
+    )
+    if epd_error:
+        print_error(epd_error)
+        return 1
+    if epd_path is not None:
         corpus.ingest_epd(str(epd_path))
 
     res = build_opening_dataset(corpus, output_dir=args.output_dir, val_ratio=args.val_ratio)
@@ -1531,6 +1583,7 @@ def run_data_clean_tmp(args: argparse.Namespace) -> int:
             f"[bold yellow]Cleaned {deleted}/{len(tmp_files)} temporary dataset files "
             f"({freed_mb:.1f} MB freed); {failed} file(s) could not be deleted.[/bold yellow]"
         )
+        return 1  # partial deletion is a failure the caller can act on (ZC-183)
     return 0
 
 
@@ -1541,7 +1594,6 @@ def run_data_relabel(args: argparse.Namespace) -> int:
         print_error,
         print_info,
         print_success,
-        print_warning,
     )
     from python.data.stockfish_eval import (
         DEFAULT_STOCKFISH_PATH,
@@ -1563,10 +1615,9 @@ def run_data_relabel(args: argparse.Namespace) -> int:
     subset_size = max_samples if max_samples is not None else 10**9
 
     blend_weight = float(getattr(args, "blend_weight", 0.5))
-    if abs(blend_weight - 0.5) > 1e-6:
-        print_warning(
-            f"--blend-weight={blend_weight} noted; generate_value_targets_for_dataset currently uses 0.50/0.50 blending."
-        )
+    if not (0.0 <= blend_weight <= 1.0):
+        print_error(f"--blend-weight must be between 0.0 and 1.0, got {blend_weight}")
+        return 1
 
     sf_arg = getattr(args, "stockfish", None)
     sf_path = sf_arg if sf_arg else DEFAULT_STOCKFISH_PATH
@@ -1583,6 +1634,10 @@ def run_data_relabel(args: argparse.Namespace) -> int:
             show_wdl=not bool(args.no_wdl),
             generate_policy_targets=bool(args.policy_targets),
             policy_temperature=float(args.policy_temperature),
+            # Forward the accepted engine hash budget; it used to be printed in
+            # the summary while the engine kept its default (ZC-106).
+            hash_mb=int(getattr(args, "hash_mb", 64)),
+            blend_weight=blend_weight,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print_error(f"Stockfish relabeling failed: {exc}")

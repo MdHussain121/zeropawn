@@ -72,7 +72,16 @@ def verify_eval_certification(
     elif overlap != 0:
         reasons.append(f"Certification failed: Overlap detected ({overlap} overlapping positions)")
 
-    for source in data.get("train_sources", []):
+    # A certificate that names no training source certifies nothing (ZC-061).
+    train_sources = data.get("train_sources")
+    if not isinstance(train_sources, list) or not train_sources:
+        reasons.append(
+            "manifest records no train_sources; an eval set certified against zero "
+            "training sets is not certified"
+        )
+        train_sources = []
+
+    for source in train_sources:
         raw_path = source.get("path", "")
         src_path = Path(raw_path)
         src_hash = source.get("sha256")
@@ -111,15 +120,43 @@ def position_key(fen: str) -> str:
     return f"{placement} {side} {castling} {ep}"
 
 
+def _dedupe_position_fens(fens: list[str]) -> list[str]:
+    """Collapse FEN spellings that denote the same position.
+
+    The legal-ep and standard-ep spellings of one position must not be counted
+    as two distinct plies (which inflated per-puzzle key counts).
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for f in fens:
+        key = position_key(f)
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    return out
+
+
 def get_puzzle_fens(row: dict[str, str]) -> list[str]:
     """Generate and return canonical FENs for every position along the puzzle solution move path."""
     fen = row.get("FEN")
     if not fen:
         return []
     fens = [fen]
+    # Normalize the root position's en-passant square exactly like the generated
+    # continuation FENs; an unnormalized root FEN produced false-negative
+    # overlap misses (ZC-063).
+    try:
+        import chess as _chess_root
+
+        _board_root = _chess_root.Board(fen)
+        _legal = _board_root.fen(en_passant="legal")
+        _fen = _board_root.fen(en_passant="fen")
+        fens = [_legal] if _legal == _fen else [_legal, _fen]
+    except Exception:
+        fens = [fen]
     moves_str = row.get("Moves")
     if not moves_str:
-        return fens
+        return _dedupe_position_fens(fens)
 
     # Primary: python-chess generates both legal-ep and standard FEN representations
     try:
@@ -140,7 +177,7 @@ def get_puzzle_fens(row: dict[str, str]) -> list[str]:
                     break
             except Exception:
                 break
-        return fens
+        return _dedupe_position_fens(fens)
     except Exception:
         pass
 
@@ -154,10 +191,10 @@ def get_puzzle_fens(row: dict[str, str]) -> list[str]:
                 break
             game.make_move_uci(m)
             fens.append(game.get_fen())
-        return fens
+        return _dedupe_position_fens(fens)
     except Exception:
         pass
-    return fens
+    return _dedupe_position_fens(fens)
 
 
 def _extract_key_val(row: dict[str, str], key: str) -> str:

@@ -214,7 +214,8 @@ def test_binary_dataset_source_immutability_and_label_semantics(dataset_pair):
     for idx, outcome in enumerate(MASTER_OUTCOMES):
         sample = ds[idx]
         if outcome == OUTCOME_UNAVAILABLE:
-            assert int(sample["outcome"]) == -1
+            # The sentinel is preserved, never remapped to -1 (ZC-167).
+            assert int(sample["outcome"]) == OUTCOME_UNAVAILABLE
             torch.testing.assert_close(sample["value_target"], torch.zeros(3, dtype=torch.float32))
             assert bool(sample["is_tactical"]) is True
         else:

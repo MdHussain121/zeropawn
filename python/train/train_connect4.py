@@ -42,6 +42,9 @@ if _repo_root not in sys.path:
 import zeropawn_cpp
 from python.model.connect4_net import Connect4Net
 
+# Mirrors RLTrainer's default entropy regularizer for the shared pipeline (ZC-021).
+ENTROPY_COEF = 0.01
+
 
 def play_selfplay_game(
     model: Connect4Net,
@@ -90,6 +93,9 @@ def play_selfplay_game(
         legal = game.legal_actions()
         if step < 10 and temp > 0:
             probs = visits[legal]
+            if temp != 1.0:
+                # Sharpen/flatten visit counts by the requested temperature (ZC-102).
+                probs = np.power(probs, 1.0 / temp)
             if probs.sum() > 1e-6:
                 probs = probs / probs.sum()
                 action = rng.choice(legal, p=probs)
@@ -137,6 +143,10 @@ def train_connect4(
     """
     if epochs < 1:
         raise ValueError(f"epochs must be >= 1, got {epochs}")
+    if num_games < 1:
+        raise ValueError(f"num_games must be >= 1, got {num_games}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     # ZC-211: Handle bare filename save_path (Path.parent.mkdir handles "." cleanly)
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -179,7 +189,11 @@ def train_connect4(
                 # Losses (ZC-176: execute in float32 for numerical stability)
                 p_loss = F.cross_entropy(p_logits.float(), target_p)
                 v_loss = F.cross_entropy(wdl_logits.float(), target_wdl)
-                loss = p_loss + 0.5 * v_loss
+                # Entropy bonus, matching RLTrainer's exploration regularizer (ZC-021).
+                log_probs = F.log_softmax(p_logits.float(), dim=-1)
+                probs = log_probs.exp()
+                entropy = -(probs * log_probs).sum(dim=-1).mean()
+                loss = p_loss + 0.5 * v_loss - ENTROPY_COEF * entropy
 
                 if not torch.isfinite(loss.detach()):
                     logger.warning("Non-finite loss at game %d; skipping optimizer step", g)
@@ -188,7 +202,11 @@ def train_connect4(
 
                 optimizer.zero_grad()
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                if not torch.isfinite(grad_norm):
+                    logger.warning("Non-finite gradient norm at game %d; skipping optimizer step", g)
+                    optimizer.zero_grad(set_to_none=True)
+                    continue
                 optimizer.step()
 
         if g % 20 == 0 or g == num_games:

@@ -146,6 +146,13 @@ def test_verify_eval_certification_enforces_zero_overlap(tmp_path):
 
     h = hashlib.sha256(eval_csv.read_bytes()).hexdigest()
     manifest_path = Path(str(eval_csv) + ".certified.json")
+    # A certificate must name the training sets it was checked against (ZC-061).
+    train_csv = tmp_path / "train.csv"
+    train_csv.write_text(
+        "PuzzleId,FEN,Moves,Rating\nt1,8/8/8/8/8/8/8/K6k w - - 0 1,a1a2,1500\n",
+        encoding="utf-8",
+    )
+    train_sources = [{"path": str(train_csv), "sha256": hashlib.sha256(train_csv.read_bytes()).hexdigest()}]
 
     # Non-zero overlap must fail
     manifest_data = {
@@ -153,7 +160,7 @@ def test_verify_eval_certification_enforces_zero_overlap(tmp_path):
         "output_sha256": h,
         "output_row_count": 1,
         "overlap_in_output": 500,
-        "train_sources": [],
+        "train_sources": train_sources,
     }
     manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
     ok, reasons, _ = verify_eval_certification(eval_csv)
@@ -172,6 +179,13 @@ def test_verify_eval_certification_enforces_zero_overlap(tmp_path):
     manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
     ok, reasons, _ = verify_eval_certification(eval_csv)
     assert ok, reasons
+
+    # An empty train_sources list is not a certification (ZC-061).
+    manifest_data["train_sources"] = []
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+    ok, reasons, _ = verify_eval_certification(eval_csv)
+    assert not ok
+    assert any("no train_sources" in r for r in reasons)
 
 
 def test_multi_ply_continuation_overlap_detection():

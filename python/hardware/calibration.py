@@ -24,6 +24,9 @@ class CalibrationReport:
 
     duration_sec: float
     cpu_infer_latency_ms: Optional[float] = None
+    # Measured CPU batch: the probe runs at batch 4, so the latency must be
+    # labelled with that batch size instead of a hard-coded 1 (ZC-128).
+    cpu_infer_batch_size: int = 4
     gpu_infer_latency_ms: Dict[int, float] = dataclasses.field(default_factory=dict)
     gpu_peak_vram_mb: float = 0.0
     cpu_thread_scaling_ms: Dict[int, float] = dataclasses.field(default_factory=dict)
@@ -35,7 +38,7 @@ class CalibrationReport:
     @property
     def cpu_infer_latencies_ms(self) -> Dict[int, float]:
         val = self.cpu_infer_latency_ms if self.cpu_infer_latency_ms is not None else 0.0
-        return {1: val}
+        return {int(self.cpu_infer_batch_size): val}
 
     @property
     def cpu_latencies_ms(self) -> Dict[int, float]:
@@ -111,6 +114,14 @@ def run_calibration(
                 ).cuda()
                 gpu_model = gpu_model.to(memory_format=torch.channels_last)
                 gpu_model.eval()
+                # Baseline the peak counter so gpu_peak_vram measures this
+                # calibration rather than earlier process allocations
+                # (ZC-128). Tolerate a mocked/absent CUDA runtime so the
+                # calibration unit tests do not need a physical GPU.
+                try:
+                    torch.cuda.reset_peak_memory_stats()
+                except (RuntimeError, AttributeError):
+                    pass
 
                 # VRAM Headroom probe (test 100MB allocation)
                 try:
@@ -172,6 +183,7 @@ def run_calibration(
                         if dummy_gpu is not None:
                             del dummy_gpu
 
+                # (peak baseline reset immediately before the probe loop, below)
                 gpu_peak_vram = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
         except Exception as e:
             warnings.append(f"CUDA calibration error: {e}")

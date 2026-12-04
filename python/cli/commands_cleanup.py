@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+from dataclasses import fields
 from pathlib import Path
 
 from rich import box
@@ -125,6 +127,16 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         default=False,
         help="Write dry-run reports to reports/ directory (default: False).",
     )
+    parser.add_argument(
+        "--prune-retention",
+        action="store_true",
+        default=False,
+        help=(
+            "Also apply the retention flags below (prune old tfevents/periodic "
+            "checkpoints). Without this flag those flags are reported but no "
+            "retention pruning is performed."
+        ),
+    )
     parser.set_defaults(func=run_cleanup_default)
 
 
@@ -200,11 +212,32 @@ def run_dry_run(args: argparse.Namespace) -> int:
         "To execute quarantine for approved entries, run:\n"
         "  [bold cyan]chess cleanup --yes[/bold cyan]\n"
     )
+    if getattr(args, "prune_retention", False):
+        console.print(
+            f"[dim]Retention pruning on --yes: keep {args.keep_checkpoints} checkpoint(s) "
+            f"under {args.checkpoint_dir}, keep {args.keep_tfevents} tfevents under "
+            f"{args.log_dir}.[/dim]"
+        )
     return 0
 
 
+def _load_manifest(path: Path):
+    """Deserialize an approved dry-run manifest JSON into a CleanupManifest."""
+    from python.common.quarantine import CleanupManifest
+
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    allowed = {f.name for f in fields(CleanupManifest)}
+    return CleanupManifest(**{k: v for k, v in data.items() if k in allowed})
+
+
 def run_cleanup_default(args: argparse.Namespace) -> int:
-    """Default handler for `chess cleanup`."""
+    """Default handler for `chess cleanup`.
+
+    Every accepted flag is honored rather than silently ignored (ZC-027):
+    ``--manifest`` executes that approved manifest instead of regenerating one,
+    and the retention flags drive the post-run janitor when ``--prune-retention``
+    is passed.
+    """
     mgr = QuarantineManager(REPO_ROOT)
 
     # If --yes is not supplied, always run non-destructive dry-run
@@ -221,7 +254,20 @@ def run_cleanup_default(args: argparse.Namespace) -> int:
             console.print("[bold cyan]Quarantine cancelled by user. No files modified.[/bold cyan]")
             return 0
 
-    manifest = mgr.generate_dry_run_manifest()
+    if getattr(args, "manifest", None):
+        manifest_path = Path(args.manifest)
+        if not manifest_path.is_absolute():
+            manifest_path = REPO_ROOT / manifest_path
+        if not manifest_path.is_file():
+            console.print(f"[bold red]Manifest not found: {manifest_path}[/bold red]")
+            return 2
+        try:
+            manifest = _load_manifest(manifest_path)
+        except (OSError, ValueError, TypeError) as exc:
+            console.print(f"[bold red]Unreadable manifest {manifest_path}: {exc}[/bold red]")
+            return 2
+    else:
+        manifest = mgr.generate_dry_run_manifest()
     try:
         res = mgr.execute_quarantine(manifest, approved_by_user=True)
         console.print(
@@ -232,6 +278,17 @@ def run_cleanup_default(args: argparse.Namespace) -> int:
             f"  Quarantine Stored: {mgr._format_bytes(res['quarantine_bytes_stored'])}\n"
             f"  Physical Disk Space Reclaimed: {mgr._format_bytes(res['disk_space_reclaimed_bytes'])}\n"
         )
+        if getattr(args, "prune_retention", False):
+            from python.common.cleanup import cleanup_run
+
+            retention = cleanup_run(
+                args.log_dir,
+                args.checkpoint_dir,
+                delete_buffer=False,
+                keep_checkpoints=int(args.keep_checkpoints),
+                keep_tfevents=int(args.keep_tfevents),
+            )
+            console.print(f"[bold cyan]Retention pruning:[/bold cyan] {retention}")
         return 0
     except Exception as e:
         console.print(f"[bold red]Quarantine execution failed: {e}[/bold red]")

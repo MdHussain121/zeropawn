@@ -12,12 +12,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-sys.path.insert(0, ".")
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from python.uci.uci_engine import UCIEngine
 import zeropawn_cpp
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
 CKPT = Path(
     os.environ.get(
         "ZEROPAWN_CHECKPOINT",

@@ -37,7 +37,19 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "build", help="Build curated opening database from EPD, JSON, and PGN sources."
     )
     p_build.add_argument(
-        "--epd", type=str, default="data/openings/eval_openings_50.epd", help="Input EPD suite"
+        "--epd",
+        type=str,
+        default=None,
+        help=(
+            "Input EPD suite (optional; no default). The evaluation suite "
+            "data/openings/eval_openings_50.epd is deliberately not a default source: "
+            "evaluation openings must never seed the training/self-play book (ZC-017)."
+        ),
+    )
+    p_build.add_argument(
+        "--allow-eval-source",
+        action="store_true",
+        help="Permit an evaluation-suite EPD (e.g. eval_openings_50.epd) to seed the book.",
     )
     p_build.add_argument(
         "--catalog", type=str, default="data/openings/book_selfplay.json", help="Input JSON catalog"
@@ -210,6 +222,19 @@ def run_book_build(args: argparse.Namespace) -> int:
     if epd_path and not epd_path.is_file() and (REPO_ROOT / epd_path).is_file():
         epd_path = REPO_ROOT / epd_path
 
+    # Evaluation suites must never become training-book sources (ZC-017). Feeding
+    # eval_openings_50.epd into the book trains the policy on the same openings
+    # that later grade it, which silently inflates every match/eval result.
+    if epd_path is not None and not getattr(args, "allow_eval_source", False):
+        _epd_name = epd_path.name.lower()
+        if _epd_name.startswith("eval") or "eval_openings" in _epd_name:
+            print_error(
+                f"Refusing to build the book from evaluation suite '{epd_path.name}'. "
+                "Pick a training corpus with --epd, or pass --allow-eval-source to "
+                "deliberately contaminate the book."
+            )
+            return 1
+
     # Resolve Catalog with fallback to known candidates
     catalog_path = Path(args.catalog) if args.catalog else None
     if catalog_path and not catalog_path.is_file() and (REPO_ROOT / catalog_path).is_file():
@@ -359,8 +384,8 @@ def run_book_evaluate(args: argparse.Namespace) -> int:
         f"Stockfish evaluation finished: {res['moves_evaluated']} moves evaluated, {res['sound_moves_found']} sound moves found (cache size={res['cache_size']})."
     )
 
-    corpus.export_curated_db(args.book, include_all=False)
-    print_success(f"Updated curated opening book at {args.book}")
+    corpus.export_curated_db(book_path, include_all=False)
+    print_success(f"Updated curated opening book at {book_path}")
     return 0
 
 

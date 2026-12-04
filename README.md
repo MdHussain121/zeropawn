@@ -111,7 +111,7 @@ Once installed, verify the entire hardware and software stack with built-in tele
 # 3. Python <-> C++ binding compatibility test:
 python cli.py build compat
 
-# 4. Native C++ engine tests (18 test functions in one native test binary):
+# 4. Native C++ engine tests (23 test functions in one native test binary):
 .\zeropawn.cmd build test
 
 # 5. Supervised learning 10-step smoke test:
@@ -139,10 +139,10 @@ We provide two pre-trained model checkpoints:
 | **Scaled Baseline Model** | `models/checkpoints_scaled/best_model.pt` | **3.1355** | 98.9 MB | Certified supervised warm-start baseline (19,460 steps). Maintained for reference benchmarking, research ablation, and training reproduction. Also recorded `status: missing` and non-designated. |
 
 > [!NOTE]
-> **Model Lineage (unverified strength):** Validation loss is a training metric, not a playing-strength measurement. **No head-to-head strength comparison between any two checkpoints has been run** — comparative strength claims in older notes are unverified. The **designated** baseline (the only registry-verified, hash-checked warm-start artifact) is `models/checkpoints_baseline_20261031/best_model.pt` (ckpt-10).
+> **Model Lineage (unverified strength):** Validation loss is a training metric, not a playing-strength measurement. **No head-to-head strength comparison between any two checkpoints has been run** — comparative strength claims in older notes are unverified. The **designated** baseline (the only registry-verified, hash-checked warm-start artifact) is recorded in `docs/checkpoint_registry.json`; no default checkpoint is bundled on disk with the repository.
 
 ### Checkpoint Resolution
-When launching the engine without an explicit `--checkpoint` flag, ZeroPawn resolves the default through the **fail-closed registry resolver** (`docs/checkpoint_registry.json`): the highest-id entry whose `status` is `verified` AND `designated_warm_start` is true, re-hashed before use. If no designated artifact is present (or its hash mismatches), resolution **fails with a clear error naming the expected artifact** — there is no "newest file on disk" fallback. Currently that is `models/checkpoints_baseline_20261031/best_model.pt` (ckpt-10). Explicit paths passed via `--checkpoint <path>` are honored directly (explicit empty string `''` requests an explicit model-less run where the command supports it).
+When launching the engine without an explicit `--checkpoint` flag, ZeroPawn resolves the default through the **fail-closed registry resolver** (`docs/checkpoint_registry.json`): the highest-id entry whose `status` is `verified` AND `designated_warm_start` is true, re-hashed before use. If no designated artifact is present (or its hash mismatches), resolution **fails with a clear error naming the expected artifact** — there is no "newest file on disk" fallback. No default checkpoint ships with the repository, so download or train one first. Explicit paths passed via `--checkpoint <path>` are honored directly (explicit empty string `''` requests an explicit model-less run where the command supports it).
 
 > [!IMPORTANT]
 > **No RL-trained checkpoint lineage exists yet.** The 2026-10-26 RL campaign applied
@@ -188,7 +188,7 @@ You can also train a baseline model directly on your hardware:
 zeropawn supervised --verify
 
 # Run full supervised training with warm-start dataset:
-zeropawn train supervised --profile 8gb-gpu --lr 0.0002
+zeropawn supervised --lr 0.0002
 ```
 
 ---
@@ -222,7 +222,7 @@ zeropawn eval baseline --elo 1500 --openings 50 --sims 800
 
 ## 📚 Core CLI Workflows & Interactive Discovery
 
-ZeroPawn provides an exhaustive Rich terminal CLI spanning 124 executable commands and 460+ arguments across 10 functional categories (88 curated operations in the operations registry).
+ZeroPawn provides an exhaustive Rich terminal CLI spanning 124 executable commands and 460+ arguments across 10 functional categories (90 curated operations in the operations registry).
 
 ### Interactive Discovery & Argument Builders
 Explore and configure all supported commands and combinations directly from your terminal:
@@ -292,7 +292,7 @@ Contributions are welcome! Please review:
 ZeroPawn's original source code is licensed under the [**MIT License**](LICENSE).
 
 ZeroPawn incorporates and interfaces with open-source third-party software. Please review [**THIRD_PARTY_NOTICES.md**](THIRD_PARTY_NOTICES.md) for full licensing details and attributions:
-- **chess-library** (MIT License, Copyright © Disservin, Niklas Fiekas) — Vendored in `cpp/vendor/chess-library/`.
+- **chess-library** (MIT License, Copyright © Disservin) — Vendored in `cpp/vendor/chess-library/`.
 - **python-chess** (GNU GPLv3, Copyright © Niklas Fiekas) — Runtime dependency. Notice: combined binary packaging or distribution is subject to GNU GPLv3 terms.
 - **pybind11** (BSD 3-Clause, Copyright © Wenzel Jakob) — Compile-time header dependency.
 - **Stockfish** (GNU GPLv3, Copyright © Stockfish Developers) — External engine invoked via standard UCI subprocess pipes.

@@ -109,25 +109,31 @@ def cleanup_buffer(buffer_dir: str | Path) -> dict[str, int]:
     if not buf.is_dir():
         return stats
 
-    # If the buffer is actively in-use (has held locks or locked files), do not delete metadata (ZC-237)
-    buffer_active = is_buffer_in_use(buf)
+    # Never unlink any replay-buffer file while the buffer is actively in use:
+    # deleting .bin memmaps out from under a live writer corrupts the run (ZC-001).
+    if is_buffer_in_use(buf):
+        logger.info("cleanup_buffer: buffer %s is in use; skipping all files", buf)
+        stats["failed"] = sum(1 for name in BUFFER_FILES if (buf / name).is_file())
+        return stats
 
     for name in BUFFER_FILES:
         p = buf / name
-        if p.is_file():
-            # Check for active process locks / lockfiles before deleting buffer metadata (ZC-237)
-            if name in ("meta.json", "meta.tmp") and (buffer_active or is_file_locked_or_in_use(p)):
-                logger.debug("cleanup_buffer: skipping in-use metadata %s", p)
-                stats["failed"] += 1
-                continue
-            try:
-                stats["freed_bytes"] += p.stat().st_size
-            except OSError:
-                pass
-            if _rm_file(p):
-                stats["deleted"] += 1
-            else:
-                stats["failed"] += 1
+        if not p.is_file():
+            continue
+        # Check for active process locks / lockfiles before deleting any file (ZC-237).
+        if is_file_locked_or_in_use(p):
+            logger.debug("cleanup_buffer: skipping in-use file %s", p)
+            stats["failed"] += 1
+            continue
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            sz = 0
+        if _rm_file(p):
+            stats["deleted"] += 1
+            stats["freed_bytes"] += sz  # ZC-177: count only space actually reclaimed
+        else:
+            stats["failed"] += 1
     # Remove dir if fully empty (keeps log_dir tidy, recreates on next run).
     try:
         if not any(buf.iterdir()):
@@ -142,53 +148,15 @@ def prune_checkpoints(
     keep_last_n: int = 3,
     extra_keep: Sequence[str] = (),
 ) -> dict[str, int]:
-    """Delete old periodic checkpoints, keep newest N + protected names.
+    """Re-export the single canonical implementation from ``python.common.artifacts``.
 
-    Only targets checkpoint_step_*.pt and phase4_ckpt_v*.pt patterns.
-    Returns {"deleted": n, "kept": n, "freed_bytes": n}.
+    The duplicate body that used to live here resolved paths against the CWD and
+    omitted ``rl_ckpt_step_*`` checkpoints; keeping two implementations meant the
+    two call sites pruned different files (ZC-084).
     """
-    ckpt_dir = Path(checkpoint_dir)
-    stats = {"deleted": 0, "kept": 0, "freed_bytes": 0}
-    if not ckpt_dir.is_dir() or keep_last_n < 0:
-        return stats
-    registered_names: set[str] = set()
-    try:
-        from python.model.checkpoint_registry import find_registry_root, load_registry
+    from python.common.artifacts import prune_checkpoints as _prune_checkpoints
 
-        reg_root = find_registry_root(ckpt_dir) or Path(".")
-        reg = load_registry(reg_root)
-        for ckpt in reg.get("checkpoints", []):
-            for key in ("path", "file"):
-                if key in ckpt and ckpt[key]:
-                    registered_names.add(Path(ckpt[key]).name)
-    except Exception as exc:
-        logger.debug("prune_checkpoints: could not load checkpoint registry: %s", exc)
-
-    keep_names = set(PROTECTED_CHECKPOINTS) | set(extra_keep) | registered_names
-    candidates: list[Path] = [
-        p
-        for p in ckpt_dir.glob("*.pt")
-        if p.name not in keep_names
-        and (p.name.startswith("checkpoint_step_") or p.name.startswith("phase4_ckpt_v"))
-    ]
-    # Newest first by mtime; keep the head, delete the tail.
-    candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
-    for p in candidates[keep_last_n:]:
-        try:
-            stats["freed_bytes"] += p.stat().st_size
-        except OSError:
-            pass
-        if _rm_file(p):
-            stats["deleted"] += 1
-        # stale .tmp siblings and lock sentinels of deleted checkpoints
-        _rm_file(p.with_name(p.name + ".tmp"))
-        sweep_stale_lock_files(p)
-    stats["kept"] = (
-        len(candidates)
-        - stats["deleted"]
-        + sum(1 for p in ckpt_dir.glob("*.pt") if p.name in keep_names and p.is_file())
-    )
-    return stats
+    return _prune_checkpoints(checkpoint_dir, keep_last_n=keep_last_n, extra_keep=extra_keep)
 
 
 def prune_tfevents(log_dir: str | Path, keep_last_n: int = 1) -> dict[str, int]:
@@ -204,11 +172,12 @@ def prune_tfevents(log_dir: str | Path, keep_last_n: int = 1) -> dict[str, int]:
     )
     for p in events[keep_last_n:]:
         try:
-            stats["freed_bytes"] += p.stat().st_size
+            sz = p.stat().st_size
         except OSError:
-            pass
+            sz = 0
         if _rm_file(p):
             stats["deleted"] += 1
+            stats["freed_bytes"] += sz  # ZC-177: count only space actually reclaimed
     stats["kept"] = len(events) - stats["deleted"]
     return stats
 

@@ -82,7 +82,14 @@ def main() -> int:
                 verified += 1
                 print(f"[RECOVERED] {rec['id']}: file reappeared with matching hash")
             else:
-                print(f"[STILL MISSING] {rec['id']}: file absent")
+                # A file IS present at this path with a non-matching hash: the
+                # record is stale/corrupt, not merely missing, so the registry
+                # check must fail instead of exiting 0 (ZC-182).
+                failures.append(
+                    f"{rec['id']}: recorded 'missing' but a different file now occupies "
+                    f"its path (disk sha256={sha[:16]}...)"
+                )
+                print(f"[STILL MISSING] {rec['id']}: file present but hash does not match")
             continue
         info = inspect_checkpoint(f)
         if info.step is not None and rec.get("step") is not None and info.step != rec["step"]:

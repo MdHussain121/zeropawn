@@ -368,15 +368,21 @@ class TablebaseAdjudicator:
                 return None
             best_move = None
             best_score = -999
-            for m in board.legal_moves:
-                board.push(m)
-                try:
-                    wdl = -self.tablebase.probe_wdl(board)
-                    if wdl > best_score:
-                        best_score = wdl
-                        best_move = m
-                finally:
-                    board.pop()
+            # Serialize with every other probe on this tablebase (ZC-080), and
+            # treat a missing child table as "no verdict" rather than aborting
+            # the whole position on a partial table set.
+            with self._probe_lock:
+                for m in board.legal_moves:
+                    board.push(m)
+                    try:
+                        wdl = -self.tablebase.probe_wdl(board)
+                        if wdl > best_score:
+                            best_score = wdl
+                            best_move = m
+                    except (KeyError, chess.syzygy.MissingTableError):
+                        return None
+                    finally:
+                        board.pop()
             if best_move is None:
                 return None
             import zeropawn_cpp

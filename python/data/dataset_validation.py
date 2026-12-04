@@ -557,10 +557,17 @@ def _check_dtz_targets(dtz: np.memmap, num_samples: int) -> CheckResult:
     n = dtz.shape[0]
     total_nan = 0
     total_finite = 0
-    for start in range(0, n, block_size):
-        block = np.asarray(dtz[start : min(start + block_size, n)], dtype=np.float32)
-        total_nan += int(np.isnan(block).sum())
-        total_finite += int(np.isfinite(block).sum())
+    try:
+        for start in range(0, n, block_size):
+            block = np.asarray(dtz[start : min(start + block_size, n)], dtype=np.float32)
+            total_nan += int(np.isnan(block).sum())
+            total_finite += int(np.isfinite(block).sum())
+    finally:
+        if hasattr(dtz, "_mmap") and dtz._mmap is not None:
+            try:
+                dtz._mmap.close()
+            except (AttributeError, ValueError, OSError):
+                pass
 
     if total_finite == 0:
         return CheckResult(
@@ -900,7 +907,6 @@ def verify_receipt(
     candidate_root = (
         dataset_dir.parent if dataset_dir.name in ("train", "val", "test") else dataset_dir
     )
-    first_rel = next(iter(files.keys()), None) if files else None
 
     recorded_dir = receipt.get("dataset_dir")
     recorded_path = Path(recorded_dir) if recorded_dir else None
@@ -914,21 +920,32 @@ def verify_receipt(
             if int(metadata.get("num_samples", 0)) == 0:
                 is_empty_split = True
 
-    if first_rel and (candidate_root / first_rel).is_file():
-        base = candidate_root
-    elif (
-        recorded_path
-        and recorded_path.is_dir()
-        and first_rel
-        and (recorded_path / first_rel).is_file()
+    # Always verify against the candidate dataset root. Falling back to the
+    # receipt's recorded directory verified the ORIGINAL bytes and certified a
+    # corrupted copy (ZC-033).
+    base = candidate_root
+    strip_prefix: Optional[str] = None
+    if (
+        dataset_dir.name not in ("train", "val", "test")
+        and meta_path.is_file()
+        and files
     ):
-        base = recorded_path
-    else:
-        base = candidate_root
+        first_rel = next(iter(sorted(files)))
+        if (dataset_dir.parent / first_rel).exists():
+            base = dataset_dir.parent
+        elif first_rel.startswith(f"{dataset_dir.name}/"):
+            strip_prefix = f"{dataset_dir.name}/"
+
+    _ = recorded_path  # kept for diagnostics only; never used to resolve files
     if not files and not is_empty_split:
         reasons.append("receipt records no file identities")
     for rel, ident in sorted(files.items()):
-        path = base / rel
+        resolved_rel = (
+            rel[len(strip_prefix) :]
+            if (strip_prefix is not None and rel.startswith(strip_prefix))
+            else rel
+        )
+        path = base / resolved_rel
         if not path.is_file():
             reasons.append(f"{rel}: file missing")
             continue
@@ -951,7 +968,12 @@ def verify_receipt(
         else [(dataset_dir / split, split) for split in ("train", "val", "test")]
     )
     for split_path, split_name in split_dirs:
-        for fname in ("masks.bin", "value_targets.bin", "policy_targets.bin"):
+        for fname in (
+            "masks.bin",
+            "value_targets.bin",
+            "policy_targets.bin",
+            "dtz_targets.bin",
+        ):
             fpath = split_path / fname
             frel = f"{split_name}/{fname}"
             if fpath.is_file() and frel not in files:

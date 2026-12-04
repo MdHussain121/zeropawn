@@ -60,8 +60,8 @@ void encode_state(const ChessGame& game, float* out) {
     // actually legal: the chess library normalizes obsolete ep fields on
     // move application (after 1.e4 the FEN keeps "e3" but this plane stays
     // empty). Do NOT assume raw-FEN ep semantics here; train and serve agree
-    // because every path uses this encoder. See docs/model_io_contract.md
-    // (audit I-2) and the ep-plane coverage in tests/test_encoder.py.
+    // because every path uses this encoder (see python/constants.py and the
+    // ep-plane coverage in tests/test_encoder.py).
     auto ep = board.enpassantSq();
     if (ep != chess::Square::NO_SQ && ep.is_valid()) {
         int sq = ep.index();
@@ -94,7 +94,9 @@ std::vector<float> encode_state_vec(const ChessGame& game) {
 }
 
 int move_to_index(const ChessGame& game, const std::string& uci) {
-    if (uci.length() < 4) return -1;
+    // Reject over-long strings and out-of-board files/ranks: an aliased square
+    // (e.g. "i1g3") previously decoded to a valid-looking index (ZC-190).
+    if (uci.length() < 4 || uci.length() > 5) return -1;
     bool white_to_move = game.side_to_move();
 
     int from_file = uci[0] - 'a';
@@ -110,10 +112,17 @@ int move_to_index(const ChessGame& game, const std::string& uci) {
     // documented -1 undecodable sentinel (REM-01 contract; see
     // Connect4::string_to_action in connect4.cpp).
     if (promo != '\0') {
-        char p = static_cast<char>(std::tolower(static_cast<unsigned char>(promo)));
-        if (p != 'q' && p != 'r' && p != 'b' && p != 'n') {
+        // Normalize ONCE, before both validation and encoding: validating a
+        // lowercased copy while encoding the original mapped uppercase 'N'/'B'/'R'
+        // to the queen plane (ZC-123).
+        promo = static_cast<char>(std::tolower(static_cast<unsigned char>(promo)));
+        if (promo != 'q' && promo != 'r' && promo != 'b' && promo != 'n') {
             return -1;
         }
+    }
+    if (from_file < 0 || from_file > 7 || from_rank < 0 || from_rank > 7 ||
+        to_file < 0 || to_file > 7 || to_rank < 0 || to_rank > 7) {
+        return -1;
     }
 
     int from_r = white_to_move ? from_rank : (7 - from_rank);
@@ -245,7 +254,8 @@ std::string index_to_move(const ChessGame& game, int index) {
     chess::Square from_sq(orig_from_rank * 8 + orig_from_file);
     auto piece = game.raw_board().at(from_sq);
     chess::Color stm = white_to_move ? chess::Color::WHITE : chess::Color::BLACK;
-    assert(piece != chess::Piece::NONE && piece.color() == stm);
+    // No assert: Debug builds aborted the whole process on an empty/opponent
+    // source square instead of returning the empty-move sentinel (ZC-016).
     if (piece == chess::Piece::NONE || piece.color() != stm) return "";
 
     std::string uci = "";

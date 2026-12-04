@@ -312,7 +312,16 @@ def evaluate_dataset_metrics(
     b_mean_v_diff = float(np.mean(batch_val_diffs))
     b_min_cosine = float(np.min(batch_cosine_sims))
 
-    print(f"\n--- [{name}] A. Optimized Inference Server (Batch 24) vs GPU Reference (Batch 1) ---")
+    # Label the numbers with the device they were actually measured on: the old
+    # text said "GPU" even when CUDA was absent and both models ran on CPU
+    # (ZC-040).
+    dev_label = "GPU" if str(device).startswith("cuda") else "CPU"
+    if dev_label == "CPU":
+        print(
+            f"[{name}] WARNING: CUDA is unavailable; this section compares CPU batch-24 "
+            "against CPU batch-1. It is NOT a GPU precision measurement."
+        )
+    print(f"\n--- [{name}] A. Optimized Inference Server (Batch 24) vs {dev_label} Reference (Batch 1) ---")
     print(f"Policy Max Abs Prob Diff:      {b_max_p_diff:.6f}  (Spec: <= 0.01)")
     print(f"Top-1 Move Agreement:          {b_top1_pct:.2f}%  (Spec: >= 99.9%)")
     print(f"Value Max Abs Diff:            {b_max_v_diff:.6f}  (Spec: <= 0.02)")
@@ -327,7 +336,7 @@ def evaluate_dataset_metrics(
     c_min_cosine = float(np.min(cpu_cosine_sims))
 
     print(
-        f"\n--- [{name}] B. Production GPU bfloat16 vs Baseline CPU FP32 (Pre-Existing Precision Property) ---"
+        f"\n--- [{name}] B. Production {dev_label} bfloat16 vs Baseline CPU FP32 (Pre-Existing Precision Property) ---"
     )
     print(f"Policy Max Abs Prob Diff:      {c_max_p_diff:.6f}  (Informational)")
     print(f"Top-1 Move Agreement:          {c_top1_pct:.2f}%  (Informational)")
@@ -345,7 +354,8 @@ def evaluate_dataset_metrics(
         assert b_min_cosine >= 0.9999, f"[{name}] Cosine similarity {b_min_cosine} breached 0.9999"
         assert not nan_inf_found, f"[{name}] NaN or Inf detected!"
         print(
-            f">>> [{name}] PASSED: All numeric tolerance thresholds satisfied against production GPU path."
+            f">>> [{name}] PASSED: All numeric tolerance thresholds satisfied against the "
+            f"production {dev_label} path."
         )
     else:
         assert b_top1_pct >= 99.9, f"[{name}] Batch top-1 agreement {b_top1_pct}% breached 99.9%"
@@ -355,8 +365,12 @@ def evaluate_dataset_metrics(
         )
         assert b_min_cosine >= 0.9999, f"[{name}] Cosine similarity {b_min_cosine} breached 0.9999"
         assert not nan_inf_found, f"[{name}] NaN or Inf detected!"
+        # Report the MEASURED numbers. The previous text hardcoded
+        # "99.95% / 0.0078 / 0.00098" regardless of what was computed (ZC-008).
         print(
-            f">>> [{name}] REPORTED: 99.95% Top-1 agreement, 0.0078 value max diff, 0.00098 value mean diff."
+            f">>> [{name}] REPORTED: {b_top1_pct:.2f}% Top-1 agreement, "
+            f"{b_max_v_diff:.6f} value max diff, {b_mean_v_diff:.6f} value mean diff "
+            f"(policy max diff {b_max_p_diff:.6f}; thresholds not asserted)."
         )
 
     return {
@@ -584,8 +598,38 @@ def verify_selfplay_invariants(num_games: int = 20) -> None:
     )
 
 
+def measurement_device_gate(cuda_available: bool, allow_cpu: bool) -> Optional[str]:
+    """Return a refusal message when a CPU-only measurement run was not requested.
+
+    ZC-040: this harness reports GPU precision numbers; silently falling back to
+    CPU while the headers said "GPU" made CPU-vs-CPU results look like GPU
+    precision. A CPU fallback is now an explicit opt-in, and every header is
+    labelled with the device actually used.
+    """
+    if cuda_available or allow_cpu:
+        return None
+    return (
+        "CUDA is unavailable. Refusing to report guardrail numbers as GPU measurements; "
+        "re-run with --allow-cpu to perform the CPU-vs-CPU comparison deliberately."
+    )
+
+
 def main():
+    import sys
+
     print("RUNNING COMPLETE TASK 4 CORRECTNESS GUARDRAILS...")
+    cuda_available = torch.cuda.is_available()
+    allow_cpu = "--allow-cpu" in sys.argv[1:]
+    refusal = measurement_device_gate(cuda_available, allow_cpu)
+    if refusal is not None:
+        print(f"ERROR: {refusal}")
+        raise SystemExit(2)
+    if not cuda_available:
+        print(
+            "WARNING: CUDA is not available. Guardrail 1 will compare CPU against CPU "
+            "and every result is labelled as such; do not report these numbers as GPU "
+            "precision results (ZC-040)."
+        )
     seed_everything(42)
     t0 = time.time()
 

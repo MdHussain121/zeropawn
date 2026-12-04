@@ -288,3 +288,102 @@ def test_concurrent_inference_never_observes_torn_model_state(tmp_path):
         expected_b = (version - 1) % 2 == 1  # v1=A, v2=B, v3=A, ...
         assert row0_is_b == expected_b, (version, row0_is_b)
         assert row1_is_b == expected_b, (version, row1_is_b)  # no per-row mixing
+
+
+def test_concurrent_load_state_dict_weights_never_observes_torn_state(tmp_path):
+    """ZC-133: Exercise production load_state_dict_weights under concurrent inference."""
+    ckpt_a = _save(tmp_path, "variant_a.pt", concentrated=False)
+    ckpt_b = _save(tmp_path, "variant_b.pt", concentrated=True)
+    sd_a = torch.load(ckpt_a, map_location="cpu", weights_only=True)["model"]
+    sd_b = torch.load(ckpt_b, map_location="cpu", weights_only=True)["model"]
+
+    s = InferenceServer(checkpoint_path=ckpt_a, device="cpu")
+    s.load_state_dict_weights(sd_b)  # v2 = B
+
+    def is_b(policy_row) -> bool:
+        return float(policy_row[0]) > 0.5
+
+    policy, _, version = _predict(s)
+    assert version == 2 and is_b(policy[0])
+
+    stop = threading.Event()
+    observed = []
+    errors = []
+
+    def reader():
+        try:
+            while not stop.is_set():
+                p, _, v = _predict(s, batch=2)
+                observed.append((v, is_b(p[0]), is_b(p[1])))
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    threads = [threading.Thread(target=reader) for _ in range(2)]
+    for t in threads:
+        t.start()
+    try:
+        for i in range(20):
+            sd = sd_a if i % 2 == 0 else sd_b
+            v = s.load_state_dict_weights(sd)
+            assert v == 3 + i
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=10)
+
+    assert not errors, errors
+    assert observed
+    for version, row0_is_b, row1_is_b in observed:
+        expected_b = (version - 1) % 2 == 1
+        assert row0_is_b == expected_b, (version, row0_is_b)
+        assert row1_is_b == expected_b, (version, row1_is_b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for sync_event reload test")
+def test_concurrent_load_state_dict_weights_cuda_sync_event(tmp_path):
+    """ZC-133: Exercise load_state_dict_weights with CUDA sync_event, bf16, and channels_last."""
+    ckpt_a = _save(tmp_path, "variant_a.pt", concentrated=False)
+    ckpt_b = _save(tmp_path, "variant_b.pt", concentrated=True)
+    sd_a = torch.load(ckpt_a, map_location="cpu", weights_only=True)["model"]
+    sd_b = torch.load(ckpt_b, map_location="cpu", weights_only=True)["model"]
+
+    s = InferenceServer(
+        checkpoint_path=ckpt_a, device="cuda", use_bfloat16=True, channels_last=True
+    )
+
+    def is_b(policy_row) -> bool:
+        return float(policy_row[0]) > 0.5
+
+    stop = threading.Event()
+    observed = []
+    errors = []
+
+    def reader():
+        try:
+            while not stop.is_set():
+                p, _, v = _predict(s, batch=2)
+                observed.append((v, is_b(p[0]), is_b(p[1])))
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    threads = [threading.Thread(target=reader) for _ in range(2)]
+    for t in threads:
+        t.start()
+    try:
+        for i in range(10):
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream())
+            sd = sd_b if i % 2 == 0 else sd_a
+            v = s.load_state_dict_weights(sd, sync_event=ev)
+            assert v == 2 + i
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=10)
+
+    assert not errors, errors
+    assert observed
+    for version, row0_is_b, row1_is_b in observed:
+        expected_b = version % 2 == 0
+        assert row0_is_b == expected_b, (version, row0_is_b)
+        assert row1_is_b == expected_b, (version, row1_is_b)

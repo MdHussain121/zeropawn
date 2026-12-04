@@ -156,10 +156,12 @@ def summarize_series(trials: List[Dict[str, Any]]) -> Dict[str, Any]:
     rsss = [t["proc_rss_mb"] for t in trials]
     rams = [t["free_ram_mb"] for t in trials]
 
+    ddof = 1 if len(sims) > 1 else 0
+    sims_std = float(np.std(sims, ddof=ddof))
     return {
         "sims_mean": float(np.mean(sims)),
-        "sims_std": float(np.std(sims)),
-        "sims_cv_pct": float(np.std(sims) / np.mean(sims) * 100.0) if np.mean(sims) > 0 else 0.0,
+        "sims_std": sims_std,
+        "sims_cv_pct": float(sims_std / np.mean(sims) * 100.0) if np.mean(sims) > 0 else 0.0,
         "batch_mean": float(np.mean(batches)),
         "wait_mean": float(np.mean(waits)),
         "gpu_mean": float(np.mean(gpus)),
@@ -177,31 +179,45 @@ def main():
 
     print("=== BENCHMARKING PIPELINED DISPATCHER AT CONCURRENCY 24 (ITEM 4) ===")
 
-    # 1. Baseline: OFF (3 trials)
-    print("\n--- Running Baseline: Pipelined OFF (3 trials) ---")
+    # Interleave OFF/ON trials in alternating AB/BA pairs to control for thermal/load drift (ZC-126).
+    print(f"\n--- Running Interleaved Trials ({args.trials} pairs: OFF vs ON) ---")
     off_trials = []
-    for idx in range(1, args.trials + 1):
-        off_trials.append(
-            run_pipelined_trial(
-                pipelined=False,
-                trial_idx=idx,
-                warmup_sec=args.warmup_sec,
-                counted_sec=args.counted_sec,
-            )
-        )
-
-    # 2. Candidate: ON (3 trials)
-    print("\n--- Running Candidate: Pipelined ON (3 trials) ---")
     on_trials = []
     for idx in range(1, args.trials + 1):
-        on_trials.append(
-            run_pipelined_trial(
-                pipelined=True,
-                trial_idx=idx,
-                warmup_sec=args.warmup_sec,
-                counted_sec=args.counted_sec,
+        if idx % 2 == 1:
+            off_trials.append(
+                run_pipelined_trial(
+                    pipelined=False,
+                    trial_idx=idx,
+                    warmup_sec=args.warmup_sec,
+                    counted_sec=args.counted_sec,
+                )
             )
-        )
+            on_trials.append(
+                run_pipelined_trial(
+                    pipelined=True,
+                    trial_idx=idx,
+                    warmup_sec=args.warmup_sec,
+                    counted_sec=args.counted_sec,
+                )
+            )
+        else:
+            on_trials.append(
+                run_pipelined_trial(
+                    pipelined=True,
+                    trial_idx=idx,
+                    warmup_sec=args.warmup_sec,
+                    counted_sec=args.counted_sec,
+                )
+            )
+            off_trials.append(
+                run_pipelined_trial(
+                    pipelined=False,
+                    trial_idx=idx,
+                    warmup_sec=args.warmup_sec,
+                    counted_sec=args.counted_sec,
+                )
+            )
 
     s_off = summarize_series(off_trials)
     s_on = summarize_series(on_trials)

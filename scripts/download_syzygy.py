@@ -306,7 +306,17 @@ def main():
         dtz_checksums = get_dtz_checksums()
         for fn in target_files:
             dtz_fn = fn[:-5] + ".rtbz" if fn.endswith(".rtbw") else fn + ".rtbz"
-            download_jobs.append((dtz_fn, dtz_checksums.get(dtz_fn, ""), BASE_URL_DTZ_HTTPS))
+            dtz_hash = dtz_checksums.get(dtz_fn)
+            if not dtz_hash:
+                # An empty digest made download_single_file skip verification and
+                # accept whatever the server returned (ZC-166).
+                print(
+                    f"ERROR: no DTZ checksum for {dtz_fn}; refusing to download an "
+                    "unverifiable tablebase file.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            download_jobs.append((dtz_fn, dtz_hash, BASE_URL_DTZ_HTTPS))
 
     t0 = time.time()
     results = {}

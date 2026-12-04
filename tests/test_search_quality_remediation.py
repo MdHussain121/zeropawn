@@ -536,7 +536,8 @@ def test_f12_warm_start_rejects_wrong_architecture(tmp_path):
     model = ChessNet(num_blocks=4, num_filters=32)
     torch.save({"model": model.state_dict(), "num_blocks": 4, "num_filters": 32, "step": 1}, p)
     _write_registry(tmp_path, [])
-    with pytest.raises(WarmStartValidationError, match="architecture"):
+    # Rejection is derived from the weight tensors, not the header (ZC-023).
+    with pytest.raises(WarmStartValidationError, match="weight tensors"):
         validate_warm_start(p, repo_root=tmp_path, allow_unverified=True)
 
 

@@ -169,6 +169,10 @@ def classify_optimizer_state(ckpt: Dict[str, Any]) -> str:
         if "momentum_buffer" in keys:
             content_class = "SGD"
         saw_any_keys = saw_any_keys or bool(keys)
+    if content_class == "unknown":
+        # A non-empty but unrecognized optimizer state must never be relabelled
+        # by a forged stamp (ZC-151).
+        return "unknown"
     if content_class is None:
         if saw_any_keys:
             content_class = "unknown"
@@ -462,6 +466,8 @@ class RLTrainer:
             random.seed(self.seed)
             np.random.seed(self.seed)
             torch.manual_seed(self.seed)
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(self.seed)
 
@@ -513,11 +519,12 @@ class RLTrainer:
         # Enable Tier 1 GPU cache on replay buffer if running on CUDA and available
         if self.device.type == "cuda" and hasattr(self.replay_buffer, "enable_gpu_cache"):
             if getattr(self.replay_buffer, "gpu_cache", None) is None:
-                gpu_cap = min(
-                    self.gpu_cache_capacity or getattr(self.replay_buffer, "capacity", 0),
-                    getattr(self.replay_buffer, "capacity", self.gpu_cache_capacity or 0),
-                )
-                self.replay_buffer.enable_gpu_cache(capacity=gpu_cap, device=self.device)
+                if not (self.gpu_cache_capacity is not None and self.gpu_cache_capacity <= 0):
+                    gpu_cap = min(
+                        self.gpu_cache_capacity or getattr(self.replay_buffer, "capacity", 0),
+                        getattr(self.replay_buffer, "capacity", self.gpu_cache_capacity or 0),
+                    )
+                    self.replay_buffer.enable_gpu_cache(capacity=gpu_cap, device=self.device)
 
         # Audit S2-09: the former "snapshot attribute aliases" block here
         # (``self.optimizer = self.optimizer`` and friends) was deleted — every
@@ -635,6 +642,9 @@ class RLTrainer:
           undone by the other stage.
         """
         path_str = str(path)
+        # ZC-066: set only when the buffer snapshot must be reconciled AFTER
+        # model/optimizer adoption succeeds.
+        pending_buffer_restore = False
         reset_step = bool(reset_step or warm_start)
         try:
             ckpt = torch.load(path, map_location=self.device, weights_only=True)
@@ -776,6 +786,7 @@ class RLTrainer:
                     "size": ckpt.get("buffer_size"),
                     "write_head": ckpt.get("buffer_write_head"),
                 }
+            pending_buffer_restore = False
             has_snapshot_apis = callable(
                 getattr(self.replay_buffer, "buffer_state", None)
             ) or callable(getattr(self.replay_buffer, "checkpoint_consistency", None))
@@ -802,12 +813,11 @@ class RLTrainer:
                     allow_override=allow_buffer_mismatch or reset_buffer or warm_start,
                 )
             else:
-                self._restore_buffer_state(
-                    ckpt,
-                    path_str,
-                    reset_buffer=reset_buffer,
-                    allow_mismatch=allow_buffer_mismatch,
-                )
+                # ZC-066: defer the mutating restore until model AND optimizer
+                # adoption have both succeeded. Restoring here rewrote the
+                # replay buffer and flushed meta.json even when
+                # model.load_state_dict failed moments later.
+                pending_buffer_restore = True
 
         # Snapshot in-memory state for atomic rollback on adoption failure (ZC-086)
         orig_model_state = {k: v.clone() for k, v in self.model.state_dict().items()}
@@ -905,6 +915,16 @@ class RLTrainer:
             self.step_num = int(ckpt.get("step", 0))
             self.last_push_step = int(ckpt.get("last_push_step", self.step_num))
 
+            if pending_buffer_restore:
+                # ZC-066: weights and optimizer are adopted; only now may the
+                # buffer snapshot be reconciled (and meta.json rewritten).
+                self._restore_buffer_state(
+                    ckpt,
+                    path_str,
+                    reset_buffer=reset_buffer,
+                    allow_mismatch=allow_buffer_mismatch,
+                )
+
             # Drive the shared scheduler to the resumed step so the optimizer LR and the
             # scheduler counter both match the trainer's checkpointed position.
             if scheduler_override:
@@ -963,6 +983,18 @@ class RLTrainer:
                         e,
                     )
             self._restore_cuda_rng_state(ckpt.get("cuda_rng_state"), path_str)
+            if ckpt.get("replay_buffer_rng") is not None and getattr(
+                self, "replay_buffer", None
+            ) is not None:
+                try:
+                    self.replay_buffer.set_rng_state(ckpt["replay_buffer_rng"])
+                except (RuntimeError, ValueError, TypeError, KeyError) as e:
+                    logger.warning(
+                        "Checkpoint '%s' replay-buffer RNG state could not be restored (%s); "
+                        "continuing with the current sampler state.",
+                        path_str,
+                        e,
+                    )
 
             if "model_version" in ckpt:
                 try:
@@ -970,7 +1002,14 @@ class RLTrainer:
                 except (TypeError, ValueError):
                     pass
                 if self.direct_server is not None:
-                    self.direct_server.model_version = self.model_version
+                    # Never move the server's version backwards: the checkpoint's
+                    # version is a floor, not an assignment, so a resumed run
+                    # keeps publishing monotonically after adopting weights
+                    # (ZC-074).
+                    self.direct_server.model_version = max(
+                        int(getattr(self.direct_server, "model_version", 0) or 0),
+                        int(self.model_version),
+                    )
         except Exception:
             self.model.load_state_dict(orig_model_state)
             self.optimizer.load_state_dict(orig_opt_state)
@@ -1642,6 +1681,13 @@ class RLTrainer:
             "numpy_rng_state": _safe_numpy_rng_state(),
             "python_rng_state": random.getstate(),
             "cuda_rng_state": self._cuda_rng_state(),
+            # Replay sampling state is part of run identity; without it a
+            # resumed run drew a different sample stream (ZC-119).
+            "replay_buffer_rng": (
+                self.replay_buffer.get_rng_state()
+                if getattr(self, "replay_buffer", None) is not None
+                else None
+            ),
         }
 
         # Whole update (step checkpoint + latest mirror) under one lock so two
@@ -1895,6 +1941,14 @@ class RLTrainer:
             else:
                 legal_mask = _legal_move_mask(full_visits)
             entropy_reg = _masked_policy_entropy(full_p_logits, legal_mask)
+            if getattr(self, "normalize_policy_by_batch", False):
+                # policy_loss divides by the FULL batch size, so the entropy
+                # bonus must carry the same denominator. Left normalized by
+                # n_full, entropy_reg was effectively scaled by B/n_full (up to
+                # 4x when only a quarter of the batch was full-search) (ZC-064).
+                entropy_reg = entropy_reg * (
+                    int(full_mask.sum().item()) / max(1, int(is_full.shape[0]))
+                )
         else:
             policy_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
             target_entropy_t = torch.tensor(0.0, device=self.device)
@@ -1903,8 +1957,10 @@ class RLTrainer:
         # WDL cross-entropy over every sampled position. Handles both class
         # probability targets (N, 3) and class index targets (N,) or (N, 1);
         # ignore_index=255 guards OUTCOME_UNAVAILABLE rows in tactical/human data.
+        has_value_targets = False
         if outcomes.is_floating_point() and outcomes.ndim >= 2 and outcomes.shape[-1] == 3:
             wdl_loss = F.cross_entropy(wdl_logits.float(), outcomes)
+            has_value_targets = bool((outcomes.sum(dim=-1) > 0).any())
         else:
             outcomes_idx = outcomes.long()
             if outcomes_idx.ndim > 1 and outcomes_idx.shape[-1] == 1:
@@ -1919,8 +1975,29 @@ class RLTrainer:
                 )
             if (outcomes_idx != 255).any():
                 wdl_loss = F.cross_entropy(wdl_logits.float(), outcomes_idx, ignore_index=255)
+                has_value_targets = True
             else:
                 wdl_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
+
+        if not bool(full_mask.any()) and not has_value_targets:
+            # Skip optimizer.step() on batches with zero policy and zero value
+            # targets so weight decay does not shrink weights on empty signal (ZC-207).
+            logger.warning("RL trainer batch has zero policy and zero value targets; skipping step")
+            self.optimizer.zero_grad(set_to_none=True)
+            self.skipped_step_count += 1
+            return {
+                "step": self.step_num,
+                "loss": 0.0,
+                "policy_loss": 0.0,
+                "wdl_loss": 0.0,
+                "entropy": 0.0,
+                "target_entropy": 0.0,
+                "entropy_bonus": self._current_entropy_bonus(step_for_lr),
+                "lr": self.optimizer.param_groups[0]["lr"],
+                "grad_norm": 0.0,
+                "skipped_nonfinite": True,
+                "skipped_empty_targets": True,
+            }
 
         current_entropy_bonus = self._current_entropy_bonus(step_for_lr)
         total_loss = policy_loss + 0.5 * wdl_loss - current_entropy_bonus * entropy_reg
@@ -1957,6 +2034,17 @@ class RLTrainer:
             return self._skipped_step_metrics(
                 policy_loss, wdl_loss, lr, full_mask, is_full, reason="non-finite gradients"
             )
+        # ZC-065: never apply a second optimizer step while the previous weights
+        # are still unpublished. A failed push leaves ``_weight_push_pending``
+        # set; retry it BEFORE stepping, and abort this step (dropping the fresh
+        # gradients) if it still fails. The run then fails loudly instead of
+        # training ahead on weights the inference server never adopted.
+        if getattr(self, "_weight_push_pending", False):
+            try:
+                self.push_weights()
+            except Exception:
+                self.optimizer.zero_grad(set_to_none=True)
+                raise
         self.optimizer.step()
         # ZC-202: Reset consecutive failure counter on successful step
         self.consecutive_failures = 0

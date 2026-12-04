@@ -148,9 +148,7 @@ class PositionData:
         # identically, so val dedup MUST key on the serialized bytes or
         # identical encoded states survive across splits (audit finding).
         self.state_key = (
-            state_key
-            if state_key is not None
-            else hashlib.md5(np.ascontiguousarray(planes).tobytes()).digest()
+            state_key if state_key is not None else canonical_position_key(planes)
         )
         self.legal_mask = legal_mask
         # Side to move: 1 = white, 0 = black. The 19-plane encoder is fully
@@ -159,6 +157,23 @@ class PositionData:
         # evaluation never has to guess it from ply parity (audit SLQ-13;
         # ply parity is invalid for FEN-rooted tactical rows).
         self.stm = 1 if stm else 0
+
+
+def canonical_position_key(planes) -> bytes:
+    """Position identity that ignores history-dependent planes.
+
+    Hashing all 32 planes included the t=-1 plane and the halfmove clock, so a
+    transposition with a different clock survived cross-split deduplication
+    (ZC-035). Key on the board/side/castling/en-passant planes only.
+    """
+    arr = np.ascontiguousarray(planes, dtype=np.float32)
+    h = hashlib.md5()
+    if arr.shape[0] >= 32:
+        h.update(arr[:12].tobytes())
+        h.update(arr[24:29].tobytes())
+    else:
+        h.update(arr[:17].tobytes())
+    return h.digest()
 
 
 def compute_legal_mask(cpp_game) -> np.ndarray:
@@ -223,7 +238,11 @@ def process_pgn_game(
         return game_id, split, []
 
     positions: list[PositionData] = []
-    cpp_game = zeropawn_cpp.ChessGame()
+    # Honour a non-standard starting position declared by the PGN headers;
+    # replaying every such game from STARTPOS produced illegal labels or
+    # silently truncated the game (ZC-036).
+    setup_fen = game.headers.get("FEN") if game.headers.get("FEN") else None
+    cpp_game = zeropawn_cpp.ChessGame(setup_fen) if setup_fen else zeropawn_cpp.ChessGame()
 
     for ply_num, uci_move in enumerate(mainline_uci):
         planes = zeropawn_cpp.encode_state(cpp_game)
@@ -298,57 +317,62 @@ def save_dataset_split(
     plies_path = data_dir / "plies.bin"
     masks_path = data_dir / "masks.bin"
     stm_path = data_dir / "stm.bin"
-    has_masks = all(p.legal_mask is not None for p in positions)
+    has_masks = bool(positions) and all(p.legal_mask is not None for p in positions)
 
-    planes_mm = np.memmap(
-        planes_path,
-        dtype=np.float32,
-        mode="w+",
-        shape=(num_samples, NUM_PLANES, BOARD_SIZE, BOARD_SIZE),
-    )
-    moves_mm = np.memmap(moves_path, dtype=np.int16, mode="w+", shape=(num_samples,))
-    outcomes_mm = np.memmap(outcomes_path, dtype=np.uint8, mode="w+", shape=(num_samples,))
-    game_ids_mm = np.memmap(game_ids_path, dtype=np.uint64, mode="w+", shape=(num_samples,))
-    plies_mm = np.memmap(plies_path, dtype=np.int16, mode="w+", shape=(num_samples,))
-    masks_mm = (
-        np.memmap(
-            masks_path,
-            dtype=np.uint8,
+    if num_samples == 0:
+        # Avoid np.memmap(..., shape=(0, ...)) which raises ValueError (ZC-186).
+        for p in (planes_path, moves_path, outcomes_path, game_ids_path, plies_path, stm_path):
+            p.write_bytes(b"")
+    else:
+        planes_mm = np.memmap(
+            planes_path,
+            dtype=np.float32,
             mode="w+",
-            shape=(num_samples, PositionData.MASK_PACKED_BYTES),
+            shape=(num_samples, NUM_PLANES, BOARD_SIZE, BOARD_SIZE),
         )
-        if has_masks
-        else None
-    )
-    stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="w+", shape=(num_samples,))
+        moves_mm = np.memmap(moves_path, dtype=np.int16, mode="w+", shape=(num_samples,))
+        outcomes_mm = np.memmap(outcomes_path, dtype=np.uint8, mode="w+", shape=(num_samples,))
+        game_ids_mm = np.memmap(game_ids_path, dtype=np.uint64, mode="w+", shape=(num_samples,))
+        plies_mm = np.memmap(plies_path, dtype=np.int16, mode="w+", shape=(num_samples,))
+        masks_mm = (
+            np.memmap(
+                masks_path,
+                dtype=np.uint8,
+                mode="w+",
+                shape=(num_samples, PositionData.MASK_PACKED_BYTES),
+            )
+            if has_masks
+            else None
+        )
+        stm_mm = np.memmap(stm_path, dtype=np.uint8, mode="w+", shape=(num_samples,))
 
-    try:
-        for i, pos in enumerate(positions):
-            planes_mm[i] = pos.planes
-            moves_mm[i] = pos.move_idx
-            outcomes_mm[i] = pos.outcome
-            game_ids_mm[i] = pos.game_id
-            plies_mm[i] = pos.ply
-            stm_mm[i] = pos.stm
+        try:
+            for i, pos in enumerate(positions):
+                planes_mm[i] = pos.planes
+                moves_mm[i] = pos.move_idx
+                outcomes_mm[i] = pos.outcome
+                game_ids_mm[i] = pos.game_id
+                plies_mm[i] = pos.ply
+                stm_mm[i] = pos.stm
+                if masks_mm is not None:
+                    masks_mm[i] = pos.legal_mask
+
+            planes_mm.flush()
+            moves_mm.flush()
+            outcomes_mm.flush()
+            game_ids_mm.flush()
+            plies_mm.flush()
+            stm_mm.flush()
             if masks_mm is not None:
-                masks_mm[i] = pos.legal_mask
-
-        planes_mm.flush()
-        moves_mm.flush()
-        outcomes_mm.flush()
-        game_ids_mm.flush()
-        plies_mm.flush()
-        stm_mm.flush()
-        if masks_mm is not None:
-            masks_mm.flush()
-    finally:
-        for mm in (planes_mm, moves_mm, outcomes_mm, game_ids_mm, plies_mm, masks_mm, stm_mm):
-            if mm is None:
-                continue
-            try:
-                mm._mmap.close()  # type: ignore[attr-defined]
-            except (AttributeError, ValueError, OSError):
-                logger.debug("memmap close failed", exc_info=True)
+                masks_mm.flush()
+        finally:
+            for mm in (planes_mm, moves_mm, outcomes_mm, game_ids_mm, plies_mm, masks_mm, stm_mm):
+                if mm is None:
+                    continue
+                try:
+                    mm._mmap.close()  # type: ignore[attr-defined]
+                except (AttributeError, ValueError, OSError):
+                    logger.debug("memmap close failed", exc_info=True)
 
     metadata = {
         "split": split_name,
@@ -733,11 +757,25 @@ def build_binary_dataset(
         test_part_paths = _write_candidate_split_parts(test_dir, final_test_positions)
 
         # Stage all splits' .part files before atomically promoting any split to .bin
+        if force:
+            stale_root_receipt = out_dir / "validation_receipt.json"
+            if stale_root_receipt.exists():
+                stale_root_receipt.unlink()
         for split_dir, part_paths in (
             (train_dir, train_part_paths),
             (val_dir, val_part_paths),
             (test_dir, test_part_paths),
         ):
+            if force:
+                for stale_name in (
+                    "value_targets.bin",
+                    "policy_targets.bin",
+                    "dtz_targets.bin",
+                    "validation_receipt.json",
+                ):
+                    stale_p = split_dir / stale_name
+                    if stale_p.exists():
+                        stale_p.unlink()
             for key, part_p in part_paths.items():
                 final_p = split_dir / f"{key}.bin"
                 if part_p.exists():

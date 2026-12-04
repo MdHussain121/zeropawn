@@ -110,3 +110,32 @@ def zeropawn_cpp():
 def repo_root():
     """Absolute path to the repository root."""
     return str(_repo_root)
+
+
+def pytest_sessionstart(session):  # noqa: ARG001
+    """Refuse to run with a shadowing native extension at the repo root.
+
+    ``pythonpath = ["."]`` makes the repository root importable, and
+    ``*.py[cod]`` in .gitignore hides a stray ``zeropawn_cpp*.pyd`` copied
+    there by hand, so such a file is importable, untracked, and silently wins
+    whenever the root is ahead of the build directories on sys.path. That is
+    exactly how an old extension (one without the non-finite evaluator
+    validation of ZC-049) was served during the audit: isolated runs passed,
+    the same test inside a larger process failed. Fail loudly instead.
+    """
+    stale = sorted(_repo_root.glob("zeropawn_cpp*.pyd")) + sorted(
+        _repo_root.glob("zeropawn_cpp*.so")
+    )
+    if stale:
+        names = ", ".join(p.name for p in stale)
+        raise pytest.UsageError(
+            f"stale native extension at the repository root ({names}) shadows the "
+            "build tree; it is gitignored, so remove it before running the suite"
+        )
+    loaded = sys.modules.get("zeropawn_cpp")
+    origin = Path(getattr(loaded, "__file__", "") or "").parent if loaded else None
+    if origin is not None and origin == _repo_root:
+        raise pytest.UsageError(
+            "zeropawn_cpp was imported from the repository root, not from a build "
+            "directory; remove the stray copy so the suite exercises the real build"
+        )

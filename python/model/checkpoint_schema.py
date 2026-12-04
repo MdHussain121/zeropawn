@@ -256,6 +256,27 @@ def validate_checkpoint_schema(
             f"required fields {sorted(missing)}; the artifact is incomplete and will not be "
             "accepted."
         )
+    if not verdict.is_legacy:
+        # Presence alone is not enough (ZC-104): a current-format checkpoint
+        # with ``provenance: None``/``{}`` or ``step: None`` used to pass and
+        # then break lineage accounting or resume arithmetic downstream.
+        problems: list[str] = []
+        provenance = ckpt.get("provenance")
+        if not isinstance(provenance, dict) or not provenance:
+            problems.append(f"provenance must be a non-empty mapping (got {provenance!r})")
+        step_value = ckpt.get("step")
+        if not isinstance(step_value, int) or isinstance(step_value, bool) or step_value < 0:
+            problems.append(f"step must be a non-negative integer (got {step_value!r})")
+        for dim in ("num_blocks", "num_filters"):
+            dim_value = ckpt.get(dim)
+            if not isinstance(dim_value, int) or isinstance(dim_value, bool) or dim_value <= 0:
+                problems.append(f"{dim} must be a positive integer (got {dim_value!r})")
+        if problems:
+            raise CheckpointSchemaError(
+                f"'{path}' declares current format {version} for family {family!r} but is "
+                f"invalid: {'; '.join(problems)}."
+            )
+
     if require_full_state and any(f not in ckpt for f in FULL_STATE_FIELDS):
         missing_state = [f for f in FULL_STATE_FIELDS if f not in ckpt]
         raise CheckpointSchemaError(

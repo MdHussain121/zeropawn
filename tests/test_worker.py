@@ -174,8 +174,12 @@ def test_concurrent_selfplay_worker(test_inference_client):
 
     import time
 
-    # Wait until at least 2 games complete
-    timeout = 60.0
+    # Wait until at least 2 games complete. Four concurrent games at 15 search
+    # simulations are CPU-bound and contend for inference threads, so a 60 s
+    # budget times out on a loaded machine (observed: 10-61 s standalone and a
+    # timeout inside a full-suite run). The budget is wall-clock slack for the
+    # loaded case; the assertion still requires two genuinely completed games.
+    timeout = 180.0
     start = time.time()
     while len(collected_summaries) < 2 and (time.time() - start) < timeout:
         time.sleep(0.5)

@@ -193,6 +193,34 @@ def _validate_arch(
                 logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled (ZC-284).", msg)
             else:
                 raise RuntimeError(msg)
+        # Check num_filters and SE-block consistency (ZC-203).
+        if (
+            stem_w is not None
+            and hasattr(stem_w, "shape")
+            and len(stem_w.shape) == 4
+            and int(stem_w.shape[0]) != int(num_filters)
+        ):
+            msg = (
+                f"Checkpoint '{path}' is inconsistent: expected {num_filters} filters "
+                f"but state_dict stem_conv has {stem_w.shape[0]}."
+            )
+            if relaxed:
+                logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled (ZC-284).", msg)
+            else:
+                raise RuntimeError(msg)
+        expected_se = getattr(model, "se_reduction", 0)
+        has_se_weights = "blocks.0.se.fc1.weight" in state
+        if "blocks.0.conv1.weight" in state and (
+            (has_se_weights and expected_se <= 0) or (not has_se_weights and expected_se > 0)
+        ):
+            msg = (
+                f"Checkpoint '{path}' SE-block mismatch: weights has_se={has_se_weights}, "
+                f"model se_reduction={expected_se}."
+            )
+            if relaxed:
+                logger.warning("[TRANSFER-LEARNING] %s Relaxed loading enabled (ZC-284).", msg)
+            else:
+                raise RuntimeError(msg)
 
 
 class WarmupCosineScheduler:
@@ -382,6 +410,9 @@ def train_step(
     accum_steps: int = 1,
     step_optimizer: bool = True,
     zero_grad: bool = True,
+    label_smoothing: float = 0.05,
+    value_loss_weight: float = 0.5,
+    policy_target_temp: float = 1.0,
 ) -> tuple[float, float, float, float, float, float, bool, Optional[dict[str, float]]]:
     """Single optimization step or accumulation micro-step.
 
@@ -419,11 +450,18 @@ def train_step(
         policy_target = batch.get("policy_target")
         if policy_target is not None:
             policy_target = policy_target.to(device, non_blocking=True).float()
+            if policy_target_temp != 1.0:
+                if policy_target_temp <= 0:
+                    raise ValueError(
+                        f"policy_target_temp must be > 0 (got {policy_target_temp})"
+                    )
+                sharpened = policy_target.clamp_min(0) ** (1.0 / float(policy_target_temp))
+                policy_target = sharpened / sharpened.sum(dim=-1, keepdim=True).clamp_min(1e-8)
             log_policy = F.log_softmax(policy_logits.float(), dim=-1)
             policy_loss = -(policy_target * log_policy).sum(dim=-1).mean()
         else:
             policy_loss = legal_masked_policy_loss(
-                policy_logits, moves, legal_mask, label_smoothing=0.05
+                policy_logits, moves, legal_mask, label_smoothing=label_smoothing
             )
 
         # Value loss: Cross-Entropy with soft WDL targets + mask for first 10 plies
@@ -439,7 +477,7 @@ def train_step(
         # so batches where most rows are masked (e.g. tactics 255) do not amplify
         # gradients on the few remaining valid rows.
         total_batch_size = max(1, planes.shape[0] * accum_steps)
-        wdl_loss_scaled = 0.5 * (valid_sum / float(total_batch_size))
+        wdl_loss_scaled = float(value_loss_weight) * (valid_sum / float(total_batch_size))
 
         policy_loss_scaled = policy_loss / accum_steps if accum_steps > 1 else policy_loss
         loss_to_backward = policy_loss_scaled + wdl_loss_scaled
@@ -448,7 +486,7 @@ def train_step(
         unscaled_wdl = (
             (valid_sum / valid_count) if valid_count > 0 else torch.tensor(0.0, device=device)
         )
-        unscaled_total = policy_loss + 0.5 * unscaled_wdl
+        unscaled_total = policy_loss + float(value_loss_weight) * unscaled_wdl
 
     if not torch.isfinite(loss_to_backward.detach()):
         logger.warning("Non-finite loss; skipping optimizer step")
@@ -473,7 +511,25 @@ def train_step(
     if step_optimizer:
         total_norm, value_norm = _grad_norms(model, device)
         grad_diag = {"total_grad_norm": total_norm, "value_grad_norm": value_norm}
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        clipped_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if not torch.isfinite(torch.as_tensor(clipped_norm)):
+            logger.warning(
+                "Supervised trainer produced non-finite gradient norm (%s); skipping optimizer step",
+                clipped_norm,
+            )
+            optimizer.zero_grad(set_to_none=True)
+            top1, top3 = compute_accuracy_topk(policy_logits, moves, topk=(1, 3))
+            entropy = compute_policy_entropy(policy_logits)
+            return (
+                float(unscaled_total.item()),
+                float(policy_loss.item()),
+                float(unscaled_wdl.item()),
+                top1,
+                top3,
+                entropy,
+                True,
+                grad_diag,
+            )
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
@@ -519,9 +575,6 @@ def evaluate(
             moves = batch["move"].to(device, non_blocking=True)
             value_targets = batch["value_target"].to(device, non_blocking=True)
             plies = batch["ply"].to(device, non_blocking=True)
-            batch_legal_mask = batch.get("legal_mask")
-            if batch_legal_mask is not None:
-                batch_legal_mask = batch_legal_mask.to(device, non_blocking=True)
             batch_sz = moves.size(0)
 
             autocast_context = (
@@ -566,11 +619,22 @@ def evaluate(
             "entropy": 0.0,
         }
 
+    policy_loss_avg = sum_policy_loss / total_samples
+    # Do not fabricate a 0.0 WDL loss when the split has no value-supervised
+    # rows: that made a WDL regression look like an improvement (ZC-157).
+    wdl_loss_avg = (
+        sum_wdl_loss / sum_wdl_masked_samples
+        if sum_wdl_masked_samples > 0
+        else float("nan")
+    )
+    total_loss = policy_loss_avg + (
+        0.5 * wdl_loss_avg if wdl_loss_avg == wdl_loss_avg else 0.0
+    )
     return {
-        "policy_loss": sum_policy_loss / total_samples,
-        "wdl_loss": sum_wdl_loss / max(1, sum_wdl_masked_samples),
-        "total_loss": (sum_policy_loss / total_samples)
-        + 0.5 * (sum_wdl_loss / max(1, sum_wdl_masked_samples)),
+        "policy_loss": policy_loss_avg,
+        "wdl_loss": wdl_loss_avg,
+        "wdl_supervised_samples": sum_wdl_masked_samples,
+        "total_loss": total_loss,
         "top1": (correct_top1 / total_samples) * 100.0,
         "top3": (correct_top3 / total_samples) * 100.0,
         "entropy": sum_entropy / total_samples,
@@ -892,6 +956,12 @@ def _build_run_metadata(
     }
 
 
+def scaled_initial_lr(base_lr: float, requested_batch: int, effective_batch: int) -> float:
+    """Linear LR scaling when derived microbatching changes the batch (ZC-156)."""
+    requested = max(1, int(requested_batch))
+    return float(base_lr) * (int(effective_batch) / requested)
+
+
 def train_supervised(
     train_dir: str | Path,
     val_dir: str | Path,
@@ -974,6 +1044,51 @@ def train_supervised(
             "receipt": gate.receipt,
         }
 
+    if tactics_dir is not None:
+        # The tactics stream feeds the same optimizer, so it must pass the same
+        # certification gate as train/val; it used to bypass it entirely
+        # (ZC-034).
+        require_validated_dataset(
+            Path(tactics_dir),
+            expected_role=None,
+            allow_uncertified=allow_uncertified_data,
+            deep=(verify_identity == "full"),
+            consumer="supervised-trainer[tactics]",
+        )
+
+    if Path(train_dir).resolve() == Path(val_dir).resolve():
+        raise ValueError(
+            f"train_dir and val_dir resolve to the same directory ({train_dir}); "
+            "a held-out split must be a different dataset (ZC-158)."
+        )
+    def _receipt_digest(rcpt: dict[str, Any], split_dir: Path) -> str:
+        if rcpt.get("files_digest"):
+            return str(rcpt["files_digest"])
+        files_map = rcpt.get("files") or {}
+        if not files_map:
+            return ""
+        prefix = f"{split_dir.name}/"
+        scoped = {
+            k[len(prefix) :]: v for k, v in files_map.items() if k.startswith(prefix)
+        }
+        if not scoped:
+            scoped = files_map
+        return hashlib.sha256(
+            json.dumps(scoped, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    if (
+        gate_receipts.get("train", {}).get("receipt")
+        and gate_receipts.get("val", {}).get("receipt")
+    ):
+        train_dg = _receipt_digest(gate_receipts["train"]["receipt"], Path(train_dir))
+        val_dg = _receipt_digest(gate_receipts["val"]["receipt"], Path(val_dir))
+        if train_dg and train_dg == val_dg:
+            raise ValueError(
+                "train and val carry the same validation receipt digest; the held-out split "
+                "is a copy of the training split (ZC-158)."
+            )
+
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
@@ -1015,6 +1130,18 @@ def train_supervised(
         else:
             accum_steps = 1
             micro_bs = effective_batch_size
+
+    if effective_batch_size != int(batch_size):
+        # The auto/derived batching silently changed the amount of work per
+        # optimizer step; apply the linear scaling rule instead of stepping the
+        # original LR (ZC-156).
+        base_lr = scaled_initial_lr(base_lr, int(batch_size), effective_batch_size)
+        logger.info(
+            "Effective batch size %d differs from requested %d; scaled base_lr to %.6g (linear rule)",
+            effective_batch_size,
+            int(batch_size),
+            base_lr,
+        )
 
     device_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     prec_str = "bfloat16 AMP" if device.type == "cuda" else "float32"
@@ -1166,6 +1293,13 @@ def train_supervised(
             num_workers=num_workers,
             pin_memory=(device.type == "cuda"),
         )
+        if len(train_loader) == 0:
+            # drop_last=True with a split smaller than one micro-batch used to
+            # train for zero steps and report success (ZC-210).
+            raise ValueError(
+                f"train split yields 0 batches (len={len(train_ds)}, micro_batch_size={micro_bs}); "
+                "provide more data or lower the micro batch size"
+            )
 
     model = ChessNet(
         in_channels=NUM_PLANES,
@@ -1187,10 +1321,12 @@ def train_supervised(
     if seed is not None:
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+        if device.type == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("highest")
     else:
         torch.backends.cudnn.benchmark = True if device.type == "cuda" else False
-    if device.type == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
-        torch.set_float32_matmul_precision("high")
+        if device.type == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
 
     decay_params = []
     no_decay_params = []
@@ -1392,6 +1528,11 @@ def train_supervised(
             filtered_keys = []
             shape_mismatches = []
             for k, v in ckpt_state.items():
+                if k.endswith("num_batches_tracked"):
+                    # BatchNorm bookkeeping is not a weight; copying it from a
+                    # foreign network desynchronises the running statistics it
+                    # is supposed to describe (ZC-072).
+                    continue
                 if k in model_state:
                     if hasattr(v, "shape") and hasattr(model_state[k], "shape") and v.shape == model_state[k].shape:
                         compatible_state[k] = v
@@ -1819,7 +1960,10 @@ def train_supervised(
                         optimizer,
                         scheduler,
                         global_step,
-                        epoch,
+                        # The max-steps early exit ends the current (0-indexed)
+                        # epoch, so record the completed epoch like the normal
+                        # end-of-epoch path (ZC-073).
+                        epoch + 1,
                         best_val_loss,
                         num_blocks=num_blocks,
                         num_filters=num_filters,
@@ -1888,7 +2032,10 @@ def train_supervised(
                     optimizer,
                     scheduler,
                     global_step,
-                    epoch,
+                    # The epoch just completed is epoch+1 (0-indexed counter),
+                    # so resuming from this checkpoint must not replay it
+                    # (ZC-073).
+                    epoch + 1,
                     best_val_loss,
                     num_blocks=num_blocks,
                     num_filters=num_filters,
@@ -1948,26 +2095,39 @@ def train_supervised(
         # checkpoint bug). A failure here is NEVER silent (finding CKP-07): it is
         # logged, recorded as an unsuccessful persistence event, reflected in the
         # run-status ledger, and re-raised so the run cannot look successful.
-        final_epoch = (
-            epoch + 1
-            if "epoch" in locals()
-            else (start_epoch + 1 if "start_epoch" in locals() else 0)
-        )
+        in_flight = sys.exc_info()[1]
+        if isinstance(in_flight, KeyboardInterrupt):
+            final_status = "interrupted"
+            failure_reason = None
+            final_epoch = (
+                epoch
+                if "epoch" in locals()
+                else (start_epoch if "start_epoch" in locals() else 0)
+            )
+        elif in_flight is not None:
+            final_status = "failed"
+            failure_reason = f"{type(in_flight).__name__}: {in_flight}"
+            final_epoch = (
+                epoch
+                if "epoch" in locals()
+                else (start_epoch if "start_epoch" in locals() else 0)
+            )
+        else:
+            final_status = "completed"
+            failure_reason = None
+            final_epoch = (
+                epoch + 1
+                if "epoch" in locals()
+                else (start_epoch if "start_epoch" in locals() else 0)
+            )
         final_step = (
             global_step
             if "global_step" in locals()
             else (start_step if "start_step" in locals() else 0)
         )
-        in_flight = sys.exc_info()[1]
-        if isinstance(in_flight, KeyboardInterrupt):
-            final_status = "interrupted"
-            failure_reason = None
-        elif in_flight is not None:
-            final_status = "failed"
-            failure_reason = f"{type(in_flight).__name__}: {in_flight}"
-        else:
-            final_status = "completed"
-            failure_reason = None
+        final_batch_idx = (
+            int(locals().get("current_batch_idx", 0) or 0) if in_flight is not None else 0
+        )
 
         # Advance run ledger to final_status before saving checkpoint so latest_checkpoint.pt
         # records run_state="completed" (or "failed"/"interrupted") in its metadata (ZC-025 / CKPT-02).
@@ -1985,7 +2145,13 @@ def train_supervised(
 
         save_error: Optional[BaseException] = None
         try:
-            if "model" in locals() and "optimizer" in locals() and "scheduler" in locals():
+            # KeyboardInterrupt handler already saved latest_checkpoint.pt with exact batch_idx.
+            if (
+                not isinstance(in_flight, KeyboardInterrupt)
+                and "model" in locals()
+                and "optimizer" in locals()
+                and "scheduler" in locals()
+            ):
                 save_checkpoint(
                     ckpt_dir / "latest_checkpoint.pt",
                     model,
@@ -1996,6 +2162,7 @@ def train_supervised(
                     best_val_loss if "best_val_loss" in locals() else float("inf"),
                     num_blocks=num_blocks if "num_blocks" in locals() else 12,
                     num_filters=num_filters if "num_filters" in locals() else 128,
+                    batch_idx=final_batch_idx,
                     run_metadata=run_metadata,
                     provenance=provenance if "provenance" in locals() else None,
                     artifact_ticket=artifact_ticket,

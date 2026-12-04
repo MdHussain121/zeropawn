@@ -392,5 +392,10 @@ def run_bench_default(args: argparse.Namespace) -> int:
     )
     setattr(args, "fast_sims", 10)
     setattr(args, "checkpoint_path", getattr(args, "checkpoint", None))
-    setattr(args, "output_dir", getattr(args, "output", "tmp/bench_out"))
+    # The bare `zeropawn bench` default for --output is a .json FILE path; it
+    # must not be handed to the sweep as an output directory (ZC-108).
+    _out = getattr(args, "output", None)
+    if not _out or str(_out).endswith(".json"):
+        _out = "tmp/bench_out"
+    setattr(args, "output_dir", _out)
     return run_selfplay_bench(args)

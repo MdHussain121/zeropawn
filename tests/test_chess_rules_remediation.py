@@ -273,7 +273,7 @@ class TestCRFenCounters:
 
     @pytest.mark.parametrize(
         "halfmove,fullmove",
-        [(0, 1), (100, 1), (255, 1), (0, 32768), (255, 32768)],
+        [(0, 1), (100, 1), (255, 1), (0, 32767), (255, 32767)],
     )
     def test_counter_boundaries_accepted(self, halfmove, fullmove):
         fen = f"4k3/8/8/8/8/8/8/4K3 w - - {halfmove} {fullmove}"

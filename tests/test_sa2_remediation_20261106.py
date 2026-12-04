@@ -326,6 +326,11 @@ def test_sa2_data_build_refuses_repository_critical_targets(tmp_path, monkeypatc
 def test_sa2_data_build_force_overrides_guard_and_plumbs_flag(tmp_path, monkeypatch):
     captured = {}
 
+    # Self-contained input: the guard otherwise hunts for a gitignored
+    # data/*.pgn corpus, which a checkout does not ship.
+    pgn = tmp_path / "games.pgn"
+    pgn.write_text('[Event "t"]\n\n1. e4 e5 *\n', encoding="utf-8")
+
     def fake_executor(script_rel_path, args, op_name, description, parameters=None, **kwargs):
         captured["args"] = list(args)
         return 0
@@ -335,7 +340,7 @@ def test_sa2_data_build_force_overrides_guard_and_plumbs_flag(tmp_path, monkeypa
     target.mkdir()
     (target / "planes.bin").write_bytes(b"\x00" * 64)
 
-    rc = run_build_dataset(_build_ns(str(target), force=True))
+    rc = run_build_dataset(_build_ns(str(target), force=True, pgn=str(pgn)))
     assert rc == 0
     assert captured["args"][-1] == "--force"
 
@@ -378,7 +383,9 @@ def test_data_clean_tmp_reports_actual_deletions(tmp_path, monkeypatch):
     with console.capture() as cap:
         rc = cd.run_data_clean_tmp(argparse.Namespace(yes=True))
     out = cap.get()
-    assert rc == 0
+    # ZC-183: a partially failed cleanup must also exit non-zero, while the
+    # summary still reports what was actually deleted.
+    assert rc == 1
     assert "2/3" in out, f"summary must report actual deletions, got: {out!r}"
     # Rich may soft-wrap the line; normalize whitespace before matching.
     flat = " ".join(out.split())

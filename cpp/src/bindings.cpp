@@ -51,6 +51,19 @@ zeropawn::AbortFn make_abort_fn(const py::object& abort_fn_obj) {
     };
 }
 
+// Evaluator state hand-off (audit BIND-02 / ZC-015): the callback gets an owned
+// snapshot of the state it is scoring. The old code cast the tree's own Game
+// with return_value_policy::reference, so a callback that kept the object read
+// node storage the search had already recycled (use-after-free), and a callback
+// that mutated it corrupted the live search tree.
+py::object evaluator_state_snapshot(const zeropawn::Game& state) {
+    std::unique_ptr<zeropawn::Game> copy = state.clone();
+    if (!copy) {
+        throw std::runtime_error("failed to snapshot evaluator state");
+    }
+    return py::cast(std::move(copy));
+}
+
 std::vector<float> extract_1d_policy(py::handle obj, int num_actions, bool strict_float32) {
     std::vector<float> policy;
     if (py::isinstance<py::array>(obj)) {
@@ -65,7 +78,7 @@ std::vector<float> extract_1d_policy(py::handle obj, int num_actions, bool stric
             arr = obj.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
         }
         auto info = arr.request();
-        if (info.ndim != 1 || static_cast<int>(info.shape[0]) != num_actions) {
+        if (info.ndim != 1 || info.shape[0] != static_cast<py::ssize_t>(num_actions)) {
             throw std::runtime_error("evaluator policy size must equal game.num_actions()");
         }
         if (info.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
@@ -75,7 +88,7 @@ std::vector<float> extract_1d_policy(py::handle obj, int num_actions, bool stric
         policy.assign(ptr, ptr + arr.size());
     } else {
         policy = obj.cast<std::vector<float>>();
-        if (static_cast<int>(policy.size()) != num_actions) {
+        if (policy.size() != static_cast<size_t>(num_actions)) {
             throw std::runtime_error("evaluator policy size must equal game.num_actions()");
         }
     }
@@ -227,9 +240,10 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
             // for the whole body — the afn incref, its capture copy, and the
             // closure/parameter decrefs all ran without the GIL.
             //
-            // Lifetime contract (remediation F-06): the Game wrapper handed to
-            // the evaluators is non-owning and valid only for the duration of
-            // the callback — it must never be stored. Callbacks must also not
+            // Lifetime contract (remediation F-06, fixed by ZC-015): the Game
+            // handed to the evaluators is an owned snapshot of the scored
+            // state, so storing it is safe and mutating it cannot reach the
+            // live tree. Callbacks must still not
             // re-enter the owning MCTS (search/clear/advance_root), which
             // would use a tree the search still holds raw pointers into
             // (THR-06). Batching note (remediation F-17): with
@@ -241,7 +255,8 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
             zeropawn::AbortFn abort = make_abort_fn(abort_fn_obj);
             zeropawn::Evaluator evaluator = [&eval_fn, &game](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
                 py::gil_scoped_acquire acquire;
-                py::object res = eval_fn(&g);
+                py::object py_state = evaluator_state_snapshot(g);
+                py::object res = eval_fn(py_state);
                 auto tuple = res.cast<py::tuple>();
                 if (tuple.size() != 2) {
                     throw std::runtime_error("evaluator must return a (policy, value) tuple of len 2");
@@ -260,7 +275,7 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                     py::gil_scoped_acquire acquire;
                     py::list py_games;
                     for (const auto* s : states) {
-                        py_games.append(py::cast(s, py::return_value_policy::reference));
+                        py_games.append(evaluator_state_snapshot(*s));
                     }
                     py::object res = batch_eval_fn(py_games);
                     auto list_res = res.cast<py::list>();
@@ -296,9 +311,10 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
             return result;
         }, py::arg("game"), py::arg("num_simulations"), py::arg("evaluator"),
            py::arg("batch_evaluator") = py::none(), py::arg("abort_fn") = py::none(),
-           "Run MCTS from `game`. The evaluator receives a non-owning Game wrapper that is\n"
-           "valid only for the duration of the callback (do not store it); callbacks must\n"
-           "not re-enter the owning MCTS. With batch_size > 1 and no batch_evaluator every\n"
+           "Run MCTS from `game`. The evaluator receives an owned snapshot of the state\n"
+           "it scores: keeping the object is safe, and mutating it cannot reach the live\n"
+           "search tree. Callbacks must not re-enter the owning MCTS. With batch_size > 1\n"
+           "and no batch_evaluator every\n"
            "leaf is evaluated individually (no batching benefit); pass batch_evaluator for\n"
            "batched inference or use search_batched.")
         .def("search_batched", [](zeropawn::MCTS& mcts, const zeropawn::Game& game, int num_simulations, py::object arg3, py::object arg4, py::object abort_fn_obj = py::none()) {
@@ -354,6 +370,9 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                 batch_fn = arg4.cast<py::function>();
             } else {
                 throw py::type_error("search_batched expects (game, num_simulations, batch_size, batch_evaluator) or (game, num_simulations, batch_evaluator, batch_size)");
+            }
+            if (batch_size <= 0) {
+                throw std::invalid_argument("batch_size must be positive");
             }
 
             int state_size = game.state_size();

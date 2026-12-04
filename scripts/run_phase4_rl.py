@@ -286,7 +286,7 @@ class Phase4Orchestrator:
         ),
         puzzle_csv_path: str = "data/puzzles/eval_certified_1200_1800.csv",
         openings_path: str = "data/openings/eval_openings_50.epd",
-        stockfish_path: str = "tools/stockfish.exe",
+        stockfish_path: Optional[str] = None,
         stockfish_nodes: int = 1000,
         # Opponent calibration (EV-01): full-strength Stockfish at 1000 nodes is
         # a floor opponent for the promotion match (measured 0/30 — the match
@@ -639,7 +639,7 @@ class Phase4Orchestrator:
         buf_dir = self.log_dir / "buffer"
         buf_meta = buf_dir / "meta.json"
         actual_capacity = buffer_capacity
-        if buf_meta.exists():
+        if not self.reset_buffer and buf_meta.exists():
             try:
                 with open(buf_meta, "r", encoding="utf-8") as f:
                     meta_json = json.load(f)
@@ -1045,7 +1045,9 @@ class Phase4Orchestrator:
                     import shutil
                     from python.model.checkpoint_registry import compute_sha256
 
-                    shutil.copyfile(active_checkpoint, best_eval_path)
+                    self._atomic_copy_artifact(
+                        active_checkpoint, best_eval_path, owner="phase4-bootstrap-baseline"
+                    )
                     self._best_eval_sha256 = compute_sha256(best_eval_path)
                     logger.info("[BOOTSTRAP] Copied warm-start baseline to %s (sha256=%s)", best_eval_path, self._best_eval_sha256[:16])
                 except Exception as exc:
@@ -1057,7 +1059,9 @@ class Phase4Orchestrator:
 
                     step0_ckpt = self.checkpoint_dir / "phase4_ckpt_v0_step0.pt"
                     self.trainer.save_checkpoint(step0_ckpt)
-                    shutil.copyfile(step0_ckpt, best_eval_path)
+                    self._atomic_copy_artifact(
+                        step0_ckpt, best_eval_path, owner="phase4-bootstrap-step0"
+                    )
                     self._best_eval_sha256 = compute_sha256(best_eval_path)
                     logger.info(
                         "[BOOTSTRAP] Saved step 0 checkpoint and initialized baseline at %s (sha256=%s)",
@@ -1066,6 +1070,26 @@ class Phase4Orchestrator:
                     )
                 except Exception as exc:
                     logger.warning("[BOOTSTRAP] Failed to bootstrap initial step 0 baseline: %s", exc)
+
+    def _atomic_copy_artifact(self, src, dst, *, owner: str) -> None:
+        """Copy ``src`` to ``dst`` atomically, under the artifact lock (ZC-144).
+
+        A plain ``shutil.copyfile`` writes the destination in place: a crash
+        (or a concurrent restart) could leave a truncated ``best_eval.pt`` that
+        every promotion then treats as the baseline.
+        """
+        import shutil
+
+        from python.common.artifacts import artifact_lock
+
+        dst = Path(dst)
+        tmp = dst.with_name(dst.name + ".tmp")
+        with artifact_lock(dst, timeout=15.0, owner=owner):
+            with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst)
+                fdst.flush()
+                os.fsync(fdst.fileno())
+            os.replace(tmp, dst)
 
     def _resume_run_state(self, checkpoint_path: Union[str, Path]) -> None:
         """Restore run orchestration state (e.g. baseline puzzle rate) on resume (ZC-088)."""
@@ -1079,7 +1103,9 @@ class Phase4Orchestrator:
 
         if restored_rate is None:
             try:
-                ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+                # weights_only=True: run state is plain containers/scalars and
+                # must never execute pickled code (ZC-038).
+                ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
                 if isinstance(ckpt, dict):
                     if ckpt.get("baseline_puzzle_rate") is not None:
                         restored_rate = float(ckpt["baseline_puzzle_rate"])
@@ -1111,6 +1137,63 @@ class Phase4Orchestrator:
     def _warm_start_info(self) -> Optional[dict]:
         """Backward-compatibility alias for self._warm_start_record (audit F-12)."""
         return self._warm_start_record
+
+    def _pacing_targets(self) -> tuple[int, int]:
+        """Return (steps_this_run, max_allowed_steps) for the pacing gate (ZC-056).
+
+        With ``--reset-buffer`` the resumed ``step_num`` and buffer total belong
+        to the previous run, so both are anchored at the first pacing check and
+        the gate compares this run's deltas. Otherwise the historical absolute
+        values are used (they are this run's values anyway).
+        """
+        if not hasattr(self, "_pacing_step_anchor"):
+            if self.reset_buffer:
+                self._pacing_step_anchor = int(self.trainer.step_num)
+                self._pacing_buffer_anchor = int(self.buffer.total_added)
+            else:
+                self._pacing_step_anchor = 0
+                self._pacing_buffer_anchor = 0
+        paced_steps = int(self.trainer.step_num) - int(self._pacing_step_anchor)
+        paced_positions = int(self.buffer.total_added) - int(self._pacing_buffer_anchor)
+        target_max_step = pacing_target_step(
+            paced_positions, self.trainer.batch_size, self.max_reuse_ratio
+        )
+        return paced_steps, target_max_step
+
+    def _find_recorded_baseline(self, target_games: int, is_resuming: bool) -> Optional[float]:
+        """Return the recorded baseline puzzle rate, or None (ZC-142).
+
+        A baseline row may be reused only by a resume of the exact model that
+        produced it, and only when the row is neither partial nor invalid. A
+        fresh run in a populated log dir therefore always re-runs Cycle 0.
+        """
+        if not is_resuming or not self.eval_csv_path.exists():
+            return None
+        baseline_sha = self._current_model_sha()
+        if not baseline_sha or baseline_sha == "unknown":
+            return None
+        with open(self.eval_csv_path, "r", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            for row in reader:
+                if not row or len(row) <= 24:
+                    continue
+                try:
+                    if int(row[13]) != target_games:
+                        continue
+                    row_sha = str(row[21] or "")
+                    partial = str(row[24] or "0").strip().lower()
+                    invalid = str(row[17] or "0").strip().lower()
+                    if partial not in ("0", "", "false", "none"):
+                        continue
+                    if invalid not in ("0", "", "false", "none"):
+                        continue
+                    if row_sha != baseline_sha:
+                        continue
+                    return float(row[5])
+                except (ValueError, IndexError):
+                    continue
+        return None
 
     def _select_resume_checkpoint(self) -> Optional[str]:
         """Pick the best RL-resumable checkpoint in ``checkpoint_dir``, or None.
@@ -1155,6 +1238,43 @@ class Phase4Orchestrator:
         if buffer is not None and hasattr(buffer, "buffer_id"):
             live_buffer_id = buffer.buffer_id
         allow_mismatch = bool(getattr(self, "allow_buffer_mismatch", False))
+        # ZC-055: a run that ended failed/safety-stopped/cancelled must never be
+        # resumed from one of its earlier periodic checkpoints. Collect the
+        # terminal run_ids once, from the checkpoints and the run summary.
+        failed_run_ids: set = set()
+        terminal_states = {
+            "failed",
+            "cancelled",
+            "canceled",
+            "corrupted",
+            "safety_stop",
+        }
+        for f in files:
+            try:
+                info0 = inspect_rl_checkpoint(f, expected_arch=(12, 128))
+            except Exception:
+                continue
+            if info0 is None:
+                continue
+            if str(info0.get("run_state", "")).lower() in terminal_states:
+                rid = info0.get("run_id")
+                if rid:
+                    failed_run_ids.add(str(rid))
+        try:
+            if self.run_summary_path.is_file():
+                with open(self.run_summary_path, "r", encoding="utf-8") as sf:
+                    sdata = json.load(sf)
+                if str(sdata.get("status", "")).lower() in terminal_states:
+                    rid = sdata.get("run_id")
+                    if rid:
+                        failed_run_ids.add(str(rid))
+        except Exception:
+            pass
+        if failed_run_ids:
+            logger.warning(
+                "[RESUME] terminal run_ids excluded from resume: %s", sorted(failed_run_ids)
+            )
+
         cur_blocks = getattr(self.server.model, "num_blocks", 12) if hasattr(self, "server") else 12
         cur_filters = getattr(self.server.model, "num_filters", 128) if hasattr(self, "server") else 128
         exp_arch = (cur_blocks, cur_filters)
@@ -1180,6 +1300,12 @@ class Phase4Orchestrator:
                 rejected.append(f"{f.name}: {reject_reason}")
                 continue
 
+            # Reject every checkpoint of a run id that ended terminally (ZC-055).
+            if info.get("run_id") is not None and str(info.get("run_id")) in failed_run_ids:
+                rejected.append(
+                    f"{f.name}: run_id={info.get('run_id')} belongs to a failed/cancelled run"
+                )
+                continue
             # Reject checkpoints marked failed, cancelled, or corrupted (ZC-087)
             run_state = info.get("run_state")
             if run_state is not None and str(run_state).lower() in (
@@ -1550,9 +1676,16 @@ class Phase4Orchestrator:
             },
         }
         try:
+            from python.common.artifacts import artifact_lock
+
             tmp = self.run_manifest_path.with_name(self.run_manifest_path.name + ".tmp")
-            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(tmp, self.run_manifest_path)
+            with artifact_lock(
+                self.run_manifest_path, timeout=15.0, owner="phase4-run-manifest"
+            ):
+                tmp.write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+                os.replace(tmp, self.run_manifest_path)
         except OSError as exc:
             logger.warning("[RUN] failed to write run manifest: %s", exc)
 
@@ -1602,9 +1735,16 @@ class Phase4Orchestrator:
             },
         }
         try:
+            from python.common.artifacts import artifact_lock
+
             tmp = self.run_summary_path.with_name(self.run_summary_path.name + ".tmp")
-            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(tmp, self.run_summary_path)
+            with artifact_lock(
+                self.run_summary_path, timeout=15.0, owner="phase4-run-summary"
+            ):
+                tmp.write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+                os.replace(tmp, self.run_summary_path)
         except OSError as exc:
             logger.warning("[RUN] failed to write run summary: %s", exc)
 
@@ -1659,10 +1799,16 @@ class Phase4Orchestrator:
                 False,
                 f"insufficient sample ({games} < {self.promotion_min_games} games)",
             )
-        if score < self.promotion_min_score:
+        # ZC-145: require a margin above the threshold so +1 sigma of puzzle
+        # jitter cannot flip the decision, and never accept a bare threshold
+        # pass without statistical evidence (checked below).
+        promotion_margin = float(getattr(self, "promotion_min_margin", 0.005))
+        required_score = self.promotion_min_score + promotion_margin
+        if score < required_score:
             return (
                 False,
-                f"engine score {score:.3f} < required {self.promotion_min_score:.3f}",
+                f"engine score {score:.3f} < required {required_score:.3f} "
+                f"(threshold {self.promotion_min_score:.3f} + margin {promotion_margin:.3f})",
             )
         if match_res.get("completed_games", games) < games:
             return (
@@ -1691,7 +1837,13 @@ class Phase4Orchestrator:
         if elo_lo is None and "elo_diff" in match_res and "elo_margin" in match_res:
             elo_lo = match_res["elo_diff"] - match_res["elo_margin"]
 
-        if elo_lo is not None and isinstance(elo_lo, (int, float)):
+        if score < 1.0:
+            if elo_lo is None or not isinstance(elo_lo, (int, float)):
+                return (
+                    False,
+                    "Elo 95% CI lower bound missing: a threshold-only promotion "
+                    "requires a positive elo_lo (ZC-145)",
+                )
             if elo_lo <= 0:
                 return (
                     False,
@@ -2368,8 +2520,17 @@ class Phase4Orchestrator:
                 )
 
         # Check 4: Sustained low GPU utilization (< 60%) (ZC-205: stall increases on zero GPU activity)
+        # A CPU-only run reports gpu_utilization = 0.0 forever, so this trigger
+        # used to abort healthy CPU training at ~step 6,000 (ZC-057). Only run it
+        # when a CUDA device is configured and nvidia-smi is actually available.
         gpu_util = telemetry.get("gpu_utilization", 0.0)
-        if gpu_util is not None and 0.0 <= float(gpu_util) < 60.0:
+        cuda_in_use = (
+            str(getattr(self, "train_device", "cpu")).lower() == "cuda"
+            or str(getattr(self, "infer_device", "cpu")).lower() == "cuda"
+        )
+        if not cuda_in_use or shutil.which("nvidia-smi") is None:
+            self.low_gpu_util_counter = 0
+        elif gpu_util is not None and 0.0 <= float(gpu_util) < 60.0:
             self.low_gpu_util_counter += 1
             if self.low_gpu_util_counter >= 120:  # sustained over 120 checks (~10 minutes)
                 self._note_trigger(
@@ -2824,18 +2985,13 @@ class Phase4Orchestrator:
             if target_games is None:
                 configured_openings = 1 if self.is_verify_mode else int(getattr(self, "eval_openings", 50))
                 target_games = configured_openings * 2
-            if self.eval_csv_path.exists():
-                with open(self.eval_csv_path, "r", encoding="utf-8") as f:
-                    reader = csv.reader(f)
-                    next(reader, None)
-                    for row in reader:
-                        if row and len(row) > 13:
-                            try:
-                                if int(row[13]) == target_games:
-                                    has_baseline_eval = True
-                                    latest_solve_rate = float(row[5])
-                            except (ValueError, IndexError):
-                                pass
+            # ZC-142: a populated log_dir must not donate another run's baseline.
+            # ``is_resuming`` is local to _bootstrap_baseline; derive it here.
+            resumed = bool(getattr(self, "_resumed_from", None))
+            recorded_baseline = self._find_recorded_baseline(target_games, resumed)
+            if recorded_baseline is not None:
+                has_baseline_eval = True
+                latest_solve_rate = recorded_baseline
             if latest_solve_rate is not None:
                 self.puzzle_solve_history.append(latest_solve_rate)
 
@@ -2956,10 +3112,8 @@ class Phase4Orchestrator:
                 # on warm start) against buffer production of THIS RUN — an inherited
                 # supervised counter must never hold the gate closed (PR-03: the Oct 26
                 # run idled ~100 minutes before its first step on exactly this bug).
-                target_max_step = pacing_target_step(
-                    self.buffer.total_added, self.trainer.batch_size, self.max_reuse_ratio
-                )
-                if self.trainer.step_num > target_max_step:
+                paced_steps, target_max_step = self._pacing_targets()
+                if paced_steps > target_max_step:
                     self._maybe_status()
                     time.sleep(0.02)  # Give self-play game threads CPU/GPU time to advance
                     continue
@@ -3073,6 +3227,7 @@ class Phase4Orchestrator:
 
         except SafetyTriggerException as ste:
             self._status_for_checkpoint = "SAFETY_STOP"
+            self._exit_reason = "safety"
             self.stop()
             emit_error(
                 error_block(
@@ -3083,29 +3238,34 @@ class Phase4Orchestrator:
                 )
             )
             self._print_summary("FAILED")
-            self._exit_reason = "safety"
             return 1
         except KeyboardInterrupt:
             logger.info("KeyboardInterrupt received. Stopping run cleanly...")
             self._event("SHUTDOWN", "Ctrl+C received; stopping cleanly")
             self._status_for_checkpoint = "INTERRUPTED"
+            self._exit_reason = "interrupted"
             self.stop()
             self._print_summary("INTERRUPTED")
-            self._exit_reason = "interrupted"
             return 0
         except Exception as e:
             return self._handle_unexpected_error(e)
         else:
             if getattr(self, "_watchdog_tripped", False):
                 self._status_for_checkpoint = "SAFETY_STOP"
+                self._exit_reason = "safety"
                 self.stop()
                 self._print_summary("FAILED")
-                self._exit_reason = "safety"
                 return 1
             self._status_for_checkpoint = "SUCCESS"
-            self.stop()
-            self._print_summary("SUCCESS")
             self._exit_reason = "ok"
+            self.stop()
+            # stop() records a failed final-artifact save; a run that could not
+            # persist its final checkpoint did not succeed (ZC-143).
+            if self._final_exit_code_after_success() != 0:
+                self._print_summary("FAILED")
+                self._exit_reason = "final_checkpoint_save_failed"
+                return 1
+            self._print_summary("SUCCESS")
             return 0
         finally:
             self.shutdown()
@@ -3114,6 +3274,7 @@ class Phase4Orchestrator:
         """Clean up after an unhandled exception and report it (always logs the traceback)."""
         logger.exception("Phase 4 run failed: %s", e)
         self._status_for_checkpoint = "FAILED"
+        self._exit_reason = "error"
         self.stop()
         emit_error(
             error_block(
@@ -3124,7 +3285,6 @@ class Phase4Orchestrator:
             )
         )
         self._print_summary("FAILED")
-        self._exit_reason = "error"
         return 1
 
     def _print_summary(self, status: str) -> None:
@@ -3147,6 +3307,10 @@ class Phase4Orchestrator:
         self._emit(status_line(fields))
         exit_code = 0 if status in ("SUCCESS", "INTERRUPTED") else 1
         self._emit(summary_block(status, elapsed, self._warnings, exit_code))
+
+    def _final_exit_code_after_success(self) -> int:
+        """0 only when the final artifact survived shutdown (ZC-143)."""
+        return 1 if getattr(self, "_final_checkpoint_failed", False) else 0
 
     def stop(self) -> None:
         """Stop worker, save final checkpoint, flush telemetry, janitor junk."""
@@ -3226,6 +3390,11 @@ class Phase4Orchestrator:
         except Exception as exc:
             logger.error("Final checkpoint save failed during shutdown: %s", exc)
             self._event("SHUTDOWN", f"final checkpoint failed: {exc}")
+            # ZC-143: a run that could not persist its final artifact did not
+            # succeed; report FAILED and exit non-zero.
+            self._status_for_checkpoint = "FAILED"
+            self._exit_reason = "final_checkpoint_save_failed"
+            self._final_checkpoint_failed = True
         try:
             # F-15: Ensure at least one telemetry row is logged and durably flushed before close
             if getattr(self, "metrics_tracker", None) is not None:
@@ -3283,7 +3452,17 @@ class Phase4Orchestrator:
             logger.error("Metrics close failed during shutdown: %s", exc)
         if hasattr(self, "buffer") and self.buffer is not None:
             try:
-                self.buffer.close()
+                if not getattr(self.worker, "_straggler_threads", None):
+                    self.buffer.close()
+                else:
+                    logger.warning(
+                        "Skipping buffer.close() because worker left straggler thread(s) alive; "
+                        "flushing metadata without unmapping memmaps."
+                    )
+                    if hasattr(self.buffer, "flush_to_disk"):
+                        self.buffer.flush_to_disk()
+                    if hasattr(self.buffer, "_save_meta"):
+                        self.buffer._save_meta(force=True)
             except Exception as exc:
                 logger.error("Buffer close failed during shutdown: %s", exc)
         # Audit S4-06: release the Syzygy tablebase file handles on shutdown.
@@ -3527,9 +3706,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly disable the UCI_Elo limit (legacy full-strength opponent).",
     )
+    def _sprt_max_games(value: str) -> int:
+        games = int(value)
+        if games != 0 and games < 100:
+            raise argparse.ArgumentTypeError(
+                "--promotion-sprt-max-games must be 0 (threshold gate only) or >= 100"
+            )
+        return games
+
     parser.add_argument(
         "--promotion-sprt-max-games",
-        type=int,
+        type=_sprt_max_games,
         default=0,
         help=(
             "Bounded SPRT games required before promotion (0 = threshold gate only). "
@@ -3712,6 +3899,7 @@ def main() -> None:
             device=args.device,
             train_device=args.train_device,
             infer_device=args.infer_device,
+            seed=args.seed,
             watchdog_rss_gb=args.watchdog_rss_gb,
             watchdog_free_ram_gb=args.watchdog_free_ram_gb,
             max_wait_ms=args.max_wait_ms,
@@ -3770,6 +3958,7 @@ def main() -> None:
             device=args.device,
             train_device=args.train_device,
             infer_device=args.infer_device,
+            seed=args.seed,
             watchdog_rss_gb=args.watchdog_rss_gb,
             watchdog_free_ram_gb=args.watchdog_free_ram_gb,
             max_wait_ms=args.max_wait_ms,

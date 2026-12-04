@@ -32,6 +32,21 @@ import zeropawn_cpp
 from python.model.connect4_net import Connect4Net
 
 
+def load_connect4_state_dict(model_path, device="cpu"):
+    """Load a Connect4 checkpoint's state dict, unwrapping metadata schemas (ZC-047).
+
+    train_connect4 saves ``{"model": state_dict, "checkpoint_type": ...}`` and
+    older artifacts use ``model_state_dict``; a raw state_dict must keep working.
+    """
+    checkpoint = torch.load(model_path, map_location=device, weights_only=True)
+    if isinstance(checkpoint, dict):
+        for key in ("model", "model_state_dict", "state_dict"):
+            payload = checkpoint.get(key)
+            if isinstance(payload, dict) and payload:
+                return payload
+    return checkpoint
+
+
 def evaluate_vs_random(model_path="models/connect4_model.pt", num_games=100, sims=50):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = Connect4Net().to(device)
@@ -40,8 +55,7 @@ def evaluate_vs_random(model_path="models/connect4_model.pt", num_games=100, sim
         # SA3-02: the artifact is a raw Connect4Net state_dict (tensors only),
         # so restrict deserialization to the weights_only unpickler; arbitrary
         # pickled objects in the file now fail closed instead of executing.
-        checkpoint = torch.load(model_path, map_location=device, weights_only=True)
-        model.load_state_dict(checkpoint.get("model", checkpoint))
+        model.load_state_dict(load_connect4_state_dict(model_path, device=device))
         print(f"Loaded trained weights from {model_path}")
     else:
         print("Model checkpoint not found, running with initial weights")

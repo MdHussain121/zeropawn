@@ -34,10 +34,20 @@ public:
     bool is_50_move_rule() const;
     bool is_insufficient_material() const;
     int half_move_clock() const;
-    // Halfmove clock + 2-fold repetition flag packed into one key (SR-02).
+    // Halfmove clock + repetition state + a hash of the full played-move history
+    // packed into one key (SR-02, ZC-141).
+    //
+    // The clock and the immediate-repetition flag alone aliased distinct move
+    // histories: two games can share board, clock and is_repetition(1) yet differ
+    // in whether a descendant move completes a third repetition. Including the
+    // multiset hash of every position already reached makes such histories (and
+    // therefore their draw status) distinct, so a retained subtree is never
+    // reused for a position whose repetitions differ.
     uint64_t draw_history_key() const override {
-        return (static_cast<uint64_t>(half_move_clock()) << 1)
+        uint64_t key = history_hash_ * 0x9E3779B97F4A7C15ULL;
+        key ^= (static_cast<uint64_t>(half_move_clock()) << 1)
              | static_cast<uint64_t>(is_repetition(1) ? 1u : 0u);
+        return key;
     }
     int full_move_number() const;
     // Number of moves applied in this game object (exact ply count, unlike the
@@ -86,6 +96,9 @@ private:
     chess::Board prev_board_;
     bool has_prev_board_ = false;
     std::vector<chess::Move> move_history_;
+    // Order-insensitive multiset hash of the hashes of all positions reached by
+    // moves in this game (repetition depends on multiplicities, not order).
+    uint64_t history_hash_ = 0;
 };
 
 uint64_t compute_perft(chess::Board& board, int depth);

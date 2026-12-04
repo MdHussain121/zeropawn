@@ -122,8 +122,8 @@ def test_tactical_builder_synthetic_smoke(synthetic_puzzle_csv: Path, tmp_path: 
             assert torch.allclose(sample["value_target"], torch.zeros(3)), (
                 f"Tactical value target was not masked: {sample['value_target']}"
             )
-            # Sentinel outcome remapped to -1
-            assert sample["outcome"].item() == -1
+            # Sentinel outcome is preserved, not remapped to -1 (ZC-167)
+            assert sample["outcome"].item() == OUTCOME_UNAVAILABLE
             # Ply reset to 0 for tactical positions
             assert sample["ply"].item() == 0
             # Explicit boolean is_tactical flag

@@ -198,6 +198,32 @@ def build_opening_dataset(
             val_samples = [s for s in val_samples if id(s) not in transfer_set]
             test_samples = [s for s in test_samples if id(s) not in transfer_set]
 
+    # Cross-split position deduplication (ZC-135): train > val > test precedence
+    seen_states: set[bytes] = set()
+    dedup_train: List[Dict[str, Any]] = []
+    for s in train_samples:
+        key = s["planes"].tobytes()
+        if key not in seen_states:
+            seen_states.add(key)
+            dedup_train.append(s)
+    train_samples = dedup_train
+
+    dedup_val: List[Dict[str, Any]] = []
+    for s in val_samples:
+        key = s["planes"].tobytes()
+        if key not in seen_states:
+            seen_states.add(key)
+            dedup_val.append(s)
+    val_samples = dedup_val
+
+    dedup_test: List[Dict[str, Any]] = []
+    for s in test_samples:
+        key = s["planes"].tobytes()
+        if key not in seen_states:
+            seen_states.add(key)
+            dedup_test.append(s)
+    test_samples = dedup_test
+
     if not train_samples:
         raise RuntimeError("No qualified opening samples found to build dataset.")
 
@@ -402,6 +428,7 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
         "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
         "split": split_name,
         "kind": "openings",
+        "role": "unified",
         "schema_version": CURRENT_SCHEMA_VERSION,
     }
     with open(meta_path, "w", encoding="utf-8") as f:

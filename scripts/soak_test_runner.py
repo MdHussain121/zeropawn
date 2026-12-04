@@ -87,6 +87,11 @@ class SoakTestOrchestrator:
         self.csv_path = self.log_dir / "soak_memory.csv"
 
         self.stop_event = threading.Event()
+        self._telemetry_lock = threading.RLock()
+        self._telemetry_closed = False
+        self._monitor_thread: Optional[threading.Thread] = None
+        self._hb_thread: Optional[threading.Thread] = None
+        self._hb_stop: Optional[threading.Event] = None
         self.start_time = time.time()
 
         # Sink admission telemetry (SR-01 guard, see sink() below).
@@ -325,17 +330,22 @@ class SoakTestOrchestrator:
             self.metrics_tracker.total_games,
             self.server.model_version,
         ]
-        with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(row)
+        with self._telemetry_lock:
+            if self._telemetry_closed:
+                return
+            with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(row)
 
-        # Write to TensorBoard
-        self.metrics_tracker.writer.add_scalar("memory/rss_mb", rss_mb, global_step=step)
-        self.metrics_tracker.writer.add_scalar(
-            "memory/vram_used_mb", vram_used_mb, global_step=step
-        )
-        self.metrics_tracker.writer.add_scalar("memory/rss_delta_mb", rss_delta, global_step=step)
-        self.metrics_tracker.writer.add_scalar("memory/vram_delta_mb", vram_delta, global_step=step)
+            # Write to TensorBoard
+            self.metrics_tracker.writer.add_scalar("memory/rss_mb", rss_mb, global_step=step)
+            self.metrics_tracker.writer.add_scalar(
+                "memory/vram_used_mb", vram_used_mb, global_step=step
+            )
+            self.metrics_tracker.writer.add_scalar("memory/rss_delta_mb", rss_delta, global_step=step)
+            self.metrics_tracker.writer.add_scalar(
+                "memory/vram_delta_mb", vram_delta, global_step=step
+            )
 
     def _memory_monitor_loop(self) -> None:
         """Background thread running memory logger every 10 minutes."""
@@ -374,11 +384,13 @@ class SoakTestOrchestrator:
         self.worker.start()
 
         monitor_thread = threading.Thread(target=self._memory_monitor_loop, daemon=True)
+        self._monitor_thread = monitor_thread
         monitor_thread.start()
 
         # Heartbeat for the long silent stretches between memory logs.
         hb = Heartbeat(30.0)
         hb_stop = threading.Event()
+        self._hb_stop = hb_stop
 
         def _beat() -> None:
             while not hb_stop.wait(1.0):
@@ -387,6 +399,7 @@ class SoakTestOrchestrator:
                     emit_report(line)
 
         hb_thread = threading.Thread(target=_beat, daemon=True)
+        self._hb_thread = hb_thread
         hb_thread.start()
 
         # Initial memory log at t=0
@@ -435,11 +448,13 @@ class SoakTestOrchestrator:
 
                 # Periodic telemetry flush every 50 steps
                 if step % 50 == 0:
-                    self.metrics_tracker.log_step(
-                        step=step,
-                        buffer_size=len(self.buffer),
-                        model_version=self.server.model_version,
-                    )
+                    with self._telemetry_lock:
+                        if not self._telemetry_closed:
+                            self.metrics_tracker.log_step(
+                                step=step,
+                                buffer_size=len(self.buffer),
+                                model_version=self.server.model_version,
+                            )
 
                 time.sleep(0.005)
 
@@ -462,11 +477,18 @@ class SoakTestOrchestrator:
         logger.info("Shutting down workers and saving final checkpoint...")
         emit_report(event_line("SHUTDOWN", "stopping workers, saving final checkpoint"))
         self.stop_event.set()
+        if getattr(self, "_hb_stop", None) is not None:
+            self._hb_stop.set()
+        for t in (getattr(self, "_monitor_thread", None), getattr(self, "_hb_thread", None)):
+            if t is not None and t.is_alive():
+                t.join(timeout=5.0)
         self.worker.stop()
         final_ckpt = self.trainer.save_checkpoint(self.checkpoint_dir / "soak_final_checkpoint.pt")
-        # Final memory log
+        # Final memory log before closing SummaryWriter/CSV (ZC-159)
         self.log_memory(step=self.trainer.step_num)
-        self.metrics_tracker.close()
+        with self._telemetry_lock:
+            self._telemetry_closed = True
+            self.metrics_tracker.close()
         # Explicitly close buffer memory-mapped files (ZC-299)
         if hasattr(self, "buffer") and self.buffer is not None:
             try:
@@ -491,7 +513,31 @@ class SoakTestOrchestrator:
                 logger.info("Cleaned up soak test replay buffer directory.")
 
 
+def _install_signal_handlers() -> None:
+    """Route SIGTERM/SIGINT through the graceful shutdown path (ZC-075).
+
+    Only Ctrl+C was handled; a SIGTERM from a supervisor or script killed the
+    process without the final checkpoint, losing up to 30 minutes of training.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def _graceful(signum, _frame):
+        logger.warning("Received signal %s; shutting down gracefully", signum)
+        raise KeyboardInterrupt
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _graceful)
+        except (ValueError, OSError):
+            logger.debug("Could not install %s handler on this platform", sig_name)
+
+
 def main() -> None:
+    _install_signal_handlers()
     parser = argparse.ArgumentParser(description="72-Hour Soak Test Runner with Memory Logging")
     parser.add_argument(
         "--max-hours", type=float, default=72.0, help="Total soak duration in hours (default 72.0)"

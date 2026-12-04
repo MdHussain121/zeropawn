@@ -228,6 +228,9 @@ def test_synthetic_end_to_end_pipeline(tmp_path):
     ckpt_data = torch.load(best_ckpt, map_location="cpu", weights_only=True)
     assert "model" in ckpt_data
     assert "metadata" in ckpt_data
+    # ZC-073: the max_steps early exit ends the first (0-indexed) epoch, so the
+    # best checkpoint must record the completed epoch as 1, not 0.
+    assert ckpt_data["epoch"] == 1
     assert ckpt_data["metadata"]["architecture"] == "2 ResBlocks x 32 Filters"
     assert ckpt_data.get("checkpoint_type") == "supervised"
     assert ckpt_data.get("_optimizer_type") == "AdamW"

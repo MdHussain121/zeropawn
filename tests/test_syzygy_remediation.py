@@ -23,6 +23,8 @@ import shutil
 import tempfile
 import urllib.error
 from pathlib import Path
+
+from tests._env_requirements import require_syzygy_tables
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
@@ -402,6 +404,7 @@ class TestSY05SingletonLifecycle:
         assert adj1 is adj2
 
     def test_path_change_closes_previous_handle(self):
+        require_syzygy_tables()
         TablebaseAdjudicator.reset_instance()
         adj1 = TablebaseAdjudicator.get_instance(TB_PATH)
         assert adj1.tablebase is not None
@@ -418,6 +421,7 @@ class TestSY05SingletonLifecycle:
         assert adj_restored.tablebase is not None
 
     def test_explicit_close_and_context_manager(self):
+        require_syzygy_tables()
         with TablebaseAdjudicator(tablebase_path=TB_PATH) as adj:
             assert adj.tablebase is not None
         assert adj.tablebase is None
@@ -468,6 +472,7 @@ class TestSY07ToolingAndProvenance:
     """Verifies CWD-independent path resolution, exit codes, and network error semantics."""
 
     def test_tablebase_adjudicator_resolves_relative_path_from_subdirs(self):
+        require_syzygy_tables()
         # Even if CWD is changed, "data/syzygy" resolves relative to repo root
         cwd = Path.cwd()
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -480,6 +485,7 @@ class TestSY07ToolingAndProvenance:
                 os.chdir(cwd)
 
     def test_syzygy_generator_resolves_relative_path_from_subdirs(self):
+        require_syzygy_tables()
         cwd = Path.cwd()
         with tempfile.TemporaryDirectory() as tmp_dir:
             try:

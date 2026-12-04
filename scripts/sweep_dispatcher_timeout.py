@@ -194,11 +194,12 @@ def main():
         logger.info("Saved screening report to %s", out_file)
         return
 
-    logger.info("=== PHASE 2: CONFIRMING TOP 2 CONFIGURATIONS (3 runs each) ===")
+    logger.info("=== PHASE 2: CONFIRMING TOP 2 CONFIGURATIONS (3 runs each, preserving trial 1) ===")
     confirmation_results = {}
+    screening_by_t = {r["timeout_ms"]: r for r in screening_results}
     for t_ms in top2:
-        trials = []
-        for idx in range(1, 4):
+        trials = [screening_by_t[t_ms]] if t_ms in screening_by_t else []
+        for idx in range(2, 4):
             r = run_single_timeout_trial(
                 timeout_ms=t_ms,
                 trial_idx=idx,

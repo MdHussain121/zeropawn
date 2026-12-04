@@ -1209,12 +1209,16 @@ class SelfPlayGame:
         return saved_positions, summary
 
     def close(self) -> None:
-        """Release C++ MCTS tree and NN evaluation cache."""
-        if hasattr(self, "mcts") and hasattr(self.mcts, "clear"):
-            try:
-                self.mcts.clear()
-            except Exception:
-                pass
+        """Release every C++ MCTS tree and NN evaluation cache this game owns."""
+        # The game holds a second (noise-free) MCTS for deterministic play; it
+        # kept its own tree and cache alive after close() (ZC-220).
+        for attr in ("mcts", "_mcts_no_noise"):
+            tree = getattr(self, attr, None)
+            if tree is not None and hasattr(tree, "clear"):
+                try:
+                    tree.clear()
+                except Exception:
+                    pass
 
 
 class SelfPlayWorker:
@@ -1253,8 +1257,14 @@ class SelfPlayWorker:
         book_path: Optional[str] = None,
         book_policy: str = "weighted_blend",
         book_max_ply: int = 30,
-        deterministic: bool = False,
+        deterministic: Optional[bool] = None,
     ) -> None:
+        # Seeded runs are meant to be reproducible, but the default path kept
+        # thread races, dynamic batching and bf16, so repeated seeded runs
+        # diverged (ZC-037). None = auto: deterministic whenever a seed is given;
+        # an explicit False still opts out.
+        if deterministic is None:
+            deterministic = seed is not None
         self.deterministic = deterministic
         self.search_mode = search_mode
         self.seed = seed
@@ -1264,6 +1274,21 @@ class SelfPlayWorker:
             num_concurrent_games = 1
             if hasattr(client, "server") and hasattr(client.server, "use_bfloat16"):
                 client.server.use_bfloat16 = False
+            # A seed alone was not enough: cuDNN autotuning, TF32 and a variable
+            # CPU thread pool still perturbed float reductions, so two seeded
+            # games diverged (ZC-037). Pin all three for deterministic runs.
+            try:
+                import torch as _torch
+
+                if _torch.cuda.is_available():
+                    _torch.backends.cudnn.deterministic = True
+                    _torch.backends.cudnn.benchmark = False
+                    _torch.backends.cuda.matmul.allow_tf32 = False
+                    _torch.backends.cudnn.allow_tf32 = False
+                    _torch.use_deterministic_algorithms(True, warn_only=True)
+                _torch.set_num_threads(1)
+            except Exception as _exc:  # pragma: no cover - environment dependent
+                logger.warning("Could not fully pin deterministic execution: %s", _exc)
         self.max_wait_ms = max_wait_ms
         self.pipelined = pipelined
         from python.eval.match_runner import check_search_mode
@@ -1333,6 +1358,28 @@ class SelfPlayWorker:
         self._stop_lock = threading.Lock()
         self._stopped = False
         self.active_games: Dict[int, SelfPlayGame] = {}
+
+    def _sink_and_account(self, positions: list, summary: GameSummary, game_id: int) -> None:
+        """Deliver a game's positions, then count it only if delivery succeeded.
+
+        ZC-160: the counters used to be bumped before ``position_sink`` ran, so
+        positions dropped by a raising sink were still reported as generated
+        experience.
+        """
+        if self.position_sink is not None:
+            try:
+                self.position_sink(positions, summary)
+            except Exception:
+                logger.exception(
+                    "Worker %d game %d position_sink callback raised exception; keeping game runner alive",
+                    self.worker_id,
+                    game_id,
+                )
+                return
+        with self.counter_lock:
+            self.total_games_played += 1
+            self.total_positions_generated += len(positions)
+            self.total_simulations += summary.total_simulations
 
     @staticmethod
     def accepts_for_sink(summary: GameSummary) -> bool:
@@ -1441,10 +1488,14 @@ class SelfPlayWorker:
                 # wake-up path. Persistent failures stay visible through the
                 # aggregator's inference_failure_count/failed_flushes and the
                 # invalid_games counter.
+                if not self.running:
+                    # A shutdown wake-up is not an invalid game: the search was
+                    # cancelled, the game never produced a bad result (ZC-219).
+                    with self.counter_lock:
+                        self.aborted_games += 1
+                    break
                 with self.counter_lock:
                     self.invalid_games += 1
-                if not self.running:
-                    break
                 logger.warning(
                     "Game %d marked invalid after %s: %s",
                     game_id,
@@ -1484,20 +1535,7 @@ class SelfPlayWorker:
                 )
                 continue
 
-            with self.counter_lock:
-                self.total_games_played += 1
-                self.total_positions_generated += len(positions)
-                self.total_simulations += summary.total_simulations
-
-            if self.position_sink is not None:
-                try:
-                    self.position_sink(positions, summary)
-                except Exception:
-                    logger.exception(
-                        "Worker %d game %d position_sink callback raised exception; keeping game runner alive",
-                        self.worker_id,
-                        game_id,
-                    )
+            self._sink_and_account(positions, summary, game_id)
 
     def start(self) -> None:
         """Start batch aggregator and all concurrent game threads."""
@@ -1542,8 +1580,24 @@ class SelfPlayWorker:
             self._stopped = True
         self.running = False
         self.aggregator.stop()
+        # A 1 s join was routinely too short for 24 in-flight games; clearing the
+        # list then hid live threads while callers closed the replay buffer and
+        # the MCTS memory they were still using (ZC-076).
+        stragglers = []
         for t in self.threads:
-            t.join(timeout=1.0)
+            t.join(timeout=10.0)
+            if t.is_alive():
+                stragglers.append(t)
+        if stragglers:
+            logger.error(
+                "Worker %s: %d/%d game threads still alive after the 10s shutdown grace; "
+                "keeping their references (buffer close is unsafe)",
+                self.worker_id,
+                len(stragglers),
+                len(self.threads),
+            )
+            self._straggler_threads = stragglers
+            return
         self.threads.clear()
 
 

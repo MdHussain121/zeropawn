@@ -16,6 +16,8 @@ import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from tests._env_requirements import require_puzzle_csv
+
 import numpy as np
 import pytest
 import torch
@@ -158,6 +160,7 @@ def test_zc202_trainer_consecutive_failures_tracked(tmp_path):
 
 def test_zc202_orchestrator_preserves_failures_on_non_finite_skip(tmp_path):
     """ZC-202: Orchestrator preserves and increments _consecutive_train_failures on skipped_batch."""
+    require_puzzle_csv()
     log_dir = tmp_path / "runs"
     ckpt_dir = tmp_path / "ckpts"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -223,6 +226,7 @@ def test_zc202_orchestrator_preserves_failures_on_non_finite_skip(tmp_path):
 
 def test_zc204_baseline_eval_detection_from_config(tmp_path):
     """ZC-204: Baseline eval detection in CSV checks dynamic game count based on eval_openings config."""
+    require_puzzle_csv()
     log_dir = tmp_path / "runs_zc204"
     ckpt_dir = tmp_path / "ckpts_zc204"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -283,6 +287,7 @@ def test_zc204_baseline_eval_detection_from_config(tmp_path):
 
 def test_zc204_baseline_eval_detection_from_match_summary_json(tmp_path):
     """ZC-204: Baseline eval detection parses game count dynamically from match_summary.json when present."""
+    require_puzzle_csv()
     log_dir = tmp_path / "runs_zc204_json"
     ckpt_dir = tmp_path / "ckpts_zc204_json"
     matches_dir = log_dir / "matches"
@@ -361,6 +366,7 @@ def test_zc204_baseline_eval_detection_from_match_summary_json(tmp_path):
 
 def test_zc205_zero_gpu_utilization_advances_stall_counter(tmp_path, caplog):
     """ZC-205: 0.0% GPU utilization advances low_gpu_util_counter instead of resetting it."""
+    require_puzzle_csv()
     log_dir = tmp_path / "runs_zc205"
     ckpt_dir = tmp_path / "ckpts_zc205"
     log_dir.mkdir(parents=True, exist_ok=True)

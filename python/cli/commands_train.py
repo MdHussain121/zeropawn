@@ -1339,6 +1339,7 @@ def run_supervised_training(args: argparse.Namespace) -> int:
             verify_identity=getattr(args, "verify_identity", "full"),
             resume_weights_only=init_mode == "warm-start",
             override_schedule=bool(getattr(args, "override_schedule", False)),
+            device=device_resolved,
             policy_target_temp=getattr(args, "policy_target_temp", 0.5),
             label_smoothing=getattr(args, "label_smoothing", 0.05),
             value_loss_weight=getattr(args, "value_loss_weight", 0.5),

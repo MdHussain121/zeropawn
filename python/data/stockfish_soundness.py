@@ -38,7 +38,7 @@ class StockfishSoundnessEvaluator:
     def __init__(
         self,
         stockfish_path: Union[str, Path] = DEFAULT_STOCKFISH_PATH,
-        soundness_threshold_cp: float = -30.0,
+        soundness_threshold_cp: Optional[float] = None,
         allowable_drop_cp: float = 50.0,
         nodes: int = MIN_SOUNDNESS_NODES,
         threads: int = 1,
@@ -122,6 +122,11 @@ class StockfishSoundnessEvaluator:
                 if not evaluator.is_alive() and evaluator._line_queue.empty():
                     break
                 continue
+            # Aspiration-window bounds are not the position's score: a
+            # `score cp X upperbound` line only proves the true score is below X,
+            # so recording it as exact biased soundness both ways (ZC-069).
+            if "upperbound" in line_str or "lowerbound" in line_str:
+                continue
             if "score cp" in line_str:
                 parts = line_str.split()
                 try:
@@ -164,21 +169,41 @@ class StockfishSoundnessEvaluator:
             If Stockfish evaluation fails (timeout/crash/no bestmove),
             returns (None, None, None) (ZC-066). Caching is skipped for failed evaluations.
 
-            Soundness is defined by centipawn drop relative to parent position:
-            parent_score - child_score <= allowable_drop_cp (ZC-065).
+            Soundness is the centipawn-drop test relative to the parent
+            (parent_score - child_score <= allowable_drop_cp). When
+            ``soundness_threshold_cp`` is provided, the resulting score must
+            also clear that absolute bar; it is None by default, so the
+            historical drop-only contract is unchanged.
         """
         if move not in parent_board.legal_moves:
             raise ValueError(f"Move {move.uci()} is not legal in {parent_board.fen()}")
 
         nodes_budget = max(MIN_SOUNDNESS_NODES, nodes if nodes is not None else self.nodes)
-        cache_key = f"{parent_board.epd(en_passant='pawns')}_{parent_board.halfmove_clock}_{move.uci()}_{nodes_budget}"
+        # The threshold is part of the cached answer: `sound` is computed against
+        # ``allowable_drop_cp``, so a different threshold must not reuse the
+        # previous verdict (ZC-070).
+        cache_key = (
+            f"{parent_board.epd(en_passant='pawns')}_{parent_board.halfmove_clock}"
+            f"_{move.uci()}_{nodes_budget}"
+        )
 
         if cache_key in self.cache:
             entry = self.cache[cache_key]
-            cp = entry["cp"]
-            mate = entry.get("mate")
-            sound = entry["sound"]
-            return cp, mate, sound
+            # `sound` was computed against the threshold in force when it was
+            # stored. A different ``allowable_drop_cp`` must not reuse that
+            # verdict, so the entry is recomputed instead (ZC-070).
+            if (
+                "allowable_drop_cp" not in entry
+                or entry.get("allowable_drop_cp") != self.allowable_drop_cp
+                or "soundness_threshold_cp" not in entry
+                or entry.get("soundness_threshold_cp") != self.soundness_threshold_cp
+            ):
+                self.cache.pop(cache_key, None)
+            else:
+                cp = entry["cp"]
+                mate = entry.get("mate")
+                sound = entry["sound"]
+                return cp, mate, sound
 
         # Resolve parent position score for drop measurement (ZC-065)
         if parent_eval_cp is None:
@@ -213,7 +238,10 @@ class StockfishSoundnessEvaluator:
             cp = 0.0
             mate = None
             drop = parent_eval_cp - cp
-            sound = drop <= self.allowable_drop_cp
+            sound = drop <= self.allowable_drop_cp and (
+                self.soundness_threshold_cp is None
+                or cp >= self.soundness_threshold_cp
+            )
             self._cache_result(cache_key, cp, mate, sound)
             return cp, mate, sound
 
@@ -238,9 +266,25 @@ class StockfishSoundnessEvaluator:
             mate_for_mover = None
             score_mover_cp = -child_cp
 
-        # Measure soundness against parent position evaluation drop (ZC-065)
+        # Measure soundness against parent position evaluation drop (ZC-065).
+        # Re-evaluate borderline positions near allowable_drop_cp at 4x nodes (ZC-155).
         eval_drop = parent_eval_cp - score_mover_cp
-        is_sound = eval_drop <= self.allowable_drop_cp
+        if child_mate is None and abs(eval_drop - self.allowable_drop_cp) < 25.0:
+            deep_cp, deep_mate = self._evaluate_fen(
+                child.fen(), nodes=nodes_budget * 4, timeout=timeout
+            )
+            if deep_mate is not None:
+                mate_for_mover = -deep_mate
+                score_mover_cp = 10000.0 if mate_for_mover > 0 else -10000.0
+            elif deep_cp is not None:
+                score_mover_cp = -deep_cp
+            eval_drop = parent_eval_cp - score_mover_cp
+        # Both conditions matter: a small drop still lands unsound when the
+        # resulting position is below the absolute soundness bar (ZC-152).
+        is_sound = eval_drop <= self.allowable_drop_cp and (
+            self.soundness_threshold_cp is None
+            or score_mover_cp >= self.soundness_threshold_cp
+        )
 
         self._cache_result(cache_key, score_mover_cp, mate_for_mover, is_sound)
         return score_mover_cp, mate_for_mover, is_sound
@@ -250,6 +294,8 @@ class StockfishSoundnessEvaluator:
             "cp": cp,
             "mate": mate,
             "sound": sound,
+            "allowable_drop_cp": self.allowable_drop_cp,
+            "soundness_threshold_cp": self.soundness_threshold_cp,
             "timestamp": time.time(),
         }
         # Periodically persist cache

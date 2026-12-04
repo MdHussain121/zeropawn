@@ -18,6 +18,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from tests._env_requirements import require_puzzle_csv
+
 import pytest
 import torch
 
@@ -55,6 +57,7 @@ class TestStartupBlockersRemediation:
 
     def test_orchestrator_cold_start_construction(self, tmp_path):
         """F-12: Cold start (base_checkpoint='none') constructs without AttributeError."""
+        require_puzzle_csv()
         log_dir = tmp_path / "runs"
         ckpt_dir = tmp_path / "ckpts"
         orch = Phase4Orchestrator(
@@ -82,6 +85,7 @@ class TestStartupBlockersRemediation:
 
     def test_orchestrator_warm_start_info_property_compatibility(self, tmp_path):
         """F-12: _warm_start_info property returns _warm_start_record faithfully."""
+        require_puzzle_csv()
         log_dir = tmp_path / "runs"
         ckpt_dir = tmp_path / "ckpts"
         orch = Phase4Orchestrator(
@@ -256,6 +260,7 @@ class TestPipeliningAndConcurrencyOptions:
 
     def test_pipelined_flag_forwarded_to_worker(self, tmp_path):
         """F-01: Orchestrator accepts pipelined flag and sets attribute."""
+        require_puzzle_csv()
         log_dir = tmp_path / "runs"
         ckpt_dir = tmp_path / "ckpts"
         orch = Phase4Orchestrator(

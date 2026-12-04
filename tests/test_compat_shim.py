@@ -11,8 +11,10 @@ from python.model.chess_net import ChessNet
 
 def test_chessrl_cpp_shim_warning():
     """Verify importing chessrl_cpp issues a DeprecationWarning and provides full API."""
-    if "chessrl_cpp" in sys.modules:
-        del sys.modules["chessrl_cpp"]
+    # Clear both cache keys: the canonical module is ``python.chessrl_cpp``,
+    # and another test may already have imported it.
+    sys.modules.pop("chessrl_cpp", None)
+    sys.modules.pop("python.chessrl_cpp", None)
 
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")

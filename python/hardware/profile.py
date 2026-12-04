@@ -69,7 +69,10 @@ class HardwareProfile:
     @property
     def cpu_infer_latencies_ms(self) -> Dict[int, float]:
         val = self.calibration_report.get("cpu_infer_latency_ms", 0.0)
-        return {1: val if val is not None else 0.0}
+        # The CPU probe runs at batch 4; label the latency with that batch
+        # instead of a hard-coded 1 (ZC-128).
+        batch = int(self.calibration_report.get("cpu_infer_batch_size", 4) or 4)
+        return {batch: val if val is not None else 0.0}
 
     @property
     def cpu_latencies_ms(self) -> Dict[int, float]:
@@ -154,6 +157,19 @@ def load_profile(
             data = json.load(f)
         if data.get("schema_version") != PROFILE_SCHEMA_VERSION:
             return None
+        # A profile is only valid for the machine it was calibrated on. Loading
+        # an explicit path used to skip this check, so another host's tuned batch
+        # sizes were applied here (ZC-046).
+        expected_fp = compute_hardware_fingerprint(hw if hw is not None else detect_hardware())
+        if data.get("fingerprint") != expected_fp:
+            logger.warning(
+                "Ignoring hardware profile %s: fingerprint %s was calibrated for different "
+                "hardware (current %s).",
+                target_path,
+                data.get("fingerprint"),
+                expected_fp,
+            )
+            return None
         return HardwareProfile.from_dict(data)
     except Exception as e:
         logger.debug("Failed reading hardware profile from %s: %s", target_path, e)
@@ -196,7 +212,11 @@ def calibrate_and_create_profile(
 
     if hw.cuda_available and hw.gpu_count > 0:
         cc_major = hw.gpu_compute_capability[0] if hw.gpu_compute_capability else 0
-        vram_mb = hw.gpu_total_vram_mb
+        # Size workloads against memory that is actually free: total VRAM let the
+        # calibration overcommit on a GPU already holding another process's
+        # allocations, and the run then OOMed (ZC-047).
+        free_vram = getattr(hw, "gpu_free_vram_mb", 0.0) or 0.0
+        vram_mb = free_vram if free_vram > 0 else hw.gpu_total_vram_mb
         use_bf16 = cc_major >= 8  # Ampere/Ada Lovelace Tensor Cores
 
         # 1. Interactive UCI: low latency, crisp responsiveness
@@ -289,6 +309,28 @@ def calibrate_and_create_profile(
             precision="float32",
             rationale="CPU self-play with conservative concurrency",
         ).to_dict()
+
+    # Calibration that OOMed, timed out or warned cannot justify aggressive
+    # static batch sizes: clamp them and label the profile as unverified so
+    # consumers do not treat the numbers as measured (ZC-045).
+    # Only a calibration that actually ran on the GPU and failed to verify
+    # headroom justifies clamping; a skipped (CPU-only) run does not (ZC-045).
+    if (
+        hw.cuda_available
+        and hw.gpu_count > 0
+        and not report.skipped
+        and not report.vram_headroom_verified
+    ):
+        for name, wl in workloads.items():
+            # Batch size is the VRAM driver; concurrency is bounded by RAM and is
+            # sized separately, so only clamp the batch here.
+            wl["batch_size"] = min(int(wl.get("batch_size", 4)), 4)
+            wl["rationale"] = (
+                str(wl.get("rationale", "")) + " [unverified calibration: clamped]"
+            ).strip()
+        report.warnings.append(
+            "workload batch sizes clamped because calibration did not verify VRAM headroom"
+        )
 
     profile = HardwareProfile(
         schema_version=PROFILE_SCHEMA_VERSION,

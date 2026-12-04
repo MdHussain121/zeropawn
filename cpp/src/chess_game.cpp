@@ -35,7 +35,11 @@ uint64_t compute_perft(chess::Board& board, int depth) {
 ChessGame::ChessGame() : board_(chess::constants::STARTPOS) {}
 
 ChessGame::ChessGame(const std::string& fen) : board_(chess::constants::STARTPOS) {
-    set_fen(fen);
+    // Never silently substitute STARTPOS for an invalid FEN: callers then
+    // trained/evaluated on a different position than they asked for (ZC-208).
+    if (!set_fen(fen)) {
+        throw std::invalid_argument("ChessGame: invalid FEN: " + fen);
+    }
 }
 
 namespace {
@@ -143,7 +147,8 @@ std::string validate_fen_structure(std::string_view fen) {
     if (fields.size() >= 5 && !valid_counter(fields[4], 0, 255)) {
         return "invalid halfmove clock (must be an integer in [0, 255])";
     }
-    if (fields.size() >= 6 && !valid_counter(fields[5], 1, 32768)) {
+    // 32768 wraps the uint16_t ply counter to 1 on the next move (ZC-217).
+    if (fields.size() >= 6 && !valid_counter(fields[5], 1, 32767)) {
         return "invalid fullmove number (must be an integer in [1, 32768])";
     }
     return "";
@@ -235,6 +240,9 @@ bool ChessGame::set_fen(const std::string& fen) {
 
     board_ = temp;
     move_history_.clear();
+    // A loaded position has no move history to reason about; reset the rolling
+    // multiset hash so it never inherits a previous game's repetitions (ZC-141).
+    history_hash_ = 0;
     has_prev_board_ = false;
     return true;
 }
@@ -299,6 +307,19 @@ bool ChessGame::is_legal(const std::string& uci) const {
     return false;
 }
 
+namespace {
+// Multiplicative mix used to fold a position hash into the order-insensitive
+// multiset hash of reached positions (ZC-141).
+inline uint64_t mix_history_hash(uint64_t v) {
+    v ^= v >> 33;
+    v *= 0xFF51AFD7ED558CCDULL;
+    v ^= v >> 33;
+    v *= 0xC4CEB9FE1A85EC53ULL;
+    v ^= v >> 33;
+    return v;
+}
+}  // namespace
+
 bool ChessGame::make_move_uci(const std::string& uci) {
     if (!is_valid_uci_format(uci)) return false;
     const std::string norm_uci = normalize_uci(uci);
@@ -332,6 +353,7 @@ bool ChessGame::make_move_uci(const std::string& uci) {
     // EXACT en-passant policy, see compute_perft (remediation CR-01).
     board_.makeMove<true>(m);
     move_history_.push_back(m);
+    history_hash_ += mix_history_hash(board_.hash());
     return true;
 }
 
@@ -339,6 +361,7 @@ bool ChessGame::unmake_move() {
     if (move_history_.empty()) return false;
     chess::Move m = move_history_.back();
     move_history_.pop_back();
+    history_hash_ -= mix_history_hash(board_.hash());
     board_.unmakeMove(m);
     if (move_history_.empty()) {
         has_prev_board_ = false;
@@ -508,16 +531,20 @@ std::vector<int> ChessGame::legal_actions() const {
 
 ChessGame::TerminalAndActions ChessGame::evaluate_terminal_and_actions() const {
     TerminalAndActions res;
-    if (is_50_move_rule() || is_repetition(2) || is_insufficient_material()) {
-        res.is_terminal = true;
-        res.terminal_value = 0.0f;
-        return res;
-    }
+    // Checkmate/stalemate must be judged BEFORE draw rules: a mate delivered on
+    // the 100th halfmove, or with bare kings on the board, is a win, not a
+    // draw (FIDE; ZC-067). This also keeps the result identical to
+    // terminal_value().
     chess::Movelist moves;
     chess::movegen::legalmoves(moves, board_);
     if (moves.empty()) {
         res.is_terminal = true;
         res.terminal_value = board_.inCheck() ? -1.0f : 0.0f;
+        return res;
+    }
+    if (is_50_move_rule() || is_repetition(2) || is_insufficient_material()) {
+        res.is_terminal = true;
+        res.terminal_value = 0.0f;
         return res;
     }
     res.is_terminal = false;
@@ -581,6 +608,7 @@ void ChessGame::apply_action(int action) {
     // EXACT en-passant policy, see compute_perft (remediation CR-01).
     board_.makeMove<true>(m);
     move_history_.push_back(m);
+    history_hash_ += mix_history_hash(board_.hash());
 }
 
 bool ChessGame::is_terminal() const {

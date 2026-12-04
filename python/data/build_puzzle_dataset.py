@@ -119,7 +119,8 @@ def build_puzzle_dataset(
                     if max_rating is not None and rating > max_rating:
                         continue
                 except ValueError:
-                    pass
+                    # A non-integer rating must not bypass the rating band (ZC-116).
+                    continue
 
             fen = row[fen_col].strip()
             move_tokens = row[moves_col].strip().split()
@@ -144,9 +145,13 @@ def build_puzzle_dataset(
             except Exception:
                 continue
 
-            puzzle_fen = board.fen()
             try:
-                cpp_game = zeropawn_cpp.ChessGame(puzzle_fen)
+                # Encode through a game that actually played the opponent move:
+                # a fresh ChessGame(puzzle_fen) carries no history, so the
+                # has_prev_board planes (12-23, 31) disagreed with build_tactics
+                # for the same position (ZC-117).
+                cpp_game = zeropawn_cpp.ChessGame(fen)
+                cpp_game.make_move_uci(opp_move_uci)
                 planes = zeropawn_cpp.encode_state(cpp_game)
             except Exception as exc:
                 encode_errors += 1
@@ -157,6 +162,7 @@ def build_puzzle_dataset(
                 )
                 continue
 
+            puzzle_fen = board.fen()
             try:
                 sol_idx = zeropawn_cpp.move_to_index(cpp_game, sol_move_uci)
                 if not (0 <= sol_idx < NUM_ACTIONS):
@@ -302,6 +308,21 @@ def build_puzzle_dataset(
         ),
     }
     logger.info("%s", summary["certification_hint"])
+    # ZC-118: the record previously carried ``outputs: {}``, so the built
+    # shards could not be re-verified from provenance alone. Hash every
+    # written array plus metadata.json, as the other builders do.
+    output_hashes: Dict[str, Dict[str, str]] = {"train": {}, "val": {}, "test": {}}
+    for split_name, split_dir in (
+        ("train", train_dir),
+        ("val", val_dir),
+        ("test", test_dir),
+    ):
+        if not split_dir.is_dir():
+            continue
+        for array_file in sorted(split_dir.glob("*.bin")) + [split_dir / "metadata.json"]:
+            if array_file.is_file():
+                output_hashes[split_name][array_file.name] = sha256_file(array_file)
+
     BuildRecord(
         builder="python.data.build_puzzle_dataset.build_puzzle_dataset",
         source={"path": str(csv_path), "sha256": sha256_file(csv_path)},
@@ -323,6 +344,7 @@ def build_puzzle_dataset(
             "wdl_supervised": False,
         },
         counts={k: v for k, v in summary.items() if k not in ("output_dir", "certification_hint")},
+        outputs=output_hashes,
         git_commit=detect_git_commit(),
     ).write(output_dir)
     logger.info("Built tactical puzzle dataset: %s", summary)

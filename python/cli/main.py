@@ -323,7 +323,24 @@ def handle_interactive_command(args: argparse.Namespace) -> int:
         run_argument_builder(node)
         return 0
 
-    return run_interactive_menu()
+    # Thread the global --config through to Quick Run/Wizard (ZC-031).
+    return run_interactive_menu(config_path=getattr(args, "config", None))
+
+
+#: Global ``--config`` path captured by ``main`` before entering the
+#: interactive control center, so Quick Run/Wizard honour it (ZC-031).
+_INTERACTIVE_CONFIG_PATH: Optional[str] = None
+
+
+def with_global_config(tokens: List[str], config_path: Optional[str]) -> List[str]:
+    """Prepend ``--config <path>`` to a generated subcommand token list.
+
+    The interactive menu builds argv for the real parser; without the global
+    flag the subcommand's 5-tier resolution never saw the user's file.
+    """
+    if not config_path or "--config" in tokens:
+        return tokens
+    return ["--config", str(config_path), *tokens]
 
 
 def execute_operation_from_interactive(
@@ -426,6 +443,8 @@ def execute_operation_from_interactive(
                 f"use its own default model resolution."
             )
 
+    # Honour the global --config the menu was launched with (ZC-031).
+    tokens = with_global_config(tokens, _INTERACTIVE_CONFIG_PATH)
     console.print(f"[dim]Executing: zeropawn {' '.join(tokens)}[/dim]")
 
     try:
@@ -539,8 +558,14 @@ def launch_preset_quick(preset_id: str) -> int:
 
 
 def get_initial_params_for_op(op: OperationDef) -> Dict[str, Any]:
-    """Retrieve initial parameters for an operation, honoring resolved configuration tiers."""
-    from python.cli.config import resolve_configuration
+    """Retrieve initial parameters for an operation, honoring resolved configuration tiers.
+
+    Interactive Quick Run previously read any overridden value regardless of the
+    field's ``applicable_workflows``, so e.g. ``training.batch_size`` leaked into
+    ``puzzles eval`` (ZC-031). Values whose field does not apply to this command
+    are ignored and the operation's own default is used.
+    """
+    from python.cli.config import CONFIG_REGISTRY, resolve_configuration
 
     cmd_parts = op.direct_command.split()
     cmd_name = ""
@@ -558,7 +583,11 @@ def get_initial_params_for_op(op: OperationDef) -> Dict[str, Any]:
             flag_derived = arg.flag.lstrip("-").replace("-", "_")
             rec = resolved.get_record(flag_derived)
         if rec is not None and rec.is_override:
-            params[arg.name] = rec.effective_value
+            field = CONFIG_REGISTRY.get(getattr(rec, "key", ""))
+            applies = field is None or not field.applicable_workflows or (
+                cmd_name in field.applicable_workflows
+            )
+            params[arg.name] = rec.effective_value if applies else arg.default
         else:
             params[arg.name] = arg.default
     return params
@@ -699,7 +728,9 @@ def run_operation_selection_flow(op: OperationDef, active_model: Optional[Path])
 
         elif choice == "2":
             # Wizard
-            res = run_configuration_wizard(op, initial_model=active_model)
+            res = run_configuration_wizard(
+                op, initial_model=active_model, config_path=_INTERACTIVE_CONFIG_PATH
+            )
             if res is not None:
                 params, chosen_model = res
                 execute_operation_from_interactive(op, params, chosen_model)
@@ -773,8 +804,15 @@ def run_category_menu(category_id: int, active_model: Optional[Path]) -> None:
                 wait_for_enter("Press [Enter] to continue...")
 
 
-def run_interactive_menu() -> int:
-    """Rich-powered Interactive Control Center for ZeroPawn."""
+def run_interactive_menu(config_path: Optional[str] = None) -> int:
+    """Rich-powered Interactive Control Center for ZeroPawn.
+
+    ``config_path`` is the global ``--config`` file the menu was launched with;
+    it is threaded into Quick Run, the Wizard and generated subcommand argv
+    (ZC-031).
+    """
+    global _INTERACTIVE_CONFIG_PATH
+    _INTERACTIVE_CONFIG_PATH = config_path
     # Quiet lookup: the menu must render even when no designated default
     # exists; load paths surface the full diagnostic instead.
     active_model: Optional[Path] = try_get_default_model_path()
@@ -934,9 +972,44 @@ def run_interactive_menu() -> int:
     return 0
 
 
+#: Global options that consume the following argv token.
+_GLOBAL_VALUE_FLAGS = {"--config", "--preset"}
+
+
+def _invoked_uci(argv: List[str]) -> bool:
+    """True when the first positional token is the ``uci`` subcommand.
+
+    ZC-111: the previous check was ``argv[0] == "uci"``, so ``zeropawn
+    --config x.json uci`` ran with RICH output and could write rich console
+    text onto the UCI protocol stream. Global options may legitimately precede
+    the subcommand, so scan past them (and their values) first.
+    """
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return index + 1 < len(argv) and argv[index + 1] == "uci"
+        if token.startswith("-"):
+            name = token.split("=", 1)[0]
+            if "=" in token:
+                index += 1
+            elif name in _GLOBAL_VALUE_FLAGS:
+                index += 2
+            else:
+                index += 1
+            continue
+        return token == "uci"
+    return False
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     setup_environment()
+    # Importing python.cli.common must not install a log file handler
+    # (ZC-147); the CLI configures logging once, here.
+    from python.cli.common import setup_logging
+
+    setup_logging()
     parser = build_parser()
 
     if argv is None:
@@ -948,13 +1021,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_interactive_menu()
 
     # If running UCI mode, enforce strict protocol isolation
-    if argv and argv[0] == "uci":
+    if _invoked_uci(argv):
         set_output_mode(OutputMode.PROTOCOL)
     else:
         set_output_mode(OutputMode.RICH)
 
     try:
         args = parser.parse_args(argv)
+
+        # Global flags may precede the subcommand (`zeropawn --config x uci`),
+        # so the pre-parse argv[0] check misses it; enforce protocol output
+        # once the command is known (ZC-111).
+        if getattr(args, "command", None) == "uci":
+            set_output_mode(OutputMode.PROTOCOL)
 
         # Always resolve configuration to honor strict 5-tier precedence:
         # Defaults < Config file < Presets < Environment variables < Explicit CLI overrides

@@ -217,8 +217,12 @@ def main() -> None:
         "--output",
         "-o",
         type=str,
-        default="models/checkpoints_finetune/mistake_learned_latest.pt",
-        help="Destination path for updated model checkpoint.",
+        default=None,
+        help=(
+            "Destination path for updated model checkpoint. Defaults to "
+            "models/checkpoints_finetune/mistake_learned_latest.pt (or the curriculum "
+            "checkpoint in --curriculum mode)."
+        ),
     )
     parser.add_argument(
         "--benchmark",
@@ -385,7 +389,12 @@ def main() -> None:
         # can therefore only be used as a weights source.
         from python.train.train_supervised import _atomic_torch_save
 
-        final_ckpt = Path("models/checkpoints_curriculum/curriculum_final_latest.pt")
+        # Honour an explicit --output; only fall back to the curriculum tree (ZC-087).
+        final_ckpt = (
+            Path(args.output)
+            if args.output
+            else Path("models/checkpoints_curriculum/curriculum_final_latest.pt")
+        )
         final_ckpt.parent.mkdir(parents=True, exist_ok=True)
         _atomic_torch_save(
             {
@@ -548,7 +557,7 @@ def main() -> None:
             model, device, mcts_puzzles=args.mcts_puzzles, mcts_sims=args.mcts_sims
         )
 
-    out_file = Path(args.output)
+    out_file = Path(args.output) if args.output else Path("models/checkpoints_finetune/mistake_learned_latest.pt")
     out_file.parent.mkdir(parents=True, exist_ok=True)
     checkpoint_payload = {
         "checkpoint_type": "mistake_learner",
@@ -585,7 +594,7 @@ def main() -> None:
     )
     summary_table.add_row("Average Training Loss", f"{results['avg_loss']:.4f}")
     summary_table.add_row(
-        "Total Time", f"{elapsed:.1f}s ({results['total_puzzles'] / elapsed:.1f} puzzles/sec)"
+        "Total Time", f"{elapsed:.1f}s ({results['total_puzzles'] / max(elapsed, 1e-6):.1f} puzzles/sec)"
     )
 
     if init_bench and post_bench:

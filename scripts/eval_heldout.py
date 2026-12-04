@@ -42,6 +42,7 @@ from python.common.progress import (
     short_hash,
     summary_block,
 )
+from python.constants import NUM_ACTIONS, NUM_PLANES
 from python.data.dataset import BinaryChessDataset
 from python.data.dataset_validation import verify_receipt
 from python.model.chess_net import ChessNet
@@ -118,10 +119,18 @@ def evaluate_heldout(
         num_blocks = max(block_indices) + 1 if block_indices else 12
 
     num_filters = checkpoint.get("num_filters", 128) if isinstance(checkpoint, dict) else 128
-    print(f"Model Architecture: {num_blocks} ResBlocks, {num_filters} filters")
+    in_channels = checkpoint.get("in_channels") if isinstance(checkpoint, dict) else None
+    if in_channels is None and isinstance(state_dict, dict) and "stem_conv.weight" in state_dict:
+        in_channels = int(state_dict["stem_conv.weight"].shape[1])
+    if in_channels is None:
+        in_channels = NUM_PLANES
+    print(f"Model Architecture: {num_blocks} ResBlocks, {num_filters} filters, {in_channels} planes")
 
     model = ChessNet(
-        in_channels=19, num_filters=num_filters, num_blocks=num_blocks, num_actions=4672
+        in_channels=in_channels,
+        num_filters=num_filters,
+        num_blocks=num_blocks,
+        num_actions=NUM_ACTIONS,
     )
     model.load_state_dict(state_dict)
     model = model.to(device=device, memory_format=torch.channels_last)
