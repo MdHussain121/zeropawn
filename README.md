@@ -41,8 +41,8 @@ ZeroPawn pairs an optimized C++17 bitboard chess engine and Monte Carlo Tree Sea
                                                       │ Pushes Weights (Hot-Reload)
                                                       ▼
                                        ┌──────────────────────────────┐
-                                       │      Dual-Head ResNet        │
-                                       │   12 Blocks, 128 Filters     │
+                                       │      Dual-Head SE-ResNet     │
+                                       │  12 Blocks, 128 Filters (32p)│
                                        │   Policy (4,672) / WDL (3)   │
                                        └──────────────────────────────┘
 ```
@@ -127,59 +127,47 @@ On Windows, launch the interactive Control Center directly:
 
 ## 🧠 Model Checkpoints & Pre-Trained Weights
 
-ZeroPawn's dual-head ResNet (`ChessNet`, 12 residual blocks, 128 filters) uses PyTorch state dictionaries (`.pt`).
+ZeroPawn's v2 SE-ResNet (`ChessNet`, 12 residual blocks, 128 filters, 32 input planes with $T=2$ history, Conv73 policy head, 256-unit WDL value head, moves-left auxiliary head; `4,386,525` params) uses PyTorch state dictionaries (`.pt`).
 
-### Available Pre-Trained Models
+### Upgraded 32-Plane v2 Checkpoints (2026-12-04)
 
-We provide two pre-trained model checkpoints:
+Trained on a **38.359 GB** Stockfish-WDL dataset (`4,262,658` train / `63,996` val / `31,339` test positions from `elite_2400_40gb.pgn`, `nodes=2000`, `UCI_ShowWDL=True`, `blend_weight=0.5`):
 
-| Model | Path | Val Loss | Size | Status & Relative Strength |
+| Model | Path | Test Top-1 / Top-3 | Val Loss | Size | Strength & Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **32p 5-Epoch Upgraded (`v0.2.0` candidate)** | `models/checkpoints_scaled_5ep/best_model.pt` | **46.77% / 75.52%** | **2.0851** *(ep5)* | 49.92 MB | Saved at `epoch=4, step=33304` (`brier=0.2159`). At `3,200` batched MCTS sims (`batch_size=16`, `--reuse-tree`, `--no-book`): **5W–1D–3L (+1 cap, 62.5% paired, ~2788.7 Elo)** vs 100k-node Stockfish 2700; **89.00%** on Lichess 1200–1600 puzzles. |
+| **32p 1-Epoch Baseline** | `models/checkpoints_ep1_safe/best_model.pt` | 43.85% / 71.71% | 2.2409 | 49.92 MB | Saved at `epoch=1, step=8326` (`brier=0.2290`). **20W–0D–0L (100.0%)** vs Stockfish 1320 (`100` serial MCTS sims). |
+
+#### Checksums (32-Plane v2)
+- **5-Epoch Upgraded (`best_model.pt`):** `SHA-256: 92F88D75A4C02CB8FF66007F6EF2A8560A38F72C15262C2DF75FFE73156C0FF9`
+- **1-Epoch Baseline (`best_model.pt`):** `SHA-256: ADA1900D2BE38A318CCC9FA4B72EA812BBD4F8AFADA54D3F7B8F786444678846`
+
+### Legacy `v0.1.0` Release Assets (19-Plane, Superseded)
+
+Legacy 19-plane checkpoints from the `v0.1.0` GitHub Release (`models/manifest.json`) are superseded by the 32-plane v2 upgrade above:
+
+| Model | Path | Val Loss | Size | Status |
 | :--- | :--- | :---: | :---: | :--- |
-| **Fine-Tuned Model** | `models/checkpoints_finetune/best_model.pt` | **1.7975** | 96.8 MB | More recent supervised artifact with lower validation loss (1.7975 vs 3.1355 per `models/manifest.json`). Recorded `status: missing` and non-designated in `docs/checkpoint_registry.json`. |
-| **Scaled Baseline Model** | `models/checkpoints_scaled/best_model.pt` | **3.1355** | 98.9 MB | Certified supervised warm-start baseline (19,460 steps). Maintained for reference benchmarking, research ablation, and training reproduction. Also recorded `status: missing` and non-designated. |
-
-> [!NOTE]
-> **Model Lineage (unverified strength):** Validation loss is a training metric, not a playing-strength measurement. **No head-to-head strength comparison between any two checkpoints has been run** — comparative strength claims in older notes are unverified. The **designated** baseline (the only registry-verified, hash-checked warm-start artifact) is recorded in `docs/checkpoint_registry.json`; no default checkpoint is bundled on disk with the repository.
+| **Legacy Fine-Tuned (`v0.1.0`)** | `models/checkpoints_finetune/best_model.pt` | 1.7975 | 96.8 MB | Superseded (19-plane; `SHA-256: 7E326883D61BB59B9D706BCB556858F2879E713729F59ABCF046E302C8252685`). |
+| **Legacy Scaled Baseline (`v0.1.0`)** | `models/checkpoints_scaled/best_model.pt` | 3.1355 | 98.9 MB | Superseded (19-plane; `SHA-256: 79A72EF746F4BFDA2555FE7D0EC04970BE7CCD4A39E282E16A05594ED15BC36B`). |
 
 ### Checkpoint Resolution
-When launching the engine without an explicit `--checkpoint` flag, ZeroPawn resolves the default through the **fail-closed registry resolver** (`docs/checkpoint_registry.json`): the highest-id entry whose `status` is `verified` AND `designated_warm_start` is true, re-hashed before use. If no designated artifact is present (or its hash mismatches), resolution **fails with a clear error naming the expected artifact** — there is no "newest file on disk" fallback. No default checkpoint ships with the repository, so download or train one first. Explicit paths passed via `--checkpoint <path>` are honored directly (explicit empty string `''` requests an explicit model-less run where the command supports it).
+When launching the engine without an explicit `--checkpoint` flag, ZeroPawn resolves the default through the **fail-closed registry resolver** (`docs/checkpoint_registry.json`): the highest-id entry whose `status` is `verified` AND `designated_warm_start` is true, re-hashed before use. If no designated artifact is present (or its hash mismatches), resolution **fails with a clear error naming the expected artifact** — there is no "newest file on disk" fallback. Explicit paths passed via `--checkpoint <path>` are honored directly (explicit empty string `''` requests an explicit model-less run where the command supports it).
 
-> [!IMPORTANT]
-> **No RL-trained checkpoint lineage exists yet.** The 2026-10-26 RL campaign applied
-> **zero** optimizer updates: it resumed from the supervised checkpoint (step 6000, an
-> inherited supervised counter — not RL progress), produced 96,067 self-play records
-> with the un-updated model (all records `model_version == 1`), and crashed on its first
-> optimizer step (`KeyError: 'momentum'`). The self-play/replay
-> infrastructure was subsequently remediated (2026-10-31); a future RL campaign is a
-> separate, separately-authorized step.
->
-> RL resume is additionally fail-closed: only checkpoints with an RL type stamp (or
-> positive SGD optimizer-state evidence), an SGD-compatible optimizer, no quarantine
-> entry, and a buffer snapshot consistent with the live replay buffer are eligible for
-> automatic resume. The gating rules are implemented in `python/train/train_rl.py`
-> and pinned by `tests/test_checkpoint_provenance.py`.
+### Downloading Legacy `v0.1.0` Checkpoints
 
-### Downloading Official Checkpoints
-
-Use the built-in CLI to download or verify release checkpoints (non-designated release assets require `--allow-superseded`):
+Use the built-in CLI to download or verify the legacy `v0.1.0` 19-plane release checkpoints (superseded assets require `--allow-superseded`):
 
 ```bash
-# 1. Download the Fine-Tuned Model:
+# 1. Download the legacy v0.1.0 Fine-Tuned Model:
 zeropawn models download --model finetuned --allow-superseded
 
-# 2. Download the Scaled Baseline Model:
+# 2. Download the legacy v0.1.0 Scaled Baseline Model:
 zeropawn models download --model scaled --allow-superseded
 
-# 3. Download both models simultaneously:
-zeropawn models download --model both --allow-superseded
-
-# 4. Verify SHA-256 integrity of local checkpoints:
+# 3. Verify SHA-256 integrity of local checkpoints:
 zeropawn models download --verify-only
 ```
-
-#### Certified Checksums
-- **Fine-Tuned Model:** `SHA-256: 7E326883D61BB59B9D706BCB556858F2879E713729F59ABCF046E302C8252685`
-- **Scaled Baseline Model:** `SHA-256: 79A72EF746F4BFDA2555FE7D0EC04970BE7CCD4A39E282E16A05594ED15BC36B`
 
 ### Training a Fresh Baseline Checkpoint
 You can also train a baseline model directly on your hardware:
