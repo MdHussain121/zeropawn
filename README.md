@@ -127,7 +127,7 @@ On Windows, launch the interactive Control Center directly:
 
 ## 🧠 Model Checkpoints & Pre-Trained Weights
 
-ZeroPawn's v2 SE-ResNet (`ChessNet`, 12 residual blocks, 128 filters, 32 input planes with $T=2$ history, Conv73 policy head, 256-unit WDL value head, moves-left auxiliary head; `4,386,525` params) uses PyTorch state dictionaries (`.pt`).
+ZeroPawn's v2 SE-ResNet (`ChessNet`, 12 residual blocks, 128 filters, 32 input planes with $T=2$ history, Conv73 policy head, 256-unit WDL value head, moves-left auxiliary head; `4,393,289` params) uses PyTorch state dictionaries (`.pt`).
 
 ### Upgraded 32-Plane v2 Checkpoints (2026-12-04)
 

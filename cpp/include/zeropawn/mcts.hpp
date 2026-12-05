@@ -51,11 +51,13 @@ struct MCTSConfig {
     // Adoption ADP-12 (MLH selection term). 0 = off, which keeps selection
     // bit-identical to the historical behaviour. When > 0, a child whose own
     // evaluation predicted `m` moves left gets
-    //     Q_eff = Q + mlh_weight * log1p(m) / (1 + N)
+    //     Q_eff = Q + mlh_weight * m / (1 + N)
     // i.e. a bounded bonus for positions the net believes are further from the
-    // end of the game (fewer pieces / less advanced). The log keeps the term
-    // from dominating Q for large m; it is an opt-in heuristic, not a claim of
-    // lc0 parity.
+    // end of the game (fewer pieces / less advanced). `m` is the moves-left
+    // head output, which is trained on log1p(plies left) (see moves_left_loss),
+    // it is used as-is — it is already log-scaled. The term decays with visits
+    // so it cannot override Q once a child has been explored; opt-in heuristic,
+    // not a claim of lc0 parity.
     float mlh_weight = 0.0f;
     // Adoption ADP-16 (sparse NN cache). 0 = store the full policy vector
     // (~18.7 KB/entry). K > 0 stores only the K highest-probability moves
