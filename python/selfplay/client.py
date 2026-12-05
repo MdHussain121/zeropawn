@@ -11,6 +11,7 @@ anywhere in production code.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import queue
 import threading
@@ -21,6 +22,19 @@ import numpy as np
 from python.selfplay.ipc import SharedMemoryPool
 
 logger = logging.getLogger(__name__)
+
+
+def _accepts_moves_left(predict_batch: Any) -> bool:
+    """Whether a ``predict_batch`` peer accepts the ``return_moves_left`` kwarg.
+
+    In-process peers (test doubles, third-party wrappers) predate the ADP-12
+    moves-left channel; passing the kwarg blindly raises TypeError before the
+    result can be unpacked. Same contract as the SHM serving loop.
+    """
+    try:
+        return "return_moves_left" in inspect.signature(predict_batch).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class ShmInferenceClient:
@@ -177,10 +191,12 @@ class DirectInferenceClient:
         return_moves_left: bool = False,
     ) -> Tuple[np.ndarray, ...]:
         """Directly call server predict_batch."""
-        result = self.server.predict_batch(
-            states, return_moves_left=return_moves_left
-        )
-        if return_moves_left:
+        predict_batch = self.server.predict_batch
+        if return_moves_left and _accepts_moves_left(predict_batch):
+            result = predict_batch(states, return_moves_left=True)
+        else:
+            result = predict_batch(states)
+        if len(result) == 4:
             policy, wdl, version, moves_left = result
         else:
             policy, wdl, version = result

@@ -11,6 +11,7 @@ Contract Specifications:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import queue
 import threading
@@ -624,6 +625,20 @@ def _hot_reload_and_report(server: InferenceServer, checkpoint_path: str) -> int
     return new_version
 
 
+def _accepts_moves_left(predict_batch: Any) -> bool:
+    """Whether a ``predict_batch`` peer accepts the ``return_moves_left`` kwarg.
+
+    The legacy SHM serving loop must tolerate a monkeypatched or wrapped
+    ``predict_batch`` that predates the ADP-12 moves-left channel: passing the
+    kwarg blindly kills the server thread with a TypeError and every worker
+    waiting on its completion event.
+    """
+    try:
+        return "return_moves_left" in inspect.signature(predict_batch).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def run_inference_server_process(
     shm_pool_prefix: str,
     capacity: int,
@@ -791,11 +806,22 @@ def run_inference_server_process(
                 try:
                     batch_inputs = np.copy(shm_pool.inputs[current_batch_slots])
                     # ADP-12: carry moves-left over the shared-memory channel
-                    # when both the pool and the caller provide for it.
+                    # when both the pool and the caller provide for it. A peer
+                    # that predates the channel (a monkeypatched or wrapped
+                    # predict_batch without the kwarg) is called without it and
+                    # its 3-tuple is handled below, as in SelfPlayWorker.
                     want_mlh = shm_pool.arrays.get("moves_left") is not None
-                    p_np, w_np, version, ml_np = server.predict_batch(
-                        batch_inputs, return_moves_left=want_mlh
-                    )
+                    predict_batch = server.predict_batch
+                    pass_mlh = want_mlh and _accepts_moves_left(predict_batch)
+                    if pass_mlh:
+                        prediction = predict_batch(batch_inputs, return_moves_left=True)
+                    else:
+                        prediction = predict_batch(batch_inputs)
+                    if len(prediction) == 4:
+                        p_np, w_np, version, ml_np = prediction
+                    else:
+                        p_np, w_np, version = prediction
+                        ml_np = None
                 except RuntimeError as e:
                     if "out of memory" not in str(e).lower():
                         raise
