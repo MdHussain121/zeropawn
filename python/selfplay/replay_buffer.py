@@ -3425,20 +3425,18 @@ class ReplayBuffer:
                     batch_outcomes.append(sp_cache_batch["outcomes"])
                     batch_full_search.append(sp_cache_batch["is_full_search"])
                     batch_game_ids.append(sp_cache_batch["game_ids"])
-                    _cm = torch.from_numpy(np.asarray(cache_mask, dtype=np.bool_))
-                    _exact_all = torch.from_numpy(sp_exact_all)
-                    _mask_all = torch.from_numpy(np.ascontiguousarray(sp_mask_np_all))
+                    _cm = _to_dev(torch.from_numpy(np.asarray(cache_mask, dtype=np.bool_)))
+                    _exact_all = _to_dev(torch.from_numpy(sp_exact_all))
+                    _mask_all = _to_dev(torch.from_numpy(np.ascontiguousarray(sp_mask_np_all)))
                     batch_masks.append(
-                        _to_dev(
-                            torch.where(
-                                _exact_all[_cm].unsqueeze(1),
-                                _mask_all[_cm],
-                                _visits_mask(sp_cache_batch["visits"]),
-                            )
+                        torch.where(
+                            _exact_all[_cm].unsqueeze(1),
+                            _mask_all[_cm],
+                            _visits_mask(sp_cache_batch["visits"]),
                         )
                     )
-                    batch_exact.append(_to_dev(_exact_all[_cm].clone()))
-                    batch_extras.append(_to_dev(torch.from_numpy(sp_extras_all)[_cm]))
+                    batch_exact.append(_exact_all[_cm].clone())
+                    batch_extras.append(torch.from_numpy(sp_extras_all).to(dev)[_cm])
 
                 if ring_sp_indices.size > 0:
                     batch_planes.append(_to_dev(torch.from_numpy(ring_planes)))
@@ -3446,20 +3444,18 @@ class ReplayBuffer:
                     batch_outcomes.append(_to_dev(torch.from_numpy(ring_outcomes)))
                     batch_full_search.append(_to_dev(torch.from_numpy(ring_full)))
                     batch_game_ids.append(_to_dev(torch.from_numpy(ring_game_ids)))
-                    _rm = torch.from_numpy(np.asarray(~cache_mask, dtype=np.bool_))
-                    _exact_ring = torch.from_numpy(sp_exact_all)
-                    _mask_ring = torch.from_numpy(np.ascontiguousarray(sp_mask_np_all))
+                    _rm = _to_dev(torch.from_numpy(np.asarray(~cache_mask, dtype=np.bool_)))
+                    _exact_ring = _to_dev(torch.from_numpy(sp_exact_all))
+                    _mask_ring = _to_dev(torch.from_numpy(np.ascontiguousarray(sp_mask_np_all)))
                     batch_masks.append(
-                        _to_dev(
-                            torch.where(
-                                _exact_ring[_rm].unsqueeze(1),
-                                _mask_ring[_rm],
-                                torch.from_numpy(ring_visits > 0),
-                            )
+                        torch.where(
+                            _exact_ring[_rm].unsqueeze(1),
+                            _mask_ring[_rm],
+                            _to_dev(torch.from_numpy(ring_visits > 0)),
                         )
                     )
-                    batch_exact.append(_to_dev(_exact_ring[_rm]))
-                    batch_extras.append(_to_dev(torch.from_numpy(sp_extras_all)[_rm]))
+                    batch_exact.append(_exact_ring[_rm])
+                    batch_extras.append(torch.from_numpy(sp_extras_all).to(dev)[_rm])
 
                 cache_count = int(cache_indices.size)
                 if cache_count == num_selfplay:
