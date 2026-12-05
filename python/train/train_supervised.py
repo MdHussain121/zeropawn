@@ -324,8 +324,11 @@ def compute_policy_entropy(logits: torch.Tensor) -> float:
 
 _LABEL_SMOOTHING = 0.05
 # Adoption ADP-13: weight of the supervised moves-left (MLH) auxiliary loss.
-# 0 = off (default), so supervised training is unchanged unless opted in.
-MLH_WEIGHT = float(os.environ.get("ZEROPAWN_MLH_WEIGHT", "0.0"))
+# Normalised 2026-12-06: ON (1.0) by default — the loss only activates when the
+# dataset carries the plies_left stream and the model has forward_with_aux, so
+# legacy 19-plane datasets are unaffected. ZEROPAWN_MLH_WEIGHT=0 disables;
+# CLI --mlh-weight/--mlh-max-effect override both.
+MLH_WEIGHT = float(os.environ.get("ZEROPAWN_MLH_WEIGHT", "1.0"))
 MLH_MAX_EFFECT = float(os.environ.get("ZEROPAWN_MLH_MAX_EFFECT", "0.0345"))
 _warned_unmasked = False
 
@@ -534,7 +537,12 @@ def train_step(
     grad_diag: Optional[dict[str, float]] = None
     if step_optimizer:
         total_norm, value_norm = _grad_norms(model, device)
-        grad_diag = {"total_grad_norm": total_norm, "value_grad_norm": value_norm}
+        grad_diag = {
+            "total_grad_norm": total_norm,
+            "value_grad_norm": value_norm,
+            # ADP-13 observability: per-window MLH aux loss (0.0 when disabled).
+            "mlh_loss": float(mlh_loss.item()) if mlh_loss is not None else 0.0,
+        }
         clipped_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         if not torch.isfinite(torch.as_tensor(clipped_norm)):
             logger.warning(
@@ -889,6 +897,8 @@ def _build_run_metadata(
     verify_identity: str,
     checkpoint_dir: str | Path,
     log_dir: str | Path,
+    mlh_weight: Optional[float] = None,
+    mlh_max_effect: Optional[float] = None,
 ) -> dict[str, Any]:
     """Assemble the run manifest written next to the checkpoints (audit SLQ-02)."""
     import platform as _platform
@@ -957,6 +967,8 @@ def _build_run_metadata(
             "batch_size": batch_size,
             "micro_batch_size": micro_bs,
             "gradient_accumulation_steps": accum_steps,
+            "mlh_weight": mlh_weight if mlh_weight is not None else MLH_WEIGHT,
+            "mlh_max_effect": mlh_max_effect if mlh_max_effect is not None else MLH_MAX_EFFECT,
             "epochs": epochs,
             "max_steps": max_steps,
             "gpu_resident": gpu_resident,
@@ -1016,6 +1028,8 @@ def train_supervised(
     checkpoint_identity: str = "auto",
     artifact_ticket: Optional[Any] = None,
     drop_remainder: bool = False,
+    mlh_weight: Optional[float] = None,
+    mlh_max_effect: Optional[float] = None,
     **kwargs: Any,
 ) -> dict[str, float]:
     """Execute supervised training loop.
@@ -1067,6 +1081,21 @@ def train_supervised(
             "num_samples": gate.num_samples,
             "receipt": gate.receipt,
         }
+
+    # Adoption ADP-13 (normalised 2026-12-06): MLH aux loss is ON by default
+    # (module default); explicit arguments override env/module defaults here.
+    global MLH_WEIGHT, MLH_MAX_EFFECT
+    if mlh_weight is not None:
+        MLH_WEIGHT = float(mlh_weight)
+    if mlh_max_effect is not None:
+        MLH_MAX_EFFECT = float(mlh_max_effect)
+    if MLH_WEIGHT > 0.0:
+        print(
+            f"[mlh] moves-left aux loss ENABLED (ADP-13): "
+            f"weight={MLH_WEIGHT} max_effect={MLH_MAX_EFFECT}"
+        )
+    else:
+        print("[mlh] moves-left aux loss disabled (weight=0.0)")
 
     if tactics_dir is not None:
         # The tactics stream feeds the same optimizer, so it must pass the same
@@ -1412,6 +1441,8 @@ def train_supervised(
         verify_identity=verify_identity,
         checkpoint_dir=ckpt_dir,
         log_dir=log_dir,
+        mlh_weight=MLH_WEIGHT,
+        mlh_max_effect=MLH_MAX_EFFECT,
     )
     run_metadata["model"]["param_count"] = sum(p.numel() for p in model.parameters())
     run_metadata.setdefault("run_type", "supervised")
@@ -2396,6 +2427,20 @@ def main() -> None:
         help="full: re-hash every dataset file against the validation receipt before training; "
         "stat: cheaper size/mtime staleness check.",
     )
+    parser.add_argument(
+        "--mlh-weight",
+        type=float,
+        default=None,
+        help="Weight of the supervised moves-left (MLH) auxiliary loss (ADP-13). "
+        "Default: module default 1.0 (ZEROPAWN_MLH_WEIGHT env overrides; 0 disables). "
+        "Requires a dataset with the plies_left stream.",
+    )
+    parser.add_argument(
+        "--mlh-max-effect",
+        type=float,
+        default=None,
+        help="Scale of the MLH loss term (lc0 default: 0.0345).",
+    )
 
     args = parser.parse_args()
 
@@ -2515,6 +2560,8 @@ def main() -> None:
             seed=args.seed,
             resume_weights_only=args.resume_weights_only,
             override_schedule=args.override_schedule,
+            mlh_weight=args.mlh_weight,
+            mlh_max_effect=args.mlh_max_effect,
             artifact_ticket=ticket,
         )
         emit_report(

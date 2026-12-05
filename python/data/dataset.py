@@ -831,10 +831,25 @@ class GpuResidentDataLoader:
                 shape=(self.num_samples,),
             )
             self._memmaps.extend([planes_m, moves_m, plies_m])
+            # Optional ADP-13 stream: carried into batches as "plies_left" so the
+            # MLH auxiliary loss fires on the GPU-resident path exactly as on the
+            # disk-backed path. Absent stream => key absent => MLH off (legacy).
+            plies_left_path = self.data_dir / "plies_left.bin"
+            if (
+                plies_left_path.exists()
+                and plies_left_path.stat().st_size >= self.num_samples * 2
+            ):
+                plies_left_m: Optional[np.ndarray] = np.memmap(
+                    plies_left_path, dtype=np.int16, mode="r", shape=(self.num_samples,)
+                )
+                self._memmaps.append(plies_left_m)  # type: ignore[arg-type]
+            else:
+                plies_left_m = None
         else:
             planes_m = np.zeros((0, *self.planes_shape), dtype=np.float32)
             moves_m = np.zeros((0,), dtype=np.int16)
             plies_m = np.zeros((0,), dtype=np.int16)
+            plies_left_m = None
 
         # Packed legal-action masks (schema-2 datasets). The GPU path MUST
         # consume the same mask stream as BinaryChessDataset (audit SLQ-05):
@@ -1104,6 +1119,15 @@ class GpuResidentDataLoader:
                     plies_m = np.concatenate(
                         [np.asarray(plies_m), np.asarray(t_plies_m, dtype=np.int16)]
                     )
+                    if plies_left_m is not None:
+                        # Tactics shards carry no plies_left stream; use the -1
+                        # "unknown" sentinel so moves_left_loss skips those rows.
+                        plies_left_m = np.concatenate(
+                            [
+                                np.asarray(plies_left_m, dtype=np.int16),
+                                np.full(tactics_n, -1, dtype=np.int16),
+                            ]
+                        )
                     # Stored plies pass through for tactics rows (SLQ-06): mate
                     # rows carry ply=10 from the builder and must not be reset to 0.
                     if targets_m is not None:
@@ -1303,12 +1327,14 @@ class GpuResidentDataLoader:
             return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
 
         # Calculate bytes per sample
+        self.has_plies_left = plies_left_m is not None
         elem_size = torch.tensor([], dtype=self.storage_dtype).element_size()
         bytes_per_sample = (
             int(np.prod(self.planes_shape)) * elem_size
             + 8  # moves (long)
             + 3 * elem_size  # targets
             + 8  # plies (long)
+            + (8 if self.has_plies_left else 0)  # plies_left (long, ADP-13)
             + (MASK_PACKED_BYTES if mask_segments is not None else 0)  # packed legal masks
             + (NUM_ACTIONS * elem_size if self.has_policy_targets else 0)  # policy targets
         )
@@ -1374,6 +1400,11 @@ class GpuResidentDataLoader:
                 (self.gpu_capacity, 3), dtype=self.storage_dtype, device=self.device
             )
             self.gpu_plies = torch.empty((self.gpu_capacity,), dtype=torch.long, device=self.device)
+            self.gpu_plies_left = (
+                torch.empty((self.gpu_capacity,), dtype=torch.long, device=self.device)
+                if self.has_plies_left
+                else None
+            )
             self.gpu_masks = (
                 torch.empty(
                     (self.gpu_capacity, MASK_PACKED_BYTES), dtype=torch.uint8, device=self.device
@@ -1393,6 +1424,7 @@ class GpuResidentDataLoader:
             self.gpu_moves = None
             self.gpu_targets = None
             self.gpu_plies = None
+            self.gpu_plies_left = None
             self.gpu_masks = None
             self.gpu_policy_targets = None
 
@@ -1410,6 +1442,11 @@ class GpuResidentDataLoader:
                 (self.spillover_count, 3), dtype=self.storage_dtype, pin_memory=pin
             )
             self.ram_plies = torch.empty((self.spillover_count,), dtype=torch.long, pin_memory=pin)
+            self.ram_plies_left = (
+                torch.empty((self.spillover_count,), dtype=torch.long, pin_memory=pin)
+                if self.has_plies_left
+                else None
+            )
             self.ram_masks = (
                 torch.empty(
                     (self.spillover_count, MASK_PACKED_BYTES), dtype=torch.uint8, pin_memory=pin
@@ -1429,6 +1466,7 @@ class GpuResidentDataLoader:
             self.ram_moves = None
             self.ram_targets = None
             self.ram_plies = None
+            self.ram_plies_left = None
             self.ram_masks = None
             self.ram_policy_targets = None
 
@@ -1442,6 +1480,11 @@ class GpuResidentDataLoader:
             )
             m_chunk = torch.from_numpy(np.array(moves_m[start:end], dtype=np.int64))
             pl_chunk = torch.from_numpy(np.array(plies_m[start:end], dtype=np.int64))
+            plleft_chunk = (
+                torch.from_numpy(np.array(plies_left_m[start:end], dtype=np.int64))
+                if plies_left_m is not None
+                else None
+            )
             mk_chunk = (
                 torch.from_numpy(np.array(_read_segments(mask_segments, start, end)))
                 if mask_segments is not None
@@ -1477,6 +1520,8 @@ class GpuResidentDataLoader:
                 self.gpu_moves[gpu_start:gpu_end].copy_(m_chunk[:chunk_slice_end])
                 self.gpu_targets[gpu_start:gpu_end].copy_(t_chunk[:chunk_slice_end])
                 self.gpu_plies[gpu_start:gpu_end].copy_(pl_chunk[:chunk_slice_end])
+                if plleft_chunk is not None:
+                    self.gpu_plies_left[gpu_start:gpu_end].copy_(plleft_chunk[:chunk_slice_end])
                 if mk_chunk is not None:
                     self.gpu_masks[gpu_start:gpu_end].copy_(mk_chunk[:chunk_slice_end])
                 if pt_chunk is not None:
@@ -1491,6 +1536,8 @@ class GpuResidentDataLoader:
                     self.ram_moves[ram_start:ram_end].copy_(m_chunk[rem_slice])
                     self.ram_targets[ram_start:ram_end].copy_(t_chunk[rem_slice])
                     self.ram_plies[ram_start:ram_end].copy_(pl_chunk[rem_slice])
+                    if plleft_chunk is not None:
+                        self.ram_plies_left[ram_start:ram_end].copy_(plleft_chunk[rem_slice])
                     if mk_chunk is not None:
                         self.ram_masks[ram_start:ram_end].copy_(mk_chunk[rem_slice])
                     if pt_chunk is not None:
@@ -1503,6 +1550,8 @@ class GpuResidentDataLoader:
                 self.ram_moves[ram_start:ram_end].copy_(m_chunk)
                 self.ram_targets[ram_start:ram_end].copy_(t_chunk)
                 self.ram_plies[ram_start:ram_end].copy_(pl_chunk)
+                if plleft_chunk is not None:
+                    self.ram_plies_left[ram_start:ram_end].copy_(plleft_chunk)
                 if mk_chunk is not None:
                     self.ram_masks[ram_start:ram_end].copy_(mk_chunk)
                 if pt_chunk is not None:
@@ -1518,7 +1567,7 @@ class GpuResidentDataLoader:
             except (AttributeError, ValueError, OSError):
                 logger.debug("memmap close failed", exc_info=True)
         self._memmaps.clear()
-        del planes_m, moves_m, plies_m
+        del planes_m, moves_m, plies_m, plies_left_m
         if t_planes_m is not None:
             try:
                 t_planes_m._mmap.close()  # type: ignore[attr-defined]
@@ -1572,12 +1621,14 @@ class GpuResidentDataLoader:
         self.gpu_moves = None
         self.gpu_targets = None
         self.gpu_plies = None
+        self.gpu_plies_left = None
         self.gpu_masks = None
         self.gpu_policy_targets = None
         self.ram_planes = None
         self.ram_moves = None
         self.ram_targets = None
         self.ram_plies = None
+        self.ram_plies_left = None
         self.ram_masks = None
         self.ram_policy_targets = None
         self.sample_weights = None
@@ -1668,6 +1719,11 @@ class GpuResidentDataLoader:
                 bm = torch.empty((self.batch_size,), dtype=torch.long, device=self.device)
                 bt = torch.empty((self.batch_size, 3), dtype=self.storage_dtype, device=self.device)
                 bl = torch.empty((self.batch_size,), dtype=torch.long, device=self.device)
+                bpl = (
+                    torch.empty((self.batch_size,), dtype=torch.long, device=self.device)
+                    if self.has_plies_left
+                    else None
+                )
                 bmk = (
                     torch.empty(
                         (self.batch_size, MASK_PACKED_BYTES), dtype=torch.uint8, device=self.device
@@ -1688,6 +1744,7 @@ class GpuResidentDataLoader:
                         "moves": bm,
                         "targets": bt,
                         "plies": bl,
+                        "plies_left": bpl,
                         "masks": bmk,
                         "policy_targets": bpt,
                     }
@@ -1707,6 +1764,7 @@ class GpuResidentDataLoader:
                 _buf["policy_targets"][:curr_bs].clone()
                 if _buf["policy_targets"] is not None
                 else None,
+                _buf["plies_left"][:curr_bs].clone() if _buf["plies_left"] is not None else None,
             )
 
         for start in range(0, limit, self.batch_size):
@@ -1723,6 +1781,8 @@ class GpuResidentDataLoader:
                     "value_target": self.gpu_targets[idx],
                     "ply": self.gpu_plies[idx],
                 }
+                if self.gpu_plies_left is not None:
+                    batch["plies_left"] = self.gpu_plies_left[idx]
                 if self.has_masks:
                     batch["legal_mask"] = decode_packed_masks(self.gpu_masks[idx])
                 if self.has_policy_targets:
@@ -1741,6 +1801,10 @@ class GpuResidentDataLoader:
                     "value_target": self.ram_targets[idx_cpu].to(self.device, non_blocking=True),
                     "ply": self.ram_plies[idx_cpu].to(self.device, non_blocking=True),
                 }
+                if self.ram_plies_left is not None:
+                    batch["plies_left"] = self.ram_plies_left[idx_cpu].to(
+                        self.device, non_blocking=True
+                    )
                 if self.has_masks:
                     batch["legal_mask"] = decode_packed_masks(
                         self.ram_masks[idx_cpu].to(self.device, non_blocking=True)
@@ -1762,6 +1826,8 @@ class GpuResidentDataLoader:
                         "value_target": self.gpu_targets[idx],
                         "ply": self.gpu_plies[idx],
                     }
+                    if self.gpu_plies_left is not None:
+                        batch["plies_left"] = self.gpu_plies_left[idx]
                     if self.has_masks:
                         batch["legal_mask"] = decode_packed_masks(self.gpu_masks[idx])
                     if self.has_policy_targets:
@@ -1783,6 +1849,10 @@ class GpuResidentDataLoader:
                         ),
                         "ply": self.ram_plies[idx_ram].to(self.device, non_blocking=True),
                     }
+                    if self.ram_plies_left is not None:
+                        batch["plies_left"] = self.ram_plies_left[idx_ram].to(
+                            self.device, non_blocking=True
+                        )
                     if self.has_masks:
                         batch["legal_mask"] = decode_packed_masks(
                             self.ram_masks[idx_ram].to(self.device, non_blocking=True)
@@ -1798,7 +1868,15 @@ class GpuResidentDataLoader:
                     yield batch
                 else:
                     curr_bs = end - start
-                    b_planes, b_moves, b_targets, b_plies, b_masks, b_policy_targets = _staging(curr_bs)
+                    (
+                        b_planes,
+                        b_moves,
+                        b_targets,
+                        b_plies,
+                        b_masks,
+                        b_policy_targets,
+                        b_plies_left,
+                    ) = _staging(curr_bs)
 
                     idx_gpu = idx[mask_gpu]
                     idx_ram = (idx[~mask_gpu] - self.gpu_capacity).cpu()
@@ -1819,12 +1897,20 @@ class GpuResidentDataLoader:
                     b_plies[mask_gpu] = self.gpu_plies[idx_gpu]
                     b_plies[~mask_gpu] = self.ram_plies[idx_ram].to(self.device, non_blocking=True)
 
+                    if b_plies_left is not None:
+                        b_plies_left[mask_gpu] = self.gpu_plies_left[idx_gpu]
+                        b_plies_left[~mask_gpu] = self.ram_plies_left[idx_ram].to(
+                            self.device, non_blocking=True
+                        )
+
                     batch = {
                         "planes": b_planes,
                         "move": b_moves,
                         "value_target": b_targets,
                         "ply": b_plies,
                     }
+                    if b_plies_left is not None:
+                        batch["plies_left"] = b_plies_left
                     if self.has_masks and b_masks is not None:
                         b_masks[mask_gpu] = self.gpu_masks[idx_gpu]
                         b_masks[~mask_gpu] = self.ram_masks[idx_ram].to(

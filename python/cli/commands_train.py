@@ -777,6 +777,21 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     _add_supervised_arguments(sup_parser)
     sup_parser.add_argument(
+        "--mlh-weight",
+        type=float,
+        default=None,
+        help="Weight of the supervised moves-left (MLH) auxiliary loss (ADP-13). "
+        "Default: module default 1.0 (ZEROPAWN_MLH_WEIGHT env overrides; 0 disables). "
+        "Requires a dataset with the plies_left stream. "
+        "(Distinct from the RL --mlh-weight, which weights the MLH term in PUCT selection.)",
+    )
+    sup_parser.add_argument(
+        "--mlh-max-effect",
+        type=float,
+        default=None,
+        help="Scale of the supervised MLH loss term (lc0 default: 0.0345).",
+    )
+    sup_parser.add_argument(
         "--checkpoint-dir",
         action=ExplicitTrackingAction,
         type=str,
@@ -1352,6 +1367,8 @@ def run_supervised_training(args: argparse.Namespace) -> int:
             policy_target_temp=getattr(args, "policy_target_temp", 0.5),
             label_smoothing=getattr(args, "label_smoothing", 0.05),
             value_loss_weight=getattr(args, "value_loss_weight", 0.5),
+            mlh_weight=getattr(args, "mlh_weight", None),
+            mlh_max_effect=getattr(args, "mlh_max_effect", None),
             artifact_ticket=_supervised_artifact_ticket(
                 ckpt_dir_path, raw_ckpt_dir, log_dir_path, raw_log_dir
             ),
