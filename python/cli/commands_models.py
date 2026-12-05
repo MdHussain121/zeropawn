@@ -242,7 +242,7 @@ def run_models_validate(args: argparse.Namespace) -> int:
             )
             return 1
 
-        # Test forward pass with synthetic (1, 19, 8, 8) input
+        # Test forward pass with synthetic (1, NUM_PLANES, 8, 8) input
         dummy_input = torch.zeros(
             (1, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=torch.float32, device=args.device
         )

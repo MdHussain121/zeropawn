@@ -91,6 +91,7 @@ class SharedMemoryPool:
             "wdl": f"{name_prefix}_wdl",
             "versions": f"{name_prefix}_versions",
             "req_ids": f"{name_prefix}_req_ids",
+            "moves_left": f"{name_prefix}_moves_left",
         }
 
         self.shapes = {
@@ -99,6 +100,9 @@ class SharedMemoryPool:
             "wdl": (capacity, 3),
             "versions": (capacity,),
             "req_ids": (capacity,),
+            # Adoption ADP-12: per-slot moves-left, written by the inference
+            # server when the search asks for it. One value per evaluated leaf.
+            "moves_left": (capacity,),
         }
 
         self.dtypes = {
@@ -107,6 +111,7 @@ class SharedMemoryPool:
             "wdl": np.float32,
             "versions": np.int32,
             "req_ids": np.int64,
+            "moves_left": np.float32,
         }
 
         self.shm_blocks: dict[str, shared_memory.SharedMemory] = {}
@@ -172,6 +177,11 @@ class SharedMemoryPool:
     @property
     def req_ids(self) -> np.ndarray:
         return self.arrays["req_ids"]
+
+    @property
+    def moves_left(self):
+        """Moves-left channel (ADP-12), or ``None`` on a pool built without one."""
+        return self.arrays.get("moves_left")
 
     def close(self) -> None:
         """Close shared memory handles."""

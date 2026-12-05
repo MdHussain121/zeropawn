@@ -937,7 +937,7 @@ def run_live_game(args: argparse.Namespace) -> int:
     mcts = zeropawn_cpp.MCTS(mcts_cfg)
 
     # Shared factory: encodes the passed game directly (history preserved,
-    # plane 18 repetition live).  The former inline callback FEN-round-tripped
+    # plane 30 repetition live).  The former inline callback FEN-round-tripped
     # the game and zeroed the history planes (audit M-1).
     eval_fn = make_serial_eval_fn(model, device)
 

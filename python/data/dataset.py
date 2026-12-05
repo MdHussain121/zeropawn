@@ -289,6 +289,18 @@ class BinaryChessDataset(Dataset):
             exact=True,
         )
 
+        # Adoption ADP-13: optional supervised MLH target (moves left). Datasets
+        # built before record v3 simply do not have the file, in which case the
+        # key is not emitted at all rather than filled with zeros.
+        self.plies_left = None
+        _plies_left_path = self.data_dir / "plies_left.bin"
+        if self.num_samples > 0 and _plies_left_path.exists():
+            _need = self.num_samples * np.dtype(np.int16).itemsize
+            if _plies_left_path.stat().st_size >= _need:
+                self.plies_left = np.memmap(
+                    _plies_left_path, dtype=np.int16, mode="r", shape=(self.num_samples,)
+                )
+
         # Open memmap arrays in read-only mode
         if self.num_samples > 0:
             self.planes = np.memmap(
@@ -479,6 +491,9 @@ class BinaryChessDataset(Dataset):
 
         if self.stm is not None:
             sample["stm"] = torch.tensor(int(self.stm[idx]), dtype=torch.uint8)
+
+        if self.plies_left is not None:
+            sample["plies_left"] = torch.tensor(int(self.plies_left[idx]), dtype=torch.long)
 
         if outcome == OUTCOME_UNAVAILABLE:
             # Masked value target — the only contract for unavailable outcomes
@@ -674,7 +689,16 @@ def source_aware_collate_fn(batch: list[dict[str, Any]]) -> dict[str, torch.Tens
                 s["policy_target"] = torch.as_tensor(s["policy_target"], dtype=torch.float32)
 
         if has_legal_mask and "legal_mask" not in s:
-            s["legal_mask"] = torch.ones(NUM_ACTIONS, dtype=torch.bool)
+            # Fail closed (adoption ADP-10). Filling `ones(NUM_ACTIONS)` claimed
+            # every one of the 4,672 moves was legal, which turns a masked
+            # policy softmax into a uniform distribution over the whole
+            # vocabulary — a silent, wrong objective rather than a visible
+            # error. A row that needs a mask and has none is a data bug.
+            raise ValueError(
+                "legal_mask is required for this batch but the row carries none; "
+                "refusing to substitute an all-legal mask (every move of "
+                f"{NUM_ACTIONS} would be treated as legal)"
+            )
 
         if has_is_tactical and "is_tactical" not in s:
             s["is_tactical"] = torch.tensor(False, dtype=torch.bool)

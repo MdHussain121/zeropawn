@@ -8,7 +8,7 @@ Contract Specifications:
 - Resignation: root value < -0.9 for consecutive moves; disabled in 10% of games to measure false-resigns.
 - Correct draw rules (50-move rule, 3-fold repetition, stalemate, insufficient material).
 - Saved position schema:
-  planes (19,8,8), visits (4672,), WDL outcome from THAT position's side to move,
+  planes (32,8,8), visits (4672,), WDL outcome from THAT position's side to move,
   is_full_search (bool), model_version (int), game_id (uint64).
 """
 
@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 import zeropawn_cpp
-from python.constants import BOARD_SIZE, NUM_PLANES, STATE_SIZE
+from python.constants import BOARD_SIZE, NUM_ACTIONS, NUM_PLANES, STATE_SIZE
 from python.constants import FAST_SIMS, FULL_SEARCH_PROB, FULL_SIMS, RESIGN_THRESHOLD
 from python.selfplay.client import ShmInferenceClient
 from python.selfplay.ipc import SharedMemoryPool
@@ -108,6 +108,15 @@ class SavedPosition:
     is_full_search: bool  # bool
     model_version: int  # int
     game_id: int  # uint64
+    # Adoption ADP-10/ADP-14 record-v3 fields. All optional so existing
+    # producers (tools, fixtures) keep working unchanged; a missing
+    # ``legal_mask`` is recorded as "unknown", never as "everything legal".
+    legal_mask: Optional[np.ndarray] = None  # bool (num_actions,) before packing
+    root_q: float = float("nan")
+    best_q: float = float("nan")
+    played_q: float = float("nan")
+    plies_left: float = -1.0
+    orig_q: float = float("nan")
 
 
 # Explicit termination taxonomy (audit SR-16). "draw_other" is reserved for a
@@ -194,6 +203,10 @@ class WorkerBatchAggregator:
         self.total_gil_wait_sec = 0.0
         self.total_gil_dispatch_sec = 0.0
         self.total_eval_calls = 0
+        # Adoption ADP-12: when the search has a nonzero MLH weight, ask the
+        # inference protocol for a moves-left value and return it to C++ as the
+        # third element of the evaluator tuple.
+        self.mlh_enabled = False
 
         # Pipelined dispatcher queues and threads
         if self.pipelined:
@@ -216,13 +229,17 @@ class WorkerBatchAggregator:
         if self.deterministic:
             states = np.expand_dims(state, axis=0)
             with self.lock:
-                p_probs, scalar_vals, version = self._evaluate_batch_probs(states)
+                p_probs, scalar_vals, version, mlh_vals = self._evaluate_batch_probs(
+                    states, return_moves_left=self.mlh_enabled
+                )
                 self.last_model_version = version
                 scalar_val = float(scalar_vals[0])
                 policy = np.ascontiguousarray(p_probs[0], dtype=np.float32)
-                return policy, scalar_val
+                if mlh_vals is None:
+                    return policy, scalar_val
+                return policy, scalar_val, float(mlh_vals[0])
 
-        res_box: List[Any] = [None, None, None]  # [policy, scalar_val, error]
+        res_box: List[Any] = [None, None, None, None]  # [policy, scalar_val, error, moves_left]
         evt = threading.Event()
 
         need_flush = False
@@ -276,6 +293,8 @@ class WorkerBatchAggregator:
             self.total_gil_eval_sec += gil_eval
             self.total_gil_wait_sec += t_after_wait - t_before_wait
             self.total_eval_calls += 1
+        if self.mlh_enabled:
+            return res0, res1, float(res_box[3])
         return res0, res1
 
     def get_window_queue_wait_ms(self) -> float:
@@ -352,20 +371,59 @@ class WorkerBatchAggregator:
         scalar_vals = w_probs[:, 0] - w_probs[:, 2]
         return p_probs, scalar_vals
 
-    def _evaluate_batch_probs(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray, int]:
-        """Evaluate states, preferring on-device softmax when DirectInferenceClient is used."""
+    def _evaluate_batch_probs(
+        self, states: np.ndarray, return_moves_left: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray, int, Optional[np.ndarray]]:
+        """Evaluate states, preferring on-device softmax when DirectInferenceClient is used.
+
+        ``moves_left`` is the fourth element: ``None`` when it was not asked for,
+        or when the peer did not send the channel (older inference protocol).
+        """
+        kwargs: Dict[str, Any] = {}
+        if return_moves_left and self._supports_moves_left(self.client.evaluate_leaves):
+            kwargs["return_moves_left"] = True
+
         server = getattr(self.client, "server", None)
-        if server is not None and callable(getattr(server, "predict_probs_batch", None)):
-            p_probs, scalar_vals, version = server.predict_probs_batch(states)
+        predict = getattr(server, "predict_probs_batch", None)
+        if server is not None and callable(predict):
+            if kwargs and self._supports_moves_left(predict):
+                server_kwargs: Dict[str, Any] = {"return_moves_left": True}
+            else:
+                server_kwargs = {}
+            out = predict(states, **server_kwargs)
+            if len(out) == 4:
+                p_probs, scalar_vals, version, mlh_vals = out
+            else:
+                p_probs, scalar_vals, version = out
+                mlh_vals = None
             if version < 0:
                 raise RuntimeError(
                     f"Inference server encountered an error (model_version={version})"
                 )
-            return p_probs, scalar_vals, version
+            return p_probs, scalar_vals, version, mlh_vals
 
-        p_logits, w_logits, version = self.client.evaluate_leaves(states)
+        out = self.client.evaluate_leaves(states, **kwargs)
+        if len(out) == 4:
+            p_logits, w_logits, version, mlh_vals = out
+        else:
+            p_logits, w_logits, version = out
+            mlh_vals = None
         p_probs, scalar_vals = self._logits_to_probs_and_values(p_logits, w_logits)
-        return p_probs, scalar_vals, version
+        return p_probs, scalar_vals, version, mlh_vals
+
+    @staticmethod
+    def _supports_moves_left(callable_obj: Any) -> bool:
+        """Whether an evaluator/client callable accepts ``return_moves_left``.
+
+        Third-party clients (and test doubles) predate the channel; asking them
+        for it must not break them.
+        """
+        try:
+            import inspect
+
+            return "return_moves_left" in inspect.signature(callable_obj).parameters
+        except (TypeError, ValueError):
+            return False
 
     def _flush_batch(self, batch: List[Any]) -> None:
         """Evaluate one snapshot batch and deliver results to its waiters."""
@@ -373,7 +431,9 @@ class WorkerBatchAggregator:
         try:
             states = np.stack([item[0] for item in batch], axis=0)
             t_flush_pack = time.perf_counter() - t_flush0
-            p_probs, scalar_vals, version = self._evaluate_batch_probs(states)
+            p_probs, scalar_vals, version, mlh_vals = self._evaluate_batch_probs(
+                states, return_moves_left=self.mlh_enabled
+            )
             t_unpack0 = time.perf_counter()
         except Exception as exc:
             logger.exception("Batched inference RPC failed; failing %d waiters", len(batch))
@@ -385,6 +445,7 @@ class WorkerBatchAggregator:
             policy = np.ascontiguousarray(p_probs[i], dtype=np.float32)
             item[1][0] = policy
             item[1][1] = float(scalar_vals[i])
+            item[1][3] = None if mlh_vals is None else float(mlh_vals[i])
             item[2].set()
         t_flush_unpack = time.perf_counter() - t_unpack0
         with self._window_lock:
@@ -405,9 +466,11 @@ class WorkerBatchAggregator:
             try:
                 states = np.stack([item[0] for item in batch], axis=0)
                 t_pack = time.perf_counter() - t0
-                p_probs, scalar_vals, version = self._evaluate_batch_probs(states)
+                p_probs, scalar_vals, version, mlh_vals = self._evaluate_batch_probs(
+                    states, return_moves_left=self.mlh_enabled
+                )
                 self.last_model_version = version
-                self.delivery_queue.put((batch, p_probs, scalar_vals, t_pack))
+                self.delivery_queue.put((batch, p_probs, scalar_vals, mlh_vals, t_pack))
             except Exception as exc:
                 logger.exception("Batched inference failed in GPU worker loop; failing waiters")
                 self._fail_batch(batch, exc)
@@ -425,13 +488,14 @@ class WorkerBatchAggregator:
                 self.delivery_queue.task_done()
                 break
 
-            batch, p_probs, scalar_vals, t_pack = item_pkg
+            batch, p_probs, scalar_vals, mlh_vals, t_pack = item_pkg
             t_unpack0 = time.perf_counter()
             try:
                 for i, item in enumerate(batch):
                     policy = np.ascontiguousarray(p_probs[i], dtype=np.float32)
                     item[1][0] = policy
                     item[1][1] = float(scalar_vals[i])
+                    item[1][3] = None if mlh_vals is None else float(mlh_vals[i])
                     item[2].set()
             except Exception as exc:
                 logger.exception("Unboxing failed in delivery worker loop; failing waiters")
@@ -582,7 +646,7 @@ class WorkerBatchAggregator:
 
         arr_time = time.perf_counter()
         res_boxes: List[Tuple[List[Any], threading.Event]] = [
-            ([None, None, None], threading.Event()) for _ in range(n)
+            ([None, None, None, None], threading.Event()) for _ in range(n)
         ]
         items: List[Tuple[Any, List[Any], threading.Event, float]] = [
             (rows[i], res_boxes[i][0], res_boxes[i][1], arr_time) for i in range(n)
@@ -626,6 +690,9 @@ class WorkerBatchAggregator:
 
         policies = np.stack([np.asarray(rb[0], dtype=np.float32) for rb, _ in res_boxes], axis=0)
         values = np.array([float(rb[1]) for rb, _ in res_boxes], dtype=np.float32)
+        if self.mlh_enabled:
+            mlh = np.array([float(rb[3]) for rb, _ in res_boxes], dtype=np.float32)
+            return policies, values, mlh
         return policies, values
 
 
@@ -650,7 +717,8 @@ def outcomes_from_result(
     move was made from it).
     """
     saved: List[SavedPosition] = []
-    for raw in raw_positions:
+    total_plies = len(raw_positions)
+    for idx, raw in enumerate(raw_positions):
         pos_is_white = raw["is_white"]
         if white_won is None:
             outcome = 1  # Draw
@@ -659,6 +727,12 @@ def outcomes_from_result(
         else:
             outcome = 2  # Loss for side to move
 
+        _lm = raw.get("legal_mask")
+        packed_mask = (
+            np.packbits(np.asarray(_lm, dtype=np.bool_), bitorder="little")
+            if _lm is not None
+            else None
+        )
         saved.append(
             SavedPosition(
                 planes=raw["planes"],
@@ -667,9 +741,35 @@ def outcomes_from_result(
                 is_full_search=raw["is_full_search"],
                 model_version=raw["model_version"],
                 game_id=game_id,
+                legal_mask=packed_mask,
+                root_q=float(raw.get("root_q", float("nan"))),
+                orig_q=float(raw.get("orig_q", float("nan"))),
+                # Moves left for the side to move at this position (ADP-13/14).
+                plies_left=float(total_plies - 1 - idx),
             )
         )
     return saved
+
+
+def _advance_trees(runner, action: int) -> None:
+    """Adoption ADP-15: keep the searched subtree across plies (lc0-style).
+
+    The search validates a retained root against the new position and rebuilds
+    when it does not match, so a book move or a weight refresh degrades to a
+    full rebuild instead of reusing a wrong tree.
+    """
+    if not bool(getattr(runner, "reuse_tree", True)):
+        return
+    new_state = getattr(runner, "game", None)
+    if new_state is None:
+        return
+    for tree in (getattr(runner, "mcts", None), getattr(runner, "_mcts_no_noise", None)):
+        advance = getattr(tree, "advance_root", None)
+        if callable(advance):
+            try:
+                advance(int(action), new_state)
+            except Exception:
+                logger.debug("advance_root failed; tree will be rebuilt", exc_info=True)
 
 
 class SelfPlayGame:
@@ -816,6 +916,12 @@ class SelfPlayGame:
         # game), but eviction is least-recently-used instead of forgetting
         # everything, so priors survive within a game.
         self.mcts_config.nn_cache_cap = 2048
+        # Adoption ADP-15: tree reuse is ON for self-play. Callers may set
+        # ``reuse_tree = False`` on the instance for parity baselines.
+        # The legacy ``search_batched`` entry point builds a fresh root per call
+        # and refuses reuse_tree=true outright, so batched mode keeps it off.
+        _reuse_tree = bool(getattr(self, "reuse_tree", True)) and self.search_mode != "batched"
+        self.mcts_config.reuse_tree = _reuse_tree
         self.mcts = zeropawn_cpp.MCTS(self.mcts_config)
         self._mcts_with_noise = self.mcts
         no_noise_cfg = zeropawn_cpp.MCTSConfig()
@@ -827,6 +933,7 @@ class SelfPlayGame:
         no_noise_cfg.dirichlet_weight = dirichlet_weight
         no_noise_cfg.seed = mcts_seed
         no_noise_cfg.nn_cache_cap = 2048
+        no_noise_cfg.reuse_tree = _reuse_tree
         self._mcts_no_noise = zeropawn_cpp.MCTS(no_noise_cfg)
 
         # Game state
@@ -922,6 +1029,7 @@ class SelfPlayGame:
                         book_action = self.game.string_to_action(book_uci_str)
                         self.moves_uci.append(book_uci_str)
                         self.game.apply_action(book_action)
+                        _advance_trees(self, book_action)
                         self.ply += 1
                         self.book_plies += 1
 
@@ -1048,6 +1156,13 @@ class SelfPlayGame:
                 elif normalized_visits.size > 0:
                     normalized_visits.fill(np.float32(1.0 / normalized_visits.size))
 
+            # Exact legal set; the buffer packs it to 584 bytes. Never derived
+            # from visits (a visited-move mask is not the legal set).
+            legal_mask_bits = None
+            if legal_actions is not None:
+                legal_mask_bits = np.zeros(NUM_ACTIONS, dtype=np.bool_)
+                legal_mask_bits[np.asarray(legal_actions, dtype=np.int64)] = True
+
             current_version = self.aggregator.last_model_version
             self.raw_positions.append(
                 {
@@ -1056,6 +1171,9 @@ class SelfPlayGame:
                     "is_white": is_white,
                     "is_full_search": is_full_search,
                     "model_version": current_version,
+                    "legal_mask": legal_mask_bits,
+                    "root_q": float(root_value),
+                    "orig_q": float(root_value),
                 }
             )
             uci_str = self.game.action_to_string(chosen_action)
@@ -1075,6 +1193,7 @@ class SelfPlayGame:
                 )
 
             self.game.apply_action(chosen_action)
+            _advance_trees(self, chosen_action)
             self.ply += 1
 
             tb_outcome = self._try_adjudicate_tablebase()
@@ -1257,6 +1376,7 @@ class SelfPlayWorker:
         book_path: Optional[str] = None,
         book_policy: str = "weighted_blend",
         book_max_ply: int = 30,
+        mlh_weight: float = 0.0,
         deterministic: Optional[bool] = None,
     ) -> None:
         # Seeded runs are meant to be reproducible, but the default path kept
@@ -1342,6 +1462,11 @@ class SelfPlayWorker:
             pipelined=False if self.deterministic else self.pipelined,
             deterministic=self.deterministic,
         )
+        # Adoption ADP-12: the MLH selection term is opt-in, and it is what makes
+        # this worker ask the inference protocol for a moves-left value. At 0 the
+        # protocol response stays the historical 3-tuple.
+        self.mlh_weight = float(mlh_weight)
+        self.aggregator.mlh_enabled = self.mlh_weight > 0.0
 
         self.running = False
         self.game_counter = self.worker_id * 1_000_000
@@ -1475,6 +1600,8 @@ class SelfPlayWorker:
                 book_policy=self.book_policy,
                 book_max_ply=self.book_max_ply,
             )
+            # Adoption ADP-12: opt-in MLH term for this run (0 = untouched).
+            game.mcts_config.mlh_weight = self.mlh_weight
 
             with self.counter_lock:
                 self.active_games[thread_id] = game

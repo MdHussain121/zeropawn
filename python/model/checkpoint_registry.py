@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 REGISTRY_REL_PATH = Path("docs") / "checkpoint_registry.json"
 
 # Architecture the whole project is locked to (vault decision 2026-10-14 and
-# every manifest record): 12 ResBlocks x 128 filters, 19 input planes, 4,672 actions.
+# every manifest record): 12 ResBlocks x 128 filters, 32 input planes, 4,672 actions.
 EXPECTED_ARCHITECTURE = {"num_blocks": 12, "num_filters": 128}
 
 

@@ -13,7 +13,7 @@ Split integrity (audit F-02/F-06):
   Puzzles are assigned to train/val candidates by the deterministic
   98/2 ``hash(PuzzleId)`` rule, then puzzle families are grouped by shared
   encoded state: every two puzzles that serialize the SAME encoded position
-  (exact 19x8x8 plane bytes) are joined into one connected component, and
+  (exact 32x8x8 plane bytes) are joined into one connected component, and
   every component is assigned to a single split (train if any member hashes
   to train, else val). A position family therefore can never be independently
   assigned across train and validation merely because its source PuzzleIds

@@ -1,7 +1,7 @@
 """Dataset builder converting PGN games to binary memory-mapped files using C++ encoder.
 
 Stores per position:
-- encoded planes (19, 8, 8) float32
+- encoded planes (32, 8, 8) float32
 - played-move index (0-4671) int16
 - game outcome from side-to-move perspective (0=win, 1=draw, 2=loss) uint8
 - game id hash uint64
@@ -118,6 +118,7 @@ class PositionData:
         "state_key",
         "legal_mask",
         "stm",
+        "plies_left",
     )
 
     # NUM_ACTIONS actions packed into bits: ceil(NUM_ACTIONS/8) bytes per position.
@@ -134,6 +135,7 @@ class PositionData:
         state_key: bytes | None = None,
         legal_mask: Optional[np.ndarray] = None,
         stm: int = 1,
+        plies_left: int = -1,
     ) -> None:
         if outcome not in VALID_OUTCOMES:
             raise ValueError(f"Invalid outcome {outcome}: must be one of {VALID_OUTCOMES}")
@@ -157,6 +159,10 @@ class PositionData:
         # evaluation never has to guess it from ply parity (audit SLQ-13;
         # ply parity is invalid for FEN-rooted tactical rows).
         self.stm = 1 if stm else 0
+        # Adoption ADP-13: supervised MLH target — plies remaining from this
+        # position to the end of the game (0 at the final position). -1 means
+        # "not computed" and is never trained on.
+        self.plies_left = plies_left
 
 
 def canonical_position_key(planes) -> bytes:
@@ -294,6 +300,14 @@ def process_pgn_game(
 
         cpp_game.make_move_uci(uci_move)
 
+    # Adoption ADP-13: supervised MLH target. Computed from the stored game
+    # prefix, i.e. "plies left before the end of THIS replay", so a truncated
+    # replay yields a consistent target for the prefix it does store instead of
+    # an unusable sentinel.
+    total_plies = len(positions)
+    for pos in positions:
+        pos.plies_left = total_plies - 1 - pos.ply
+
     if diag_out is not None and len(positions) < len(mainline_uci):
         diag_out["truncated_replay"] = True
 
@@ -315,13 +329,22 @@ def save_dataset_split(
     outcomes_path = data_dir / "outcomes.bin"
     game_ids_path = data_dir / "game_ids.bin"
     plies_path = data_dir / "plies.bin"
+    plies_left_path = data_dir / "plies_left.bin"
     masks_path = data_dir / "masks.bin"
     stm_path = data_dir / "stm.bin"
     has_masks = bool(positions) and all(p.legal_mask is not None for p in positions)
 
     if num_samples == 0:
         # Avoid np.memmap(..., shape=(0, ...)) which raises ValueError (ZC-186).
-        for p in (planes_path, moves_path, outcomes_path, game_ids_path, plies_path, stm_path):
+        for p in (
+            planes_path,
+            moves_path,
+            outcomes_path,
+            game_ids_path,
+            plies_path,
+            plies_left_path,
+            stm_path,
+        ):
             p.write_bytes(b"")
     else:
         planes_mm = np.memmap(
@@ -334,6 +357,9 @@ def save_dataset_split(
         outcomes_mm = np.memmap(outcomes_path, dtype=np.uint8, mode="w+", shape=(num_samples,))
         game_ids_mm = np.memmap(game_ids_path, dtype=np.uint64, mode="w+", shape=(num_samples,))
         plies_mm = np.memmap(plies_path, dtype=np.int16, mode="w+", shape=(num_samples,))
+        plies_left_mm = np.memmap(
+            plies_left_path, dtype=np.int16, mode="w+", shape=(num_samples,)
+        )
         masks_mm = (
             np.memmap(
                 masks_path,
@@ -353,6 +379,7 @@ def save_dataset_split(
                 outcomes_mm[i] = pos.outcome
                 game_ids_mm[i] = pos.game_id
                 plies_mm[i] = pos.ply
+                plies_left_mm[i] = pos.plies_left
                 stm_mm[i] = pos.stm
                 if masks_mm is not None:
                     masks_mm[i] = pos.legal_mask
@@ -362,11 +389,21 @@ def save_dataset_split(
             outcomes_mm.flush()
             game_ids_mm.flush()
             plies_mm.flush()
+            plies_left_mm.flush()
             stm_mm.flush()
             if masks_mm is not None:
                 masks_mm.flush()
         finally:
-            for mm in (planes_mm, moves_mm, outcomes_mm, game_ids_mm, plies_mm, masks_mm, stm_mm):
+            for mm in (
+                planes_mm,
+                moves_mm,
+                outcomes_mm,
+                game_ids_mm,
+                plies_mm,
+                plies_left_mm,
+                masks_mm,
+                stm_mm,
+            ):
                 if mm is None:
                     continue
                 try:
@@ -383,6 +420,7 @@ def save_dataset_split(
         "dtype_outcomes": "uint8",
         "dtype_game_ids": "uint64",
         "dtype_plies": "int16",
+        "dtype_plies_left": "int16 (moves left to the end of the game; -1 = unknown)",
         "dtype_stm": "uint8 (1 = white to move, 0 = black)",
         # SCHEMA_VERSION constant (not a hardcoded 2): the validator compares
         # this field against dataset_contract.SCHEMA_VERSION, and the
@@ -418,6 +456,7 @@ def _flush_positions_chunk(
     f_plies: Any,
     f_masks: Any = None,
     f_stm: Any = None,
+    f_plies_left: Any = None,
 ) -> None:
     """Pack and flush a chunk of PositionData to binary file handles."""
     n = len(positions)
@@ -434,6 +473,8 @@ def _flush_positions_chunk(
         else None
     )
     stm_arr = np.empty(n, dtype=np.uint8) if f_stm is not None else None
+    # Adoption ADP-13: supervised MLH target, same dtype/order as plies.bin.
+    plies_left_arr = np.empty(n, dtype=np.int16) if f_plies_left is not None else None
 
     for i, p in enumerate(positions):
         planes_arr[i] = p.planes
@@ -441,6 +482,8 @@ def _flush_positions_chunk(
         outcomes_arr[i] = p.outcome
         game_ids_arr[i] = p.game_id
         plies_arr[i] = p.ply
+        if plies_left_arr is not None:
+            plies_left_arr[i] = p.plies_left
         if stm_arr is not None:
             stm_arr[i] = p.stm
         if masks_arr is not None:
@@ -453,6 +496,8 @@ def _flush_positions_chunk(
     f_outcomes.write(outcomes_arr.tobytes())
     f_game_ids.write(game_ids_arr.tobytes())
     f_plies.write(plies_arr.tobytes())
+    if f_plies_left is not None:
+        f_plies_left.write(plies_left_arr.tobytes())
     if f_stm is not None:
         f_stm.write(stm_arr.tobytes())
     if f_masks is not None:
@@ -507,6 +552,7 @@ def build_binary_dataset(
             "outcomes": split_dir / "outcomes.bin.part",
             "game_ids": split_dir / "game_ids.bin.part",
             "plies": split_dir / "plies.bin.part",
+            "plies_left": split_dir / "plies_left.bin.part",
             "masks": split_dir / "masks.bin.part",
             "stm": split_dir / "stm.bin.part",
         }
@@ -545,6 +591,7 @@ def build_binary_dataset(
             open(train_part_paths["outcomes"], "wb") as f_tr_outcomes,
             open(train_part_paths["game_ids"], "wb") as f_tr_game_ids,
             open(train_part_paths["plies"], "wb") as f_tr_plies,
+            open(train_part_paths["plies_left"], "wb") as f_tr_plies_left,
             open(train_part_paths["masks"], "wb") as f_tr_masks,
             open(train_part_paths["stm"], "wb") as f_tr_stm,
         ):
@@ -608,6 +655,7 @@ def build_binary_dataset(
                                 f_tr_plies,
                                 f_masks=f_tr_masks,
                                 f_stm=f_tr_stm,
+                                f_plies_left=f_tr_plies_left,
                             )
                             train_chunk.clear()
 
@@ -638,6 +686,7 @@ def build_binary_dataset(
                     f_tr_plies,
                     f_masks=f_tr_masks,
                     f_stm=f_tr_stm,
+                    f_plies_left=f_tr_plies_left,
                 )
                 train_chunk.clear()
 
@@ -689,6 +738,7 @@ def build_binary_dataset(
                 open(part_paths["outcomes"], "wb") as fo,
                 open(part_paths["game_ids"], "wb") as fg,
                 open(part_paths["plies"], "wb") as fl,
+                open(part_paths["plies_left"], "wb") as fpl,
                 open(part_paths["masks"], "wb") as fk,
                 open(part_paths["stm"], "wb") as fs,
             ):
@@ -703,6 +753,7 @@ def build_binary_dataset(
                         fl,
                         f_masks=fk,
                         f_stm=fs,
+                        f_plies_left=fpl,
                     )
             return part_paths
 
@@ -724,6 +775,7 @@ def build_binary_dataset(
                 "dtype_outcomes": "uint8",
                 "dtype_game_ids": "uint64",
                 "dtype_plies": "int16",
+                "dtype_plies_left": "int16 (moves left to the end of the game; -1 = unknown)",
                 "dtype_stm": "uint8 (1 = white to move, 0 = black)",
                 "schema_version": SCHEMA_VERSION,
                 "role": "games_wdl",

@@ -323,6 +323,10 @@ def compute_policy_entropy(logits: torch.Tensor) -> float:
 
 
 _LABEL_SMOOTHING = 0.05
+# Adoption ADP-13: weight of the supervised moves-left (MLH) auxiliary loss.
+# 0 = off (default), so supervised training is unchanged unless opted in.
+MLH_WEIGHT = float(os.environ.get("ZEROPAWN_MLH_WEIGHT", "0.0"))
+MLH_MAX_EFFECT = float(os.environ.get("ZEROPAWN_MLH_MAX_EFFECT", "0.0345"))
 _warned_unmasked = False
 
 
@@ -443,7 +447,14 @@ def train_step(
     )
 
     with autocast_context:
-        policy_logits, wdl_logits = model(planes)
+        # Adoption ADP-13: when the MLH term is enabled AND the batch carries the
+        # dataset's plies_left stream, take the aux head from the same forward
+        # pass instead of paying for a second one.
+        _mlh_pred = None
+        if MLH_WEIGHT > 0.0 and "plies_left" in batch and hasattr(model, "forward_with_aux"):
+            policy_logits, wdl_logits, _mlh_pred = model.forward_with_aux(planes)
+        else:
+            policy_logits, wdl_logits = model(planes)
 
         # Policy loss: soft-target CE when policy_target is present, else
         # legal-move-masked CE with smoothing over legal actions only (SL-01).
@@ -480,7 +491,20 @@ def train_step(
         wdl_loss_scaled = float(value_loss_weight) * (valid_sum / float(total_batch_size))
 
         policy_loss_scaled = policy_loss / accum_steps if accum_steps > 1 else policy_loss
+        if _mlh_pred is not None:
+            # Lazy import: train_rl imports this module, so a module-level import
+            # of its helper would be circular.
+            from python.train.train_rl import moves_left_loss
+
+            mlh_loss = moves_left_loss(
+                _mlh_pred, batch["plies_left"].to(device).float(), MLH_MAX_EFFECT
+            )
+        else:
+            mlh_loss = None
+
         loss_to_backward = policy_loss_scaled + wdl_loss_scaled
+        if mlh_loss is not None:
+            loss_to_backward = loss_to_backward + MLH_WEIGHT * mlh_loss
 
         # Metrics for reporting
         unscaled_wdl = (

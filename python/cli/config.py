@@ -464,6 +464,21 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
         runtime_dest="Phase4Orchestrator.max_games",
     ),
     # ── Self-Play & Workers ──
+    "selfplay.mlh_weight": ConfigField(
+        key="selfplay.mlh_weight",
+        alias="mlh_weight",
+        type_name="float",
+        default=0.0,
+        min_val=0.0,
+        max_val=100.0,
+        description=(
+            "Weight of the moves-left term in MCTS selection (ADP-12); 0.0 disables the "
+            "term and keeps selection byte-identical to the pre-adoption behaviour"
+        ),
+        applicable_workflows=["train"],
+        cli_flags=["--mlh-weight"],
+        runtime_dest="Phase4Orchestrator.mlh_weight / SelfPlayWorker.mlh_weight",
+    ),
     "selfplay.concurrent_games": ConfigField(
         key="selfplay.concurrent_games",
         alias="concurrent_games",

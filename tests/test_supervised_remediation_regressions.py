@@ -64,6 +64,7 @@ def _make_positions(
                     np.concatenate([np.ones(100, dtype=bool), np.zeros(4572, dtype=bool)])
                 ),
                 stm=i % 2,
+                plies_left=-1,  # Adoption ADP-13: MLH target (-1 = not computed)
             )
         )
     return positions

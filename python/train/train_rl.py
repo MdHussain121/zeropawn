@@ -102,6 +102,51 @@ def _masked_policy_entropy(logits: torch.Tensor, mask: torch.Tensor) -> torch.Te
     return -(log_probs.exp() * log_probs).sum(dim=-1).mean()
 
 
+def exact_masked_log_softmax(
+    logits: torch.Tensor,
+    legal_mask: torch.Tensor,
+    exact_rows: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Log-softmax renormalised over legal actions for EXACT-mask rows only.
+
+    Adoption ADP-10. Rows whose stored mask is the true legal-action set get a
+    policy distribution with zero mass on illegal moves. Rows whose mask is only
+    visits-derived keep the historical full-vocabulary normalisation, because
+    renormalising over "moves we happened to visit" would invent a rule the data
+    does not support. Rows with an empty mask (should not happen) also keep the
+    unmasked value rather than producing all -inf.
+    """
+    log_probs = F.log_softmax(logits, dim=-1)
+    if exact_rows is None or not bool(exact_rows.any()):
+        return log_probs
+    usable = exact_rows.bool() & legal_mask.bool().any(dim=1)
+    filled = logits.masked_fill(~legal_mask.bool(), torch.finfo(logits.dtype).min)
+    masked_log = F.log_softmax(filled, dim=-1)
+    return torch.where(usable.unsqueeze(1), masked_log, log_probs)
+
+
+def moves_left_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    max_effect: float = 0.0345,
+) -> Optional[torch.Tensor]:
+    """Adoption ADP-13: MLH auxiliary loss on log(1 + moves left).
+
+    ``target < 0`` means "unknown" (the record-v3 sentinel) and is skipped, so a
+    buffer that predates plies_left contributes nothing instead of teaching the
+    head that every position has -1 moves left. Weighted by lc0's published
+    ``mlh_max_effect`` (0.0345), which keeps the auxiliary term from swamping the
+    policy/value gradients.
+    """
+    flat_target = target.reshape(-1).float()
+    valid = flat_target >= 0
+    if not bool(valid.any()):
+        return None
+    flat_pred = pred.reshape(-1).float()[valid]
+    log_target = torch.log1p(flat_target[valid])
+    return float(max_effect) * F.smooth_l1_loss(flat_pred, log_target)
+
+
 def _legal_move_mask(visits: torch.Tensor) -> torch.Tensor:
     """Derive a legal-move mask from MCTS visit counts.
 
@@ -1896,7 +1941,15 @@ class RLTrainer:
         with torch.autocast(
             device_type=self.device_type, dtype=torch.bfloat16, enabled=self.use_bfloat16
         ):
-            policy_logits, wdl_logits = self.model(planes)
+            # Adoption ADP-13: the net already ships a moves-left head; ask for
+            # the auxiliary output only when the MLH term is actually enabled.
+            moves_left_pred: Optional[torch.Tensor] = None
+            if float(getattr(self, "mlh_weight", 0.0)) > 0.0 and hasattr(
+                self.model, "forward_with_aux"
+            ):
+                policy_logits, wdl_logits, moves_left_pred = self.model.forward_with_aux(planes)
+            else:
+                policy_logits, wdl_logits = self.model(planes)
 
         # Policy cross-entropy over full-search positions only, with visit-count
         # temperature sharpening. A batch without full-search rows must yield a
@@ -1913,7 +1966,19 @@ class RLTrainer:
                     -(p_target_norm * (p_target_norm + 1e-12).log()).sum(dim=-1).mean()
                 )
 
-            log_probs = F.log_softmax(full_p_logits, dim=-1)
+            # Adoption ADP-10: exact built-in masks renormalise the softmax over
+            # legal actions; visits-derived masks keep the legacy normalisation.
+            _lm_loss = _legal_move_mask(full_visits)
+            _batch_lm = batch_dict.get("legal_mask")
+            if _batch_lm is not None and _batch_lm.shape[0] == full_mask.shape[0]:
+                _lm_loss = _batch_lm.to(self.device, non_blocking=True)[full_mask].bool()
+            _exact_loss = batch_dict.get("legal_mask_exact")
+            if _exact_loss is not None:
+                _exact_loss = _exact_loss.to(self.device, non_blocking=True)
+                if _exact_loss.shape[0] == full_mask.shape[0]:
+                    _exact_loss = _exact_loss[full_mask]
+                _exact_loss = _exact_loss.bool()
+            log_probs = exact_masked_log_softmax(full_p_logits, _lm_loss, _exact_loss)
             if self.policy_target_temp != 1.0:
                 tau = self.policy_target_temp
                 sharpened = full_visits.clamp_min(0) ** (1.0 / tau)
@@ -2001,6 +2066,15 @@ class RLTrainer:
 
         current_entropy_bonus = self._current_entropy_bonus(step_for_lr)
         total_loss = policy_loss + 0.5 * wdl_loss - current_entropy_bonus * entropy_reg
+        _mlh_weight = float(getattr(self, "mlh_weight", 0.0))
+        if moves_left_pred is not None and _mlh_weight > 0.0 and "plies_left" in batch_dict:
+            _mlh = moves_left_loss(
+                moves_left_pred,
+                batch_dict["plies_left"].to(self.device),
+                float(getattr(self, "mlh_max_effect", 0.0345)),
+            )
+            if _mlh is not None:
+                total_loss = total_loss + _mlh_weight * _mlh
 
         # Guard against NaNs/Infs so a bad batch cannot corrupt the live model.
         if not torch.isfinite(total_loss):

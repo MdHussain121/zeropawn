@@ -63,6 +63,12 @@ logger = logging.getLogger(__name__)
 class UCIEngine:
     """Implements Universal Chess Interface (UCI) protocol for ZeroPawn."""
 
+    # Class-level defaults for the report-time knobs. The search path reads them
+    # on partially constructed instances too (tests build engines without the
+    # full __init__), so they must never be an AttributeError mid-search.
+    multi_pv: int = 1
+    show_wdl: bool = False
+
     def __init__(
         self,
         checkpoint_path: Optional[Union[str, Path]] = None,
@@ -108,6 +114,26 @@ class UCIEngine:
         self.c_puct = c_puct
         self.fpu_reduction = fpu_reduction
         self.reuse_tree = reuse_tree
+        # ── Adoption knobs (adoption.md ADP-04..ADP-11) ──────────────────
+        # MultiPV: how many root moves are reported on `info` (analysis GUIs).
+        self.multi_pv = 1
+        # UCI_ShowWDL: add `score wdl` from the model's WDL head.
+        self.show_wdl = False
+        # Search knobs that used to be hardcoded at call sites.
+        self.dirichlet_alpha = 0.3
+        self.dirichlet_weight = 0.25
+        self.virtual_loss = 1
+        # Adaptive PUCT / FPU strategy (lc0-shaped). Defaults preserve the
+        # historical flat c_puct + reduction FPU EXACTLY (flags off).
+        self.adaptive_cpuct = False
+        self.cpuct_base = 38739.0
+        # Adoption ADP-12: MLH selection term weight (0 = off, the default).
+        self.mlh_weight = 0.0
+        self.cpuct_factor = 3.894
+        self.root_own_cpuct = False
+        self.cpuct_root = 1.745
+        self.fpu_strategy = 0  # 0 = reduction, 1 = absolute, 2 = relative
+        self.fpu_value = 0.330
         self.search_mode = check_search_mode(search_mode)
         if isinstance(batch_size, str) and batch_size.lower() == "auto":
             self.batch_size = resolve_batch_size("auto", workload="uci", device=self.device)
@@ -146,7 +172,17 @@ class UCIEngine:
         self.mcts_config.fpu_reduction = self.fpu_reduction
         self.mcts_config.reuse_tree = self.reuse_tree
         self.mcts_config.batch_size = self.batch_size
-        self.mcts_config.virtual_loss = 1
+        self.mcts_config.virtual_loss = self.virtual_loss
+        self.mcts_config.dirichlet_alpha = self.dirichlet_alpha
+        self.mcts_config.dirichlet_weight = self.dirichlet_weight
+        self.mcts_config.adaptive_cpuct = self.adaptive_cpuct
+        self.mcts_config.cpuct_base = self.cpuct_base
+        self.mcts_config.mlh_weight = self.mlh_weight
+        self.mcts_config.cpuct_factor = self.cpuct_factor
+        self.mcts_config.root_own_cpuct = self.root_own_cpuct
+        self.mcts_config.cpuct_root = self.cpuct_root
+        self.mcts_config.fpu_strategy = self.fpu_strategy
+        self.mcts_config.fpu_value = self.fpu_value
         self.mcts_config.add_noise = False  # Deterministic / no root noise for play mode per PRD
         # Long interactive sessions accumulate positions; LRU-bound the cache
         # (~16k entries ~= 300 MB) instead of the 100k default (~1.9 GB).
@@ -185,7 +221,6 @@ class UCIEngine:
         self._search_eval_count: int = 0
         self._last_eval_count: Optional[int] = None
         self._search_thread: Optional[threading.Thread] = None
-        self._search_state_lock = threading.Lock()
         # Conservative initial sims/s estimate; measured serial rate on this
         # hardware is 167-250 sims/s (docs/perf/BATCH_SWEEP_EXTENDED.json).
         self._sims_per_sec: float = 200.0
@@ -483,7 +518,7 @@ class UCIEngine:
         # Encode the passed C++ game directly: it is a ChessGame carrying the
         # real move history, so the repetition plane matches training semantics.
         # The former FEN round-trip (ChessGame(game.get_fen())) erased history
-        # and pinned plane 18 to zero at play time (audit H-2).
+        # and pinned plane 30 to zero at play time (audit H-2).
         planes = self.zeropawn_cpp.encode_state(game)
         t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
         if self.device == "cuda":
@@ -499,6 +534,18 @@ class UCIEngine:
             p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy()
             v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
             scalar_val = float(v_probs[0] - v_probs[2])
+
+        # Adoption ADP-12: only when the MLH term is enabled does the evaluator
+        # pay for the aux head and hand the native search a third element. At
+        # MLHWeight=0 (the default) this is the historical 2-tuple.
+        if float(getattr(self, "mlh_weight", 0.0)) > 0.0 and hasattr(
+            self.model, "forward_with_aux"
+        ):
+            with torch.no_grad():
+                with self._lock:
+                    _p, _v, _ml = self.model.forward_with_aux(t)
+            moves_left = float(_ml.reshape(-1)[0].float().item())
+            return (p_probs.astype(np.float32), scalar_val, moves_left)
 
         # Return a float32 ndarray (not a Python list): the native binding has
         # a memcpy fast path for arrays; .tolist() serialization cost the
@@ -552,7 +599,13 @@ class UCIEngine:
             logger.debug("Opening book initialization skipped: %s", e)
             self.opening_book = None
 
-    def search_and_respond(self, sims: int, deadline_ms: Optional[float] = None) -> str:
+    def search_and_respond(
+        self,
+        sims: int,
+        deadline_ms: Optional[float] = None,
+        root_moves: Optional[List[int]] = None,
+        max_depth: int = 0,
+    ) -> str:
         """Run MCTS search on current game state and output bestmove.
 
         ``deadline_ms`` is a monotonic-clock timestamp; when set, the search
@@ -613,7 +666,13 @@ class UCIEngine:
         self.prev_moves_at_search = list(self.prev_moves)
         self._search_eval_count = 0
         res = self.mcts.search(
-            self.game, sims, self._eval_callback, self._eval_batch_callback, abort_fn
+            self.game,
+            sims,
+            self._eval_callback,
+            self._eval_batch_callback,
+            abort_fn,
+            list(root_moves) if root_moves else [],
+            int(max_depth),
         )
         best_action = res.best_action
         best_move = self.game.action_to_string(best_action)
@@ -667,15 +726,192 @@ class UCIEngine:
         # search depth, so the previous hardcoded "depth 10" was false.
         # Report the honest constant depth 1 (consistent with the book-move
         # info line above); the completed simulation count travels as nodes.
+        # Honest search accounting (adoption ADP-05): the tree depth the
+        # selection phase actually reached, real node/NPS/time figures, and the
+        # model's own WDL head when the GUI asked for it. No synthetic
+        # `depth 1`, and no `cp = root_val * 400` when per-move Q exists.
+        depth = int(getattr(res, "max_depth_reached", 0) or 0)
+        time_ms = int(elapsed * 1000.0)
+        nps = int(actual_sims / elapsed) if elapsed > 0 else 0
         if fallback_reason:
             self._write_stdout(f"info string {fallback_reason}\n")
-        self._write_stdout(f"info depth 1 nodes {actual_sims} score cp {score_cp} pv {best_move}\n")
+        action_values = getattr(res, "action_values", None)
+        if action_values is None or len(action_values) == 0:
+            self._write_stdout(
+                f"info depth {depth} nodes {actual_sims} score cp {score_cp} "
+                f"nps {nps} time {time_ms} pv {best_move}\n"
+            )
+        else:
+            self._emit_info_lines(res, best_move, depth, actual_sims, nps, time_ms, score_cp)
+        ponder_move = self._ponder_move(res, best_move)
         self._wait_for_ponder()
-        self._write_stdout(f"bestmove {best_move}\n")
+        if ponder_move:
+            self._write_stdout(f"bestmove {best_move} ponder {ponder_move}\n")
+        else:
+            self._write_stdout(f"bestmove {best_move}\n")
         self._bestmove_emitted = True
         return best_move
 
-    def _search_worker(self, sims: int, deadline_ms: Optional[float]) -> None:
+    def _cp_from_q(self, q: float) -> int:
+        """Centipawn readout for a root action value in [-1, 1].
+
+        Kept as the linear 400x mapping the engine already used, so GUI arrow
+        ordering does not change; only the SOURCE of the number changed (the
+        action's own Q instead of the root average).
+        """
+        if not math.isfinite(q):
+            return 0
+        return max(-10000, min(10000, int(q * 400)))
+
+    def _root_wdl_per_mille(self) -> Optional[Tuple[int, int, int]]:
+        """Root WDL from the model's value head, in UCI permille order.
+
+        Returns None when WDL output was not requested or no model is loaded,
+        so `score wdl` is never invented from a formula. One extra forward pass
+        per move is negligible next to a normal simulation budget.
+        """
+        if not self.show_wdl or self.model is None:
+            return None
+        try:
+            with torch.no_grad():
+                planes = self.zeropawn_cpp.encode_state(self.game)
+                t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
+                with self._lock:
+                    if self.device == "cuda":
+                        t = t.to(memory_format=torch.channels_last)
+                        with torch.amp.autocast(self.device, dtype=torch.bfloat16):
+                            _, v_wdl = self.model(t)
+                    else:
+                        _, v_wdl = self.model(t)
+                probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
+            return tuple(int(round(1000.0 * float(p))) for p in probs[:3])
+        except Exception:
+            logger.debug("WDL readout failed", exc_info=True)
+            return None
+
+    def _ponder_move(self, res: Any, best_move: str) -> Optional[str]:
+        """Second-most-visited root move that is legal (the UCI ponder move).
+
+        A GUI needs this token to ponder at all; the engine answers with it only
+        when the search actually produced a runner-up.
+        """
+        second = int(getattr(res, "second_best_action", -1) or -1)
+        if second < 0:
+            return None
+        try:
+            candidate = self.game.action_to_string(second)
+        except Exception:
+            return None
+        if not candidate or candidate == best_move:
+            return None
+        try:
+            legal = self.game.legal_moves_uci()
+        except Exception:
+            return None
+        return candidate if candidate in legal else None
+
+    def _emit_info_lines(
+        self,
+        res: Any,
+        best_move: str,
+        depth: int,
+        nodes: int,
+        nps: int,
+        time_ms: int,
+        fallback_cp: int,
+    ) -> None:
+        """Emit one `info` line per PV slot, ranked by root visits.
+
+        MultiPV here is a REPORTING choice, not a re-search: MCTS already has a
+        visit distribution over every root move, so the top-K children are the
+        top-K lines. Each line carries that child's own Q, which is a real
+        score for that move (unlike the previous root-average readout).
+        """
+        try:
+            legal = [] if self.game.is_game_over() else self.game.legal_moves_uci()
+        except Exception:
+            legal = []
+        visits = np.asarray(getattr(res, "action_visits", []), dtype=np.float64)
+        values = np.asarray(getattr(res, "action_values", []), dtype=np.float64)
+        ranked: List[Tuple[float, float, str]] = []
+        for uci in legal:
+            try:
+                action = int(self.game.string_to_action(uci))
+            except Exception:
+                continue
+            n = float(visits[action]) if 0 <= action < visits.size else 0.0
+            q = float(values[action]) if 0 <= action < values.size else 0.0
+            ranked.append((n, q, uci))
+        ranked.sort(key=lambda item: (-item[0], -item[1]))
+        if not ranked:
+            ranked = [(0.0, 0.0, best_move)]
+        n_pv = max(1, min(int(self.multi_pv), len(ranked)))
+        wdl = self._root_wdl_per_mille()
+        for index in range(n_pv):
+            _visits, q, uci = ranked[index]
+            cp = self._cp_from_q(q) if index < len(ranked) else fallback_cp
+            fields = [
+                f"depth {depth}",
+                f"seldepth {depth}",
+                f"multipv {index + 1}",
+                f"nodes {nodes}",
+                f"nps {nps}",
+                f"time {time_ms}",
+                f"score cp {cp}",
+            ]
+            if wdl is not None and index == 0:
+                fields.append(f"score wdl {wdl[0]} {wdl[1]} {wdl[2]}")
+            fields.append(f"pv {uci}")
+            self._write_stdout("info " + " ".join(fields) + "\n")
+
+    def _go_search_limits(self, arg_dict: dict) -> Tuple[List[int], int, List[str]]:
+        """Translate `go searchmoves` / `go depth` / `go mate` into real limits.
+
+        MCTS has no depth iteration, so `depth` is applied as a cap on tree
+        depth (how deep selection may descend) — a real, testable semantic.
+        `mate N` has no faithful MCTS equivalent (proving a forced mate is
+        proof-number search), so it is reported instead of silently ignored the
+        way the command used to be.
+
+        Returns (root_move_actions, max_tree_depth, notes_for_gui).
+        """
+        root_moves: List[int] = []
+        notes: List[str] = []
+        raw = arg_dict.get("searchmoves")
+        if raw:
+            if isinstance(raw, str):
+                raw = [raw]
+            try:
+                legal = set(self.game.legal_moves_uci())
+            except Exception:
+                legal = set()
+            for uci in raw:
+                if uci not in legal:
+                    notes.append(f"searchmoves: ignoring illegal move {uci}")
+                    continue
+                try:
+                    root_moves.append(int(self.game.string_to_action(uci)))
+                except Exception:
+                    notes.append(f"searchmoves: cannot encode {uci}")
+            if not root_moves:
+                notes.append("searchmoves: no legal move survived; searching all legal moves")
+        max_depth = 0
+        if "depth" in arg_dict:
+            try:
+                max_depth = max(0, int(float(arg_dict["depth"])))
+            except (TypeError, ValueError):
+                notes.append("depth: unparsable value ignored")
+        if "mate" in arg_dict:
+            notes.append("mate: unsupported by MCTS (no forced-mate proof); searching normally")
+        return root_moves, max_depth, notes
+
+    def _search_worker(
+        self,
+        sims: int,
+        deadline_ms: Optional[float],
+        root_moves: Optional[List[int]] = None,
+        max_depth: int = 0,
+    ) -> None:
         """Thread body for ``go``: run the search and emit bestmove.
 
         Stdin stays responsive while this runs, so ``stop`` and ``quit`` are
@@ -693,7 +929,7 @@ class UCIEngine:
             # S1-04: the legacy single-argument retry was removed — it re-ran
             # the whole search on a deterministic failure (doubling the latency)
             # and masked the original traceback. Real errors propagate once.
-            self.search_and_respond(sims, deadline_ms)
+            self.search_and_respond(sims, deadline_ms, root_moves, max_depth)
         except BrokenPipeError:
             self._broken_pipe = True
             self._stop_event.set()
@@ -738,7 +974,13 @@ class UCIEngine:
                     except Exception:
                         logger.debug("throughput record failed", exc_info=True)
 
-    def _start_search(self, sims: int, deadline_ms: Optional[float]) -> None:
+    def _start_search(
+        self,
+        sims: int,
+        deadline_ms: Optional[float],
+        root_moves: Optional[List[int]] = None,
+        max_depth: int = 0,
+    ) -> None:
         # Never overlap two searches: the previous one must have emitted its
         # bestmove before a new tree/state is used. If the previous search is
         # stalled (F-03), refuse to start another one instead of touching the
@@ -752,7 +994,11 @@ class UCIEngine:
         # in-search abort predicate (the event object is already installed).
         self._stop_event = threading.Event()
         self._bestmove_emitted = False
-        thread = threading.Thread(target=self._search_worker, args=(sims, deadline_ms), daemon=True)
+        thread = threading.Thread(
+            target=self._search_worker,
+            args=(sims, deadline_ms, root_moves, max_depth),
+            daemon=True,
+        )
         self._search_thread = thread
         thread.start()
 
@@ -806,8 +1052,61 @@ class UCIEngine:
             self._write_stdout(
                 f"option name Simulations type spin default {self.default_sims} min 1 max {max_sims}\n"
             )
-            self._write_stdout(f"option name CP_UCT type string default {self.c_puct}\n")
-            self._write_stdout(f"option name FPU type string default {self.fpu_reduction}\n")
+            # Numeric types matter: a `string` option renders as a free-text box
+            # in every GUI, so the old CP_UCT/FPU declarations were effectively
+            # unusable even though setoption honoured them.
+            self._write_stdout(f"option name CP_UCT type double default {self.c_puct}\n")
+            self._write_stdout(f"option name FPU type double default {self.fpu_reduction}\n")
+            self._write_stdout(
+                f"option name Move Overhead type spin default {int(self.move_overhead)} "
+                "min 0 max 5000\n"
+            )
+            self._write_stdout("option name MultiPV type spin default 1 min 1 max 10\n")
+            self._write_stdout(
+                "option name UCI_ShowWDL type check default "
+                f"{'true' if self.show_wdl else 'false'}\n"
+            )
+            self._write_stdout(
+                f"option name DirichletAlpha type double default {self.dirichlet_alpha} "
+                "min 0.0 max 1.0\n"
+            )
+            self._write_stdout(
+                f"option name DirichletWeight type double default {self.dirichlet_weight} "
+                "min 0.0 max 1.0\n"
+            )
+            self._write_stdout("option name VirtualLoss type spin default 1 min 0 max 10\n")
+            self._write_stdout(
+                "option name AdaptiveCPuct type check default "
+                f"{'true' if self.adaptive_cpuct else 'false'}\n"
+            )
+            self._write_stdout(
+                f"option name MLHWeight type double default {self.mlh_weight} "
+                "min 0.0 max 100.0\n"
+            )
+            self._write_stdout(
+                f"option name CPuctBase type double default {self.cpuct_base} "
+                "min 1.0 max 1000000000.0\n"
+            )
+            self._write_stdout(
+                f"option name CPuctFactor type double default {self.cpuct_factor} "
+                "min 0.0 max 1000.0\n"
+            )
+            self._write_stdout(
+                "option name RootOwnCPuct type check default "
+                f"{'true' if self.root_own_cpuct else 'false'}\n"
+            )
+            self._write_stdout(
+                f"option name CPuctAtRoot type double default {self.cpuct_root} "
+                "min 0.0 max 100.0\n"
+            )
+            self._write_stdout(
+                "option name FPUStrategy type combo default reduction "
+                "var reduction var absolute var relative\n"
+            )
+            self._write_stdout(
+                f"option name FPUValue type double default {self.fpu_value} "
+                "min -100.0 max 100.0\n"
+            )
             self._write_stdout(
                 f"option name ReuseTree type check default {'true' if self.reuse_tree else 'false'}\n"
             )
@@ -884,6 +1183,62 @@ class UCIEngine:
                 elif opt_name in ("cp_uct", "cpuct", "c_puct"):
                     self.c_puct = float(opt_val)
                     self.mcts_config.c_puct = self.c_puct
+                    self._rebuild_mcts()
+                elif opt_name == "multipv":
+                    try:
+                        self.multi_pv = max(1, min(10, int(opt_val)))
+                    except ValueError:
+                        logger.debug("Invalid MultiPV value: %s", opt_val)
+                elif opt_name in ("uci_showwdl", "uci_show_wdl"):
+                    self.show_wdl = opt_val.strip().lower() in ("true", "1", "yes", "on")
+                elif opt_name in ("dirichletalpha", "dirichlet_alpha"):
+                    self.dirichlet_alpha = max(0.0, min(1.0, float(opt_val)))
+                    self.mcts_config.dirichlet_alpha = self.dirichlet_alpha
+                    self._rebuild_mcts()
+                elif opt_name in ("dirichletweight", "dirichlet_weight"):
+                    self.dirichlet_weight = max(0.0, min(1.0, float(opt_val)))
+                    self.mcts_config.dirichlet_weight = self.dirichlet_weight
+                    self._rebuild_mcts()
+                elif opt_name in ("virtualloss", "virtual_loss"):
+                    self.virtual_loss = max(0, min(10, int(opt_val)))
+                    self.mcts_config.virtual_loss = self.virtual_loss
+                    self._rebuild_mcts()
+                elif opt_name in ("adaptivecpuct", "adaptive_cpuct"):
+                    self.adaptive_cpuct = opt_val.strip().lower() in ("true", "1", "yes", "on")
+                    self.mcts_config.adaptive_cpuct = self.adaptive_cpuct
+                    self._rebuild_mcts()
+                elif opt_name in ("mlhweight", "mlh_weight"):
+                    self.mlh_weight = max(0.0, float(opt_val))
+                    self.mcts_config.mlh_weight = self.mlh_weight
+                    self._rebuild_mcts()
+                elif opt_name in ("cpuctbase", "cpuct_base"):
+                    self.cpuct_base = max(1.0, float(opt_val))
+                    self.mcts_config.cpuct_base = self.cpuct_base
+                    self._rebuild_mcts()
+                elif opt_name in ("cpuctfactor", "cpuct_factor"):
+                    self.cpuct_factor = max(0.0, float(opt_val))
+                    self.mcts_config.cpuct_factor = self.cpuct_factor
+                    self._rebuild_mcts()
+                elif opt_name in ("rootowncpuct", "root_own_cpuct"):
+                    self.root_own_cpuct = opt_val.strip().lower() in ("true", "1", "yes", "on")
+                    self.mcts_config.root_own_cpuct = self.root_own_cpuct
+                    self._rebuild_mcts()
+                elif opt_name in ("cpuctatroot", "cpuct_root"):
+                    self.cpuct_root = float(opt_val)
+                    self.mcts_config.cpuct_root = self.cpuct_root
+                    self._rebuild_mcts()
+                elif opt_name in ("fpustrategy", "fpu_strategy"):
+                    strategies = {"reduction": 0, "absolute": 1, "relative": 2}
+                    key = opt_val.strip().lower()
+                    if key in strategies:
+                        self.fpu_strategy = strategies[key]
+                        self.mcts_config.fpu_strategy = self.fpu_strategy
+                        self._rebuild_mcts()
+                    else:
+                        logger.debug("Invalid FPUStrategy value: %s", opt_val)
+                elif opt_name in ("fpuvalue", "fpu_value"):
+                    self.fpu_value = float(opt_val)
+                    self.mcts_config.fpu_value = self.fpu_value
                     self._rebuild_mcts()
                 elif opt_name in ("fpu", "fpu_reduction", "fpureduction"):
                     self.fpu_reduction = float(opt_val)
@@ -1120,6 +1475,16 @@ class UCIEngine:
                     i += 1
 
             sims, deadline_ms, infinite = self.allocate_time(arg_dict, side)
+            # `go searchmoves` / `go depth` used to be parsed and then ignored
+            # (`go depth 8` silently fell through to default_sims). They now
+            # become real search limits, and anything MCTS cannot honour is
+            # announced instead of silently dropped.
+            root_moves, max_depth, limit_notes = self._go_search_limits(arg_dict)
+            if infinite and max_depth > 0:
+                limit_notes.append("depth: ignored for `go infinite`")
+                max_depth = 0
+            for note in limit_notes:
+                self._write_stdout(f"info string {note}\n")
             # Wait for any in-flight search BEFORE mutating the ponder flags:
             # clearing _is_pondering first made a still-running ponder search
             # believe a ponderhit arrived (ZC-215).
@@ -1154,7 +1519,7 @@ class UCIEngine:
                 self._ponder_event.set()
                 self._write_stdout("bestmove 0000\n")
                 return True
-            self._start_search(sims, deadline_ms)
+            self._start_search(sims, deadline_ms, root_moves, max_depth)
 
         elif cmd == "ponderhit":
             self._is_pondering = False

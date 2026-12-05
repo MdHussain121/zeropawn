@@ -40,7 +40,27 @@ def test_uci_protocol_handshake():
             "BookMaxPly",
         ):
             assert f"option name {opt}" in output
-        assert output.count("option name ") == 12
+        # A floor, not a snapshot: the adopted search/protocol options must all
+        # be advertised, and the count may grow without breaking this check.
+        assert output.count("option name ") >= 12
+        for adopted in (
+            "CP_UCT",
+            "FPU",
+            "Move Overhead",
+            "MultiPV",
+            "UCI_ShowWDL",
+            "DirichletAlpha",
+            "DirichletWeight",
+            "VirtualLoss",
+            "AdaptiveCPuct",
+            "CPuctBase",
+            "CPuctFactor",
+            "RootOwnCPuct",
+            "CPuctAtRoot",
+            "FPUStrategy",
+            "FPUValue",
+        ):
+            assert f"option name {adopted} " in output
 
         stdout_buf.truncate(0)
         stdout_buf.seek(0)
@@ -73,7 +93,11 @@ def test_uci_position_and_go():
         assert "bestmove" in output
         # S5-09.4: depth is the honest constant 1 (MCTS exposes no depth);
         # the completed simulation count is reported as nodes.
-        assert "info depth 1 nodes" in output
+        # Adoption ADP-05: `info` now carries the REAL tree depth reached plus
+        # nps/time, instead of a hardcoded `depth 1` pretence.
+        assert "info depth " in output
+        assert " nodes " in output
+        assert " nps " in output
 
         # Test quit
         assert engine.handle_line("quit") is False
@@ -110,7 +134,8 @@ def test_uci_batched_search_options():
             engine._search_thread.join(timeout=30)  # async go: wait for bestmove
         go_out = stdout_buf.getvalue()
         assert "bestmove" in go_out
-        assert "info depth 1 nodes" in go_out
+        assert "info depth " in go_out
+        assert " nodes " in go_out
     finally:
         sys.stdout = old_stdout
 
@@ -295,5 +320,11 @@ def test_model_less_engine_reports_honest_depth(tmp_path):
         sys.stdout = old_stdout
 
     assert "bestmove" in output, output
-    assert "info depth 1 nodes" in output, output
-    assert "info depth 10" not in output, output
+    depth_line = [line for line in output.splitlines() if line.startswith("info depth ")][0]
+    reported_depth = int(depth_line.split()[2])
+    # The reported depth is the tree depth the selection phase actually
+    # reached: at least 1 for a searched (non-book) move, and never the old
+    # fabricated constant.
+    assert reported_depth >= 1, output
+    assert "seldepth" in depth_line, output
+    assert "info depth 10 nodes" not in output, output

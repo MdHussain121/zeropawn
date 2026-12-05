@@ -180,6 +180,13 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
     py::class_<zeropawn::MCTSConfig>(m, "MCTSConfig")
         .def(py::init<>())
         .def_readwrite("c_puct", &zeropawn::MCTSConfig::c_puct)
+        .def_readwrite("adaptive_cpuct", &zeropawn::MCTSConfig::adaptive_cpuct)
+        .def_readwrite("cpuct_base", &zeropawn::MCTSConfig::cpuct_base)
+        .def_readwrite("cpuct_factor", &zeropawn::MCTSConfig::cpuct_factor)
+        .def_readwrite("root_own_cpuct", &zeropawn::MCTSConfig::root_own_cpuct)
+        .def_readwrite("cpuct_root", &zeropawn::MCTSConfig::cpuct_root)
+        .def_readwrite("fpu_strategy", &zeropawn::MCTSConfig::fpu_strategy)
+        .def_readwrite("fpu_value", &zeropawn::MCTSConfig::fpu_value)
         .def_readwrite("dirichlet_alpha", &zeropawn::MCTSConfig::dirichlet_alpha)
         .def_readwrite("dirichlet_weight", &zeropawn::MCTSConfig::dirichlet_weight)
         .def_readwrite("fpu_reduction", &zeropawn::MCTSConfig::fpu_reduction)
@@ -189,11 +196,14 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
         .def_readwrite("reuse_tree", &zeropawn::MCTSConfig::reuse_tree)
         .def_readwrite("max_nodes", &zeropawn::MCTSConfig::max_nodes)
         .def_readwrite("batch_size", &zeropawn::MCTSConfig::batch_size)
-        .def_readwrite("nn_cache_cap", &zeropawn::MCTSConfig::nn_cache_cap);
+        .def_readwrite("nn_cache_cap", &zeropawn::MCTSConfig::nn_cache_cap)
+        .def_readwrite("mlh_weight", &zeropawn::MCTSConfig::mlh_weight)
+        .def_readwrite("nn_cache_topk", &zeropawn::MCTSConfig::nn_cache_topk);
 
     // Search Result
     py::class_<zeropawn::SearchResult>(m, "SearchResult")
         .def_readonly("best_action", &zeropawn::SearchResult::best_action)
+        .def_readonly("second_best_action", &zeropawn::SearchResult::second_best_action)
         .def_property_readonly("action_visits", [](const zeropawn::SearchResult& r) {
             // Return an owned copy (memcpy) — never a view into C++ memory.
             py::array_t<float> arr(r.action_visits.size());
@@ -203,10 +213,20 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
             }
             return arr;
         })
+        .def_property_readonly("action_values", [](const zeropawn::SearchResult& r) {
+            // Owned copy of the per-action mean Q (0 for unvisited actions).
+            py::array_t<float> arr(r.action_values.size());
+            if (!r.action_values.empty()) {
+                std::memcpy(arr.mutable_data(), r.action_values.data(),
+                            r.action_values.size() * sizeof(float));
+            }
+            return arr;
+        })
         .def_readonly("root_value", &zeropawn::SearchResult::root_value)
         .def_readonly("retained_visits", &zeropawn::SearchResult::retained_visits)
         .def_readonly("new_simulations", &zeropawn::SearchResult::new_simulations)
-        .def_readonly("batch_size", &zeropawn::SearchResult::batch_size);
+        .def_readonly("batch_size", &zeropawn::SearchResult::batch_size)
+        .def_readonly("max_depth_reached", &zeropawn::SearchResult::max_depth_reached);
 
     // MCTS Class
     py::class_<zeropawn::MCTS>(m, "MCTS")
@@ -214,6 +234,7 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
         .def("clear", &zeropawn::MCTS::clear)
         .def("set_seed", &zeropawn::MCTS::set_seed, py::arg("seed"))
         .def("cache_size", &zeropawn::MCTS::cache_size)
+        .def("cache_policy_floats", &zeropawn::MCTS::cache_policy_floats)
         .def("advance_root", py::overload_cast<int, int, const zeropawn::Game&>(&zeropawn::MCTS::advance_root),
              py::arg("my_action"), py::arg("opp_action"), py::arg("new_state"))
         .def("advance_root", py::overload_cast<int, const zeropawn::Game&>(&zeropawn::MCTS::advance_root),
@@ -228,7 +249,8 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
         .def_static("reset_node_alloc_stats", &zeropawn::MCTS::reset_node_alloc_stats)
         .def("search", [](zeropawn::MCTS& mcts, const zeropawn::Game& game, int num_simulations,
                           py::function eval_fn, py::object batch_eval_fn = py::none(),
-                          py::object abort_fn_obj = py::none()) {
+                          py::object abort_fn_obj = py::none(),
+                          py::object root_moves_obj = py::none(), int max_depth = 0) {
             if (num_simulations <= 0) {
                 throw std::invalid_argument("simulations must be positive");
             }
@@ -253,25 +275,33 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
             // real batched inference or prefer the serial path /
             // search_batched in production.
             zeropawn::AbortFn abort = make_abort_fn(abort_fn_obj);
-            zeropawn::Evaluator evaluator = [&eval_fn, &game](const zeropawn::Game& g) -> std::pair<std::vector<float>, float> {
+            zeropawn::Evaluator evaluator = [&eval_fn, &game](const zeropawn::Game& g) -> zeropawn::EvalOut {
                 py::gil_scoped_acquire acquire;
                 py::object py_state = evaluator_state_snapshot(g);
                 py::object res = eval_fn(py_state);
-                auto tuple = res.cast<py::tuple>();
-                if (tuple.size() != 2) {
-                    throw std::runtime_error("evaluator must return a (policy, value) tuple of len 2");
+                auto seq = res.cast<py::sequence>();
+                if (seq.size() != 2 && seq.size() != 3) {
+                    throw std::runtime_error(
+                        "evaluator must return (policy, value) or (policy, value, moves_left)");
                 }
-                std::vector<float> policy = extract_1d_policy(tuple[0], g.num_actions(), false);
-                float val = tuple[1].cast<float>();
-                validate_finite_policy("evaluator", policy);
-                validate_finite_value("evaluator", val);
-                return {std::move(policy), val};
+                zeropawn::EvalOut out;
+                out.policy = extract_1d_policy(seq[0], g.num_actions(), false);
+                out.value = seq[1].cast<float>();
+                if (seq.size() == 3 && !seq[2].is_none()) {
+                    out.moves_left = seq[2].cast<float>();
+                    if (!std::isfinite(out.moves_left)) {
+                        throw std::runtime_error("evaluator moves_left must be finite");
+                    }
+                }
+                validate_finite_policy("evaluator", out.policy);
+                validate_finite_value("evaluator", out.value);
+                return out;
             };
 
             zeropawn::BatchEvaluator batch_evaluator = nullptr;
             if (!batch_eval_fn.is_none()) {
                 batch_evaluator = [&batch_eval_fn](const std::vector<const zeropawn::Game*>& states)
-                    -> std::vector<std::pair<std::vector<float>, float>> {
+                    -> std::vector<zeropawn::EvalOut> {
                     py::gil_scoped_acquire acquire;
                     py::list py_games;
                     for (const auto* s : states) {
@@ -282,21 +312,42 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                     if (list_res.size() != states.size()) {
                         throw std::runtime_error("batch_evaluator must return list of same length as input states");
                     }
-                    std::vector<std::pair<std::vector<float>, float>> out;
+                    std::vector<zeropawn::EvalOut> out;
                     out.reserve(list_res.size());
                     for (size_t i = 0; i < list_res.size(); ++i) {
-                        auto tuple = list_res[i].cast<py::tuple>();
-                        if (tuple.size() != 2) {
-                            throw std::runtime_error("batch_evaluator element must be (policy, value) tuple");
+                        auto seq = list_res[i].cast<py::sequence>();
+                        if (seq.size() != 2 && seq.size() != 3) {
+                            throw std::runtime_error(
+                                "batch_evaluator element must be (policy, value) or "
+                                "(policy, value, moves_left)");
                         }
-                        std::vector<float> policy = extract_1d_policy(tuple[0], states[i]->num_actions(), true);
-                        float val = tuple[1].cast<float>();
-                        validate_finite_policy("batch_evaluator element", policy);
-                        validate_finite_value("batch_evaluator element", val);
-                        out.emplace_back(std::move(policy), val);
+                        zeropawn::EvalOut element;
+                        element.policy =
+                            extract_1d_policy(seq[0], states[i]->num_actions(), true);
+                        element.value = seq[1].cast<float>();
+                        if (seq.size() == 3 && !seq[2].is_none()) {
+                            element.moves_left = seq[2].cast<float>();
+                            if (!std::isfinite(element.moves_left)) {
+                                throw std::runtime_error(
+                                    "batch_evaluator moves_left must be finite");
+                            }
+                        }
+                        validate_finite_policy("batch_evaluator element", element.policy);
+                        validate_finite_value("batch_evaluator element", element.value);
+                        out.push_back(std::move(element));
                     }
                     return out;
                 };
+            }
+
+            std::vector<int> root_moves;
+            if (!root_moves_obj.is_none()) {
+                for (py::handle h : root_moves_obj) {
+                    root_moves.push_back(h.cast<int>());
+                }
+            }
+            if (max_depth < 0) {
+                throw std::invalid_argument("max_depth must be >= 0");
             }
 
             zeropawn::SearchResult result;
@@ -306,11 +357,13 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
                 // batch_evaluator, and the function parameters) are destroyed
                 // after this block, with the GIL reacquired.
                 py::gil_scoped_release release;
-                result = mcts.search(game, num_simulations, evaluator, batch_evaluator, abort);
+                result = mcts.search(game, num_simulations, evaluator, batch_evaluator, abort,
+                                     root_moves, max_depth);
             }
             return result;
         }, py::arg("game"), py::arg("num_simulations"), py::arg("evaluator"),
            py::arg("batch_evaluator") = py::none(), py::arg("abort_fn") = py::none(),
+           py::arg("root_moves") = py::none(), py::arg("max_depth") = 0,
            "Run MCTS from `game`. The evaluator receives an owned snapshot of the state\n"
            "it scores: keeping the object is safe, and mutating it cannot reach the live\n"
            "search tree. Callbacks must not re-enter the owning MCTS. With batch_size > 1\n"

@@ -51,7 +51,8 @@ class ShmInferenceClient:
         self,
         states: np.ndarray,
         timeout: Optional[float] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        return_moves_left: bool = False,
+    ) -> Tuple[np.ndarray, ...]:
         """Submit leaf states to inference server and return (policy, wdl, model_version).
 
         Args:
@@ -151,7 +152,15 @@ class ShmInferenceClient:
             # 5. Read outputs from shared memory
             policy_logits = np.copy(self.shm_pool.policy[assigned_slots])
             wdl_logits = np.copy(self.shm_pool.wdl[assigned_slots])
+            # ADP-12: read the moves-left channel only when the caller wants it
+            # and the pool carries one (a peer that predates it does not).
+            ml_arr = self.shm_pool.arrays.get("moves_left")
+            moves_left = (
+                np.copy(ml_arr[assigned_slots]) if return_moves_left and ml_arr is not None else None
+            )
 
+        if moves_left is not None:
+            return policy_logits, wdl_logits, model_version, moves_left
         return policy_logits, wdl_logits, model_version
 
 
@@ -165,11 +174,21 @@ class DirectInferenceClient:
         self,
         states: np.ndarray,
         timeout: Optional[float] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        return_moves_left: bool = False,
+    ) -> Tuple[np.ndarray, ...]:
         """Directly call server predict_batch."""
-        policy, wdl, version = self.server.predict_batch(states)
+        result = self.server.predict_batch(
+            states, return_moves_left=return_moves_left
+        )
+        if return_moves_left:
+            policy, wdl, version, moves_left = result
+        else:
+            policy, wdl, version = result
+            moves_left = None
         if version < 0:
             raise RuntimeError(
                 f"Inference server encountered an error (model_version={version})"
             )
+        if moves_left is not None:
+            return policy, wdl, version, moves_left
         return policy, wdl, version

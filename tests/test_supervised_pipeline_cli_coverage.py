@@ -274,6 +274,7 @@ def test_synthetic_end_to_end_window_skip(tmp_path):
                     pos_hash=0,
                     legal_mask=np.packbits(np.ones(4672, dtype=bool)),
                     stm=i % 2,
+                    plies_left=-1,  # Adoption ADP-13: MLH target (-1 = not computed)
                 )
             )
         return out

@@ -1,16 +1,16 @@
 {
   "version": 1,
-  "updated": "2026-10-31",
-  "updated_by": "checkpoint-artifact-lifecycle remediation (CKP-08 registry decision)",
+  "updated": "2026-12-04",
+  "updated_by": "open-source adoption pass (architecture 19->32 corrected; 5-epoch artifact registered)",
   "verification_method": "Full SHA-256 recomputed from files on disk 2026-10-29 (never copied from reports); architecture and step metadata read from checkpoint headers via python.model.checkpoint_registry.inspect_checkpoint.",
   "authority": "models/manifest.json (reconciliation 2026-10-26) for lineage; this registry for verifiable on-disk status.",
   "architecture_required": {
     "num_blocks": 12,
     "num_filters": 128,
-    "in_channels": 19,
+    "in_channels": 32,
     "num_actions": 4672
   },
-  "warm_start_designation": "models/checkpoints_baseline_20261031/best_model.pt (ckpt-10-supervised_baseline_20261031)",
+  "warm_start_designation": "models/checkpoints_scaled_5ep/best_model.pt (ckpt-12-supervised_scaled_5ep_20261204)",
   "designation_note": "The 2026-10-31 remediation baseline is the only designated warm start. It is a single-epoch seed-42 run on the rebuilt, receipt-certified dataset_training with a verified value head (P(loss|loss)=0.44, WDL CE 0.85); no strength/Elo claim is attached. The two 2026-10-20 checkpoints remain DISQUALIFIED (superseded_value_head).",
   "designation_procedure": "Edit the chosen verified entry: set designated_warm_start=true and add designation_evidence (comparison run, date, who/what approved). Then scripts/validate_checkpoints.py must pass.",
   "checkpoints": [
@@ -164,8 +164,9 @@
       "checkpoint_kind": "supervised full trainer state",
       "num_blocks": 12,
       "num_filters": 128,
-      "designated_warm_start": true,
+      "designated_warm_start": false,
       "verified_at": "2026-10-31",
+      "designation_note_20261204": "Designation moved to ckpt-12 (the present 32-plane artifact). This artifact is missing from disk and an absent designated warm start makes the fail-closed resolver raise.",
       "provenance": {
         "run_id": "20261031-125838-b8868fd6",
         "git_commit": "101bff6c73e5045ff56a4bc0505e0b24a41fcc03",
@@ -201,6 +202,41 @@
         "detail": "Found by the 2026-10-30/31 checkpoint & artifact lifecycle audit (finding CKP-08): a weights-only container ({model, num_blocks 12, num_filters 128, checkpoint_format 1}) written 2026-10-29 01:07 with no in-repo producer and no run identity, whose stem-conv checksum is identical to the quarantined AdamW snapshots. It cannot be reproduced, cannot be attributed to a run, and carries no optimizer/scheduler state. It is weights-only by construction and therefore can never be a resume point; it must not become a warm start either, because its lineage is the same one this project disqualified (value-head contamination) and its producing run is unknown. Copying or renaming it does not change this: registry matching is by path and the trainer/tools refuse weights-only containers on resume paths (is_resumable_candidate)."
       },
       "designated_warm_start": false
+    },
+    {
+      "id": "ckpt-12-supervised_scaled_5ep_20261204",
+      "path": "models/checkpoints_scaled_5ep/best_model.pt",
+      "file": "models/checkpoints_scaled_5ep/best_model.pt",
+      "sha256": "92f88d75a4c02cb8ff66007f6ef2a8560a38f72c15262c2df75ffe73156c0ff9",
+      "size_bytes": 52342535,
+      "status": "verified",
+      "role": "supervised_scaled_5ep_baseline",
+      "step": 33304,
+      "epoch": 4,
+      "best_val_loss": 2.0845631466146224,
+      "optimizer_state": "AdamW (supervised trainer; NOT resumable by the SGD RL trainer)",
+      "checkpoint_kind": "supervised full trainer state",
+      "num_blocks": 12,
+      "num_filters": 128,
+      "in_channels": 32,
+      "num_params": 4393289,
+      "designated_warm_start": true,
+      "verified_at": "2026-12-04",
+      "provenance": {
+        "run_id": "20261204-055504-f8475379",
+        "run_manifest": "models/checkpoints_scaled_5ep/run_manifest.json",
+        "git_commit": "925e3faa45e7f730b90bd89aea3b70b21281a55b",
+        "dataset_train_receipt": "sha256:007735c83c6e3300",
+        "dataset_val_receipt": "sha256:5e705a67f20cf75c",
+        "training": "5 epochs, 41,630 steps, batch 512 (256x2), AdamW lr 5e-4 cosine, warmup 200; ~2.5 h on an RTX 4060 laptop. This entry is the BEST-VAL save (step 33304, epoch 4, best_val_loss 2.0846), not the final step of the run.",
+        "dataset_state_20261204": "data/dataset_training/{train,val} were certified on 2026-12-04 and are currently absent from the working tree; the receipts above are the rebuild target, see docs/dataset_lineage.md."
+      },
+      "designation_evidence": {
+        "procedure": "open-source adoption pass, 2026-12-04 (Phase 0 unblock)",
+        "why": "It is the only trained artifact present on disk with a complete run manifest, a 32-plane header and a certified dataset receipt. The previously designated ckpt-10 is missing.",
+        "reported_metrics": "val total_loss 2.085, policy_loss 1.679, wdl_loss 0.813, top1 46.88%, top3 75.27%, wdl_supervised_samples 63,518",
+        "limits": "Provenance and value-head health only. No Elo, strength or superiority claim is attached, and the bound dataset must be rebuilt before this run is reproducible."
+      }
     }
   ],
   "excluded_from_registry": [

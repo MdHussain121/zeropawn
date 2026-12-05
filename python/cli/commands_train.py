@@ -577,6 +577,15 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Fast MCTS search simulations for training games (default: 150)",
     )
     parser.add_argument(
+        "--mlh-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight of the moves-left term in selection (ADP-12; default: 0.0 = off). "
+            "Requires a checkpoint with the aux moves-left head."
+        ),
+    )
+    parser.add_argument(
         "--gpu-cache-capacity",
         type=int,
         default=160_000,
@@ -1797,6 +1806,7 @@ def run_training(args: argparse.Namespace) -> int:
                 max_reuse_ratio=getattr(args, "max_reuse_ratio", 16),
                 full_search_sims=getattr(args, "full_sims", 800),
                 fast_search_sims=getattr(args, "fast_sims", 150),
+                mlh_weight=getattr(args, "mlh_weight", 0.0),
                 reset_buffer=getattr(args, "reset_buffer", False),
                 max_wait_ms=max_wait_ms,
                 watchdog_rss_gb=watchdog_rss_gb,
@@ -1864,6 +1874,7 @@ def run_training(args: argparse.Namespace) -> int:
                 max_reuse_ratio=getattr(args, "max_reuse_ratio", 16),
                 full_search_sims=getattr(args, "full_sims", 800),
                 fast_search_sims=getattr(args, "fast_sims", 150),
+                mlh_weight=getattr(args, "mlh_weight", 0.0),
                 reset_buffer=getattr(args, "reset_buffer", False),
                 max_wait_ms=max_wait_ms,
                 watchdog_rss_gb=watchdog_rss_gb,

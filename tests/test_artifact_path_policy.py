@@ -425,6 +425,7 @@ def test_train_supervised_auto_authorizes_production_destination(tmp_path, monke
                 pos_hash=0,
                 legal_mask=np.packbits(np.ones(4672, dtype=bool)),
                 stm=0,
+                plies_left=-1,  # Adoption ADP-13: MLH target (-1 = not computed)
             )
             for i in range(n)
         ]

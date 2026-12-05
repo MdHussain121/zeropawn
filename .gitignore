@@ -121,3 +121,6 @@ docs/audits/
 *audit-report*
 *AUDIT_REPORT*
 _recovery/
+
+# ZeroPawn web app — kept local/untracked (depends on a local checkout)
+zeropawn-web/

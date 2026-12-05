@@ -314,6 +314,7 @@ class Phase4Orchestrator:
         max_reuse_ratio: int = 16,
         full_search_sims: int = FULL_SIMS,
         fast_search_sims: int = FAST_SIMS,
+        mlh_weight: float = 0.0,
         reset_buffer: bool = False,
         # ── Post-run janitor: delete junk that is not needed after a run ──
         cleanup_buffer_on_exit: bool = False,
@@ -391,6 +392,9 @@ class Phase4Orchestrator:
         self.max_reuse_ratio = max_reuse_ratio
         self.full_search_sims = full_search_sims
         self.fast_search_sims = fast_search_sims
+        # Adoption ADP-12: opt-in moves-left selection term (0.0 = off, the
+        # historical behaviour; exposed by the CLI as --mlh-weight).
+        self.mlh_weight = float(mlh_weight)
         self.reset_buffer = reset_buffer
         self.cleanup_buffer_on_exit = cleanup_buffer_on_exit
         self.keep_checkpoints = keep_checkpoints
@@ -892,6 +896,7 @@ class Phase4Orchestrator:
             game_type="chess",
             full_search_sims=self.full_search_sims,
             fast_search_sims=self.fast_search_sims,
+            mlh_weight=self.mlh_weight,
             full_search_prob=0.35,
             temp_cutoff_range=(15, 30),
             resign_threshold=-0.95,

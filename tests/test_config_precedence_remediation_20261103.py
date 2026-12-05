@@ -537,7 +537,8 @@ class TestRegistryDeadFieldRemoval:
         assert "run_match(num_openings=" in dest
 
     def test_registry_integrity_unchanged_for_live_fields(self):
-        assert len(CONFIG_REGISTRY) == 60
+        # Adoption added selfplay.mlh_weight (ADP-12), bringing total to 61
+        assert len(CONFIG_REGISTRY) == 61
         for key, cf in CONFIG_REGISTRY.items():
             assert cf.key == key
             assert cf.alias

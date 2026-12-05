@@ -459,7 +459,8 @@ class InferenceServer:
         self,
         states: Union[torch.Tensor, np.ndarray],
         return_probs: bool = False,
-    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        return_moves_left: bool = False,
+    ) -> Tuple[np.ndarray, ...]:
         """Shared batched forward inference helper.
 
         When ``return_probs`` is False, returns ``(policy_logits, wdl_logits, version)``.
@@ -488,11 +489,23 @@ class InferenceServer:
 
             with torch.inference_mode():
                 # Forward pass with bfloat16 mixed precision on CUDA
+                # ADP-12: the aux (moves-left) head is computed only when the
+                # caller asked for it, so the default path is unchanged.
+                ml_t = None
+                forward = (
+                    model.forward_with_aux
+                    if return_moves_left and hasattr(model, "forward_with_aux")
+                    else model
+                )
                 if self.use_bfloat16:
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                        p_logits, w_logits = model(states_t)
+                        fwd_out = forward(states_t)
                 else:
-                    p_logits, w_logits = model(states_t)
+                    fwd_out = forward(states_t)
+                if len(fwd_out) == 3:
+                    p_logits, w_logits, ml_t = fwd_out
+                else:
+                    p_logits, w_logits = fwd_out
 
                 if return_probs:
                     p_probs = torch.softmax(p_logits.float(), dim=-1)
@@ -517,13 +530,17 @@ class InferenceServer:
                 self._window_batches += 1
                 self._window_time_sec += elapsed
 
+        if return_moves_left:
+            ml_np = None if ml_t is None else ml_t.reshape(-1).float().cpu().numpy()
+            return out_a_np, out_b_np, current_version, ml_np
         return out_a_np, out_b_np, current_version
 
     @torch.no_grad()
     def predict_batch(
         self,
         states: Union[torch.Tensor, np.ndarray],
-    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        return_moves_left: bool = False,
+    ) -> Tuple[np.ndarray, ...]:
         """Perform batched forward inference on input states.
 
         Args:
@@ -532,13 +549,16 @@ class InferenceServer:
         Returns:
             Tuple of (policy_logits (B, num_actions), wdl_logits (B, 3), model_version).
         """
-        return self._predict_impl(states, return_probs=False)
+        return self._predict_impl(
+            states, return_probs=False, return_moves_left=return_moves_left
+        )
 
     @torch.no_grad()
     def predict_probs_batch(
         self,
         states: Union[torch.Tensor, np.ndarray],
-    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        return_moves_left: bool = False,
+    ) -> Tuple[np.ndarray, ...]:
         """Perform batched forward inference and compute softmax/value on-device.
 
         Avoids 4672-way NumPy softmax under the Python GIL on worker threads.
@@ -546,7 +566,9 @@ class InferenceServer:
         Returns:
             Tuple of (policy_probs (B, num_actions) float32, scalar_values (B,) float32, model_version).
         """
-        return self._predict_impl(states, return_probs=True)
+        return self._predict_impl(
+            states, return_probs=True, return_moves_left=return_moves_left
+        )
 
     @property
     def avg_batch_fill_rate(self) -> float:
@@ -768,7 +790,12 @@ def run_inference_server_process(
                 # Extract input tensor slice from shared memory
                 try:
                     batch_inputs = np.copy(shm_pool.inputs[current_batch_slots])
-                    p_np, w_np, version = server.predict_batch(batch_inputs)
+                    # ADP-12: carry moves-left over the shared-memory channel
+                    # when both the pool and the caller provide for it.
+                    want_mlh = shm_pool.arrays.get("moves_left") is not None
+                    p_np, w_np, version, ml_np = server.predict_batch(
+                        batch_inputs, return_moves_left=want_mlh
+                    )
                 except RuntimeError as e:
                     if "out of memory" not in str(e).lower():
                         raise
@@ -823,6 +850,10 @@ def run_inference_server_process(
                 shm_pool.policy[current_batch_slots] = p_np
                 shm_pool.wdl[current_batch_slots] = w_np
                 shm_pool.versions[current_batch_slots] = version
+                if ml_np is not None:
+                    ml_arr = shm_pool.arrays.get("moves_left")
+                    if ml_arr is not None:
+                        ml_arr[current_batch_slots] = ml_np
 
                 # Advance unprocessed slots and signal completed workers (ZC-080, ZC-083)
                 for req, slots_count in requests_in_batch:

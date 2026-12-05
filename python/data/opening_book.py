@@ -74,12 +74,37 @@ class OpeningBook:
 
         self.positions: Dict[str, Dict[str, Any]] = {}
         self.metadata: Dict[str, Any] = {}
+        # Polyglot (.bin) reader; mutually exclusive with the JSON index.
+        self._polyglot: Optional[Any] = None
         if self.book_path.is_file():
             self.load(self.book_path)
         else:
-            logger.debug(
-                "Opening book file not found at %s (book disabled until loaded)", self.book_path
+            # Loud, not silent (adoption ADP-08): an ENABLED book with no file
+            # used to look armed while lookup() always returned None, so
+            # OwnBook quietly did nothing.
+            logger.warning(
+                "Opening book enabled but no book file at %s; book moves are NOT "
+                "available (point BookFile at a JSON catalog or a Polyglot .bin)",
+                self.book_path,
             )
+
+    @property
+    def available(self) -> bool:
+        """True when the book can actually produce a move."""
+        return bool(self.positions) or self._polyglot is not None
+
+    def close(self) -> None:
+        """Release an open Polyglot reader (no-op for the JSON index)."""
+        if self._polyglot is not None:
+            try:
+                self._polyglot.close()
+            except Exception:  # pragma: no cover - defensive
+                logger.debug("Polyglot reader close failed", exc_info=True)
+            self._polyglot = None
+
+    @staticmethod
+    def _is_polyglot_path(path: Path) -> bool:
+        return path.suffix.lower() in (".bin", ".polyglot")
 
     def load(self, book_path: Union[str, Path]) -> None:
         """Load curated opening book from JSON file.
@@ -89,6 +114,9 @@ class OpeningBook:
         by replaying from the initial position).
         """
         self.book_path = _resolve_book_path(book_path)
+        if self._is_polyglot_path(self.book_path):
+            self._load_polyglot(self.book_path)
+            return
         if self.book_path.is_file():
             try:
                 cache_key = (str(self.book_path.resolve()), self.book_path.stat().st_mtime)
@@ -166,10 +194,79 @@ class OpeningBook:
             len(self.positions),
         )
 
+    def _load_polyglot(self, path: Path) -> None:
+        """Open a Polyglot (.bin) book through python-chess.
+
+        Polyglot has its own 781-entry Zobrist table, so it cannot share the
+        JSON catalog's EPD keys. The FORMAT is a published fact; this is a thin
+        adapter over an existing dependency — no GPL source is vendored into
+        ZeroPawn's native core.
+        """
+        try:
+            import chess.polyglot
+        except ImportError as exc:  # pragma: no cover - python-chess ships it
+            raise ValueError("Polyglot book support requires python-chess") from exc
+        if not path.is_file():
+            logger.warning("Polyglot book not found at %s", path)
+            return
+        self._polyglot = chess.polyglot.open_reader(str(path))
+        # A .bin must not be shadowed by positions left over from a JSON load.
+        self.positions = {}
+        self.metadata = {
+            "format": "polyglot",
+            "path": str(path),
+            "entries": getattr(self._polyglot, "num_entries", None),
+        }
+        logger.info("Loaded Polyglot opening book from %s", path)
+
+    def _lookup_polyglot(
+        self, board: chess.Board
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Pick one move from the Polyglot book for `board`."""
+        if self._polyglot is None:
+            return None
+        entry = None
+        if self.policy == "best":
+            # Deterministic: heaviest weight wins.
+            best_weight = None
+            for candidate in self._polyglot.find_all(board):
+                weight = int(getattr(candidate, "weight", 0))
+                if best_weight is None or weight > best_weight:
+                    entry = candidate
+                    best_weight = weight
+        else:
+            # frequency / score / weighted_blend / uniform all reduce to
+            # Polyglot's own weight-proportional choice. python-chess RAISES
+            # IndexError when the position is absent (it does not return None),
+            # so an uncaught miss would look like an engine bug instead of
+            # "position is not in book".
+            try:
+                entry = self._polyglot.weighted_choice(board)
+            except IndexError:
+                return None
+        if entry is None or entry.move is None:
+            return None
+        uci = entry.move.uci()
+        if uci not in {move.uci() for move in board.legal_moves}:
+            return None
+        weight = int(getattr(entry, "weight", 0))
+        return uci, {
+            "source": "polyglot",
+            "policy": self.policy,
+            "weight": weight,
+            "learn": int(getattr(entry, "learn", 0)),
+            "move_metadata": {"uci": uci, "frequency": weight, "qualification": "polyglot"},
+        }
+
     def is_in_book(self, board_or_fen: Union[chess.Board, str, Any]) -> bool:
         """Check whether the given position exists in the book."""
         if not self.enabled or _is_non_chess_game(board_or_fen):
             return False
+        if self._polyglot is not None:
+            board, ply = self._get_board_and_ply(board_or_fen)
+            if ply >= self.max_depth_plies:
+                return False
+            return self._polyglot.get(board) is not None
         key = self._canonical_key(board_or_fen)
         return key in self.positions and bool(self.positions[key].get("moves"))
 
@@ -218,13 +315,16 @@ class OpeningBook:
         Returns:
             (best_move_uci, metadata) or None if no book move qualifies.
         """
-        if not self.enabled or not self.positions or _is_non_chess_game(board_or_fen):
+        if not self.enabled or not self.available or _is_non_chess_game(board_or_fen):
             return None
 
         board, ply = self._get_board_and_ply(board_or_fen)
         ply_to_check = current_ply if current_ply is not None else ply
         if ply_to_check >= self.max_depth_plies:
             return None
+
+        if self._polyglot is not None:
+            return self._lookup_polyglot(board)
 
         key = board.epd(en_passant="pawns")
         if key not in self.positions:

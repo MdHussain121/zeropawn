@@ -7,7 +7,7 @@ compatible with BinaryChessDataset.
 Features:
 - Parses Lichess puzzle CSV format (PuzzleId, FEN, Moves, Rating, etc.).
 - Plays initial opponent setup move to reach the tactical dilemma for the engine.
-- Encodes state via zeropawn_cpp.encode_state into (19, 8, 8) feature planes.
+- Encodes state via zeropawn_cpp.encode_state into (32, 8, 8) feature planes.
 - Sets target policy to 100% on the tactical solution move.
 - Sets value target to winning distribution [0.98, 0.01, 0.01] (mover is winning).
 - Supports rating filters (e.g., >= 2000, >= 2400) and sample caps.

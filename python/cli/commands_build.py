@@ -187,7 +187,10 @@ def run_build_compat(args: argparse.Namespace) -> int:
             f"Expected ({NUM_PLANES}, {BOARD_SIZE}, {BOARD_SIZE}), got {planes.shape}"
         )
         assert planes.dtype.name == "float32"
-        console.print("  [green]✓[/green] encode_state tensor shape verified: (19, 8, 8) float32")
+        console.print(
+            f"  [green]✓[/green] encode_state tensor shape verified: "
+            f"({NUM_PLANES}, {BOARD_SIZE}, {BOARD_SIZE}) float32"
+        )
     except Exception as e:
         errors.append(f"encode_state failed: {e}")
 

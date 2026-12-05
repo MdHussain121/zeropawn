@@ -3,7 +3,7 @@
 ``match live``, ``match human`` and ``puzzles solve`` evaluate positions
 through the same contract as every other inference consumer:
 
-* encode the *passed* C++ game object (19x8x8, side-to-move perspective),
+* encode the *passed* C++ game object (32x8x8, side-to-move perspective),
 * one forward pass, no softmax inside the model,
 * return ``(policy_probs, scalar_value)`` with exactly one softmax per head
   and ``scalar_value = P(win) - P(loss)`` relative to the side to move
@@ -13,7 +13,7 @@ The encoder call MUST receive the game object itself.  The game carries the
 real move history, so history-derived planes (18 = one-fold repetition) and
 fields (halfmove clock) match the training encoder.  Rebuilding the position
 with ``ChessGame(game.get_fen())`` and encoding that instead silently drops
-the history and zeroes plane 18 (audit M-1, 2026-10-31) — the same defect
+the history and zeroes plane 30 (audit M-1, 2026-10-31) — the same defect
 class as H-2, which was fixed in the library paths but missed these three
 inline CLI callbacks.  A single shared factory keeps the contract in one
 place so a future fix cannot reach only some of the play paths.
@@ -51,7 +51,7 @@ def make_serial_eval_fn(
 
     def eval_fn(game: Any) -> Tuple[list, float]:
         # Direct game-state encoding: ``game`` carries the real move history
-        # (plane 18 repetition flag, halfmove clock).  Never FEN round-trip.
+        # (plane 30 repetition flag, halfmove clock).  Never FEN round-trip.
         planes = cpp_module.encode_state(game)
         t = torch.from_numpy(planes).unsqueeze(0).to(device)
         if device == "cuda":

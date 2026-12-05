@@ -12,7 +12,7 @@ Record schema contract (self-play ring, audit SR-07/SR-10/SR-15):
 
 | shard          | shape                 | dtype   | content                                    |
 |----------------|-----------------------|---------|--------------------------------------------|
-| planes.bin     | (capacity, 19, 8, 8)  | float32 | side-to-move-relative encoding, values {0,1} |
+| planes.bin     | (capacity, 32, 8, 8)  | float32 | side-to-move-relative encoding, values {0,1} |
 | visits.bin     | (capacity, 4672)      | float32 | normalized root visit distribution (sum~=1)  |
 | outcomes.bin   | (capacity,)           | int64   | 0=Win, 1=Draw, 2=Loss (mover-relative)       |
 | game_ids.bin   | (capacity,)           | uint64  | producing game id (> 0)                      |
@@ -289,6 +289,35 @@ def _buffer_artifact_lock(target: Path, *, owner: str, timeout: float):
     from python.common.artifacts import artifact_lock
 
     return artifact_lock(target, timeout=timeout, owner=owner)
+
+
+# ---------------------------------------------------------------------------
+# Adoption ADP-10 / ADP-14: exact legal masks and record-v3 fields.
+#
+# These live in TWO ADDITIVE SIDECAR SHARDS that are deliberately not part of
+# ``ReplayBuffer.paths``: the six core shards keep their exact generation/flush
+# contract, and a buffer written before this change still loads (its rows simply
+# report "mask unknown"). A row whose packed mask is all zero means "no mask was
+# recorded" — a real position always has at least one legal move, so an all-zero
+# row can never be a legitimate mask.
+# ---------------------------------------------------------------------------
+MASK_BITORDER = "little"
+EXTRAS_COLUMNS = ("root_q", "best_q", "played_q", "plies_left", "orig_q")
+N_EXTRAS = len(EXTRAS_COLUMNS)
+NO_PLIES_LEFT = -1.0
+
+
+def pack_legal_mask(mask: np.ndarray) -> np.ndarray:
+    """Pack a boolean legal-action row into uint8 bits (little-endian)."""
+    return np.packbits(np.asarray(mask, dtype=np.bool_).reshape(-1), bitorder=MASK_BITORDER)
+
+
+def unpack_legal_mask(packed: np.ndarray, num_actions: int) -> np.ndarray:
+    """Inverse of :func:`pack_legal_mask`; returns bool ``(n, num_actions)``."""
+    packed = np.atleast_2d(np.asarray(packed, dtype=np.uint8))
+    return np.unpackbits(
+        packed, axis=1, count=int(num_actions), bitorder=MASK_BITORDER
+    ).astype(np.bool_)
 
 
 class GpuResidentReplayCache:
@@ -997,6 +1026,11 @@ class ReplayBuffer:
             "game_ids": self.buffer_dir / "game_ids.bin",
             "meta": self.buffer_dir / "meta.json",
         }
+
+        # Adoption ADP-10/ADP-14 sidecars (packed legal masks + record-v3
+        # fields). Additive: never listed in ``self.paths`` and never part of
+        # the commit/generation protocol, so older buffers stay readable.
+        self._open_sidecars(create_new=create_new)
 
         # Initialize or load metadata. A directory whose SHARD files exist must
         # go through _load_meta even when meta.json is missing: that path now
@@ -1759,7 +1793,16 @@ class ReplayBuffer:
         checks) — it is never run on the hot path and never on load.
         """
         if not self.in_memory:
-            for name in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
+            for name in (
+                "planes",
+                "visits",
+                "outcomes",
+                "full_search",
+                "versions",
+                "game_ids",
+                "masks",
+                "extras",
+            ):
                 arr = getattr(self, name, None)
                 if isinstance(arr, np.memmap):
                     try:
@@ -1904,7 +1947,16 @@ class ReplayBuffer:
     def flush_to_disk(self) -> None:
         """Persist buffer state and arrays to disk files."""
         if not self.in_memory:
-            for arr_name in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
+            for arr_name in (
+                "planes",
+                "visits",
+                "outcomes",
+                "full_search",
+                "versions",
+                "game_ids",
+                "masks",
+                "extras",
+            ):
                 arr = getattr(self, arr_name, None)
                 if isinstance(arr, np.memmap):
                     arr.flush()
@@ -1934,6 +1986,20 @@ class ReplayBuffer:
                         m._mmap.close()  # type: ignore[attr-defined]
                     except (AttributeError, ValueError, OSError):
                         logger.debug("transient memmap close failed for %s", key, exc_info=True)
+                    del m
+                os.replace(str(tmp), str(path))
+            for name, path in (("masks", self.masks_path), ("extras", self.extras_path)):
+                tmp = path.with_name(path.name + ".tmp")
+                arr = getattr(self, name)
+                m = np.memmap(tmp, dtype=arr.dtype, mode="w+", shape=arr.shape)
+                try:
+                    m[:] = arr[:]
+                    m.flush()
+                finally:
+                    try:
+                        m._mmap.close()  # type: ignore[attr-defined]
+                    except (AttributeError, ValueError, OSError):
+                        logger.debug("transient memmap close failed for %s", name, exc_info=True)
                     del m
                 os.replace(str(tmp), str(path))
             # Every shard is durable: commit the generation.
@@ -2619,6 +2685,11 @@ class ReplayBuffer:
             )
             raise
 
+        # Sidecars are assembled before truncation so the oversized-flush slice
+        # below can trim all eight arrays together.
+        masks_arr = self._assemble_masks(positions)
+        extras_arr = self._assemble_extras(positions)
+
         if n_offered > self.capacity:
             # Keep only the newest `capacity` entries (consistent with GPU cache).
             logger.warning(
@@ -2636,6 +2707,8 @@ class ReplayBuffer:
             full_search_arr = full_search_arr[-self.capacity :]
             versions_arr = versions_arr[-self.capacity :]
             game_ids_arr = game_ids_arr[-self.capacity :]
+            masks_arr = masks_arr[-self.capacity :]
+            extras_arr = extras_arr[-self.capacity :]
         n = len(positions)
         is_eg = np.asarray(is_endgame_planes(planes_arr), dtype=np.bool_)
 
@@ -2644,6 +2717,8 @@ class ReplayBuffer:
             start = self.write_head % self.capacity
             end = start + n
             if end <= self.capacity:
+                self.masks[start:end] = masks_arr
+                self.extras[start:end] = extras_arr
                 self.planes[start:end] = planes_arr
                 self.visits[start:end] = visits_arr
                 self.outcomes[start:end] = outcomes_arr
@@ -2656,6 +2731,8 @@ class ReplayBuffer:
                 part1 = self.capacity - start
                 part2 = n - part1
 
+                self.masks[start : self.capacity] = masks_arr[:part1]
+                self.extras[start : self.capacity] = extras_arr[:part1]
                 self.planes[start : self.capacity] = planes_arr[:part1]
                 self.visits[start : self.capacity] = visits_arr[:part1]
                 self.outcomes[start : self.capacity] = outcomes_arr[:part1]
@@ -2664,6 +2741,8 @@ class ReplayBuffer:
                 self.game_ids[start : self.capacity] = game_ids_arr[:part1]
                 self._is_endgame[start : self.capacity] = is_eg[:part1]
 
+                self.masks[:part2] = masks_arr[part1:]
+                self.extras[:part2] = extras_arr[part1:]
                 self.planes[:part2] = planes_arr[part1:]
                 self.visits[:part2] = visits_arr[part1:]
                 self.outcomes[:part2] = outcomes_arr[part1:]
@@ -2700,6 +2779,103 @@ class ReplayBuffer:
         progress = min(1.0, max(0.0, step / float(self.taper_steps)))
         mix = self.initial_human_mix - progress * (self.initial_human_mix - self.final_human_mix)
         return float(mix)
+
+    def _mask_bytes(self) -> int:
+        """Packed bytes per legal-mask row."""
+        return (int(self.num_actions) + 7) // 8
+
+    def _open_sidecars(self, create_new: bool = False) -> None:
+        """Open (or create) the masks/extras sidecar shards.
+
+        In-memory buffers keep them as plain arrays: flushing replaces the shard
+        file, and on Windows a rename over a still-mapped file is refused, so an
+        mmap here would make ``flush_to_disk`` fail in exactly the mode that is
+        supposed to avoid touching the disk during a run.
+        """
+        mask_bytes = self._mask_bytes()
+        self.masks_path = self.buffer_dir / "masks.bin"
+        self.extras_path = self.buffer_dir / "extras.bin"
+        if getattr(self, "in_memory", False):
+            self.masks = np.zeros((self.capacity, mask_bytes), dtype=np.uint8)
+            self.extras = np.full((self.capacity, N_EXTRAS), np.nan, dtype=np.float32)
+            self.extras[:, EXTRAS_COLUMNS.index("plies_left")] = NO_PLIES_LEFT
+            return
+        self.masks, masks_created = self._open_sidecar(
+            self.masks_path, np.uint8, (self.capacity, mask_bytes), create_new
+        )
+        self.extras, extras_created = self._open_sidecar(
+            self.extras_path, np.float32, (self.capacity, N_EXTRAS), create_new
+        )
+        # Unknown plies-left is a sentinel, not a plausible target. Only a
+        # freshly created shard is seeded: seeding on load would wipe every
+        # reloaded record-v3 field.
+        if extras_created:
+            self.extras[:, EXTRAS_COLUMNS.index("plies_left")] = NO_PLIES_LEFT
+        self.masks.flush()
+        self.extras.flush()
+
+    @staticmethod
+    def _open_sidecar(path, dtype, shape, recreate: bool):
+        """Open a sidecar, reusing a same-size file instead of truncating it.
+
+        Windows refuses to truncate or rename a file that is still mapped, and a
+        second buffer may legitimately be opened over a live directory
+        (``create_new`` mints a new generation without deleting shards). The six
+        core shards already rely on "stale bytes past ``size`` are invisible",
+        so the sidecars follow the same rule: only a genuine size mismatch is
+        recreated, and that is logged.
+        """
+        nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        wrong_size = path.exists() and path.stat().st_size != nbytes
+        if wrong_size:
+            logger.warning(
+                "[BUFFER] %s does not match this buffer's capacity; recreating it "
+                "(masks/record-v3 fields for stale rows are dropped, loudly).",
+                path.name,
+            )
+        if wrong_size or not path.exists():
+            return np.memmap(path, dtype=dtype, mode="w+", shape=shape), True
+        return np.memmap(path, dtype=dtype, mode="r+", shape=shape), False
+
+    def _assemble_masks(self, positions) -> np.ndarray:
+        mask_bytes = self._mask_bytes()
+        out = np.zeros((len(positions), mask_bytes), dtype=np.uint8)
+        for idx, p in enumerate(positions):
+            packed = getattr(p, "legal_mask", None)
+            if packed is None:
+                continue
+            arr = np.asarray(packed, dtype=np.uint8).reshape(-1)
+            if arr.size != mask_bytes:
+                raise ReplayRecordValidationError(
+                    f"record {idx} legal_mask packs to {arr.size} bytes; expected {mask_bytes} "
+                    f"for num_actions={self.num_actions}"
+                )
+            out[idx] = arr
+        return out
+
+    def _assemble_extras(self, positions) -> np.ndarray:
+        out = np.full((len(positions), N_EXTRAS), np.nan, dtype=np.float32)
+        out[:, EXTRAS_COLUMNS.index("plies_left")] = NO_PLIES_LEFT
+        for idx, p in enumerate(positions):
+            for col, name in enumerate(EXTRAS_COLUMNS):
+                value = getattr(p, name, None)
+                if value is None:
+                    continue
+                out[idx, col] = np.float32(value)
+        return out
+
+    def _sidecar_rows(self, indices: np.ndarray):
+        """Return (bool mask, per-row exactness, extras) for ring indices."""
+        packed = np.array(self.masks[indices], dtype=np.uint8)
+        extras = np.array(self.extras[indices], dtype=np.float32)
+        if packed.size == 0:
+            return (
+                np.zeros((0, self.num_actions), dtype=np.bool_),
+                np.zeros((0,), dtype=np.bool_),
+                extras,
+            )
+        exact = packed.any(axis=1)
+        return unpack_legal_mask(packed, self.num_actions), exact, extras
 
     def _sample_ring_indices_locked(self, n: int) -> np.ndarray:
         """Uniform-with-replacement ring indices under the unified staleness contract.
@@ -3093,6 +3269,11 @@ class ReplayBuffer:
         # the dataset's masks.bin row so the masked policy loss never treats an
         # unplayed legal move as illegal.
         batch_masks: List[torch.Tensor] = []
+        # Adoption ADP-10/ADP-14: per-row mask exactness and record-v3 fields.
+        # Every mask chunk must have a matching exactness chunk, in the same
+        # order as its planes chunk, so the three lists stay lock-step.
+        batch_exact: List[torch.Tensor] = []
+        batch_extras: List[torch.Tensor] = []
 
         def _visits_mask(v: torch.Tensor) -> torch.Tensor:
             return v > 0
@@ -3112,6 +3293,23 @@ class ReplayBuffer:
                     batch_full_search.append(sp_batch["is_full_search"])
                     batch_game_ids.append(sp_batch["game_ids"])
                     batch_masks.append(_visits_mask(sp_batch["visits"]))
+                    # GPU-cache-only sampling has no ring index, so the exact
+                    # mask is unavailable and the visits mask is the fallback.
+                    batch_exact.append(
+                        torch.zeros(
+                            sp_batch["visits"].shape[0],
+                            dtype=torch.bool,
+                            device=sp_batch["visits"].device,
+                        )
+                    )
+                    batch_extras.append(
+                        torch.full(
+                            (sp_batch["visits"].shape[0], N_EXTRAS),
+                            float("nan"),
+                            dtype=torch.float32,
+                            device=sp_batch["visits"].device,
+                        )
+                    )
                     self.last_selfplay_source = "gpu_cache"
                     self.last_selfplay_rows = num_selfplay
                 else:
@@ -3127,6 +3325,23 @@ class ReplayBuffer:
                     batch_full_search.append(sp_batch["is_full_search"])
                     batch_game_ids.append(sp_batch["game_ids"])
                     batch_masks.append(_visits_mask(sp_batch["visits"]))
+                    # GPU-cache-only sampling has no ring index, so the exact
+                    # mask is unavailable and the visits mask is the fallback.
+                    batch_exact.append(
+                        torch.zeros(
+                            sp_batch["visits"].shape[0],
+                            dtype=torch.bool,
+                            device=sp_batch["visits"].device,
+                        )
+                    )
+                    batch_extras.append(
+                        torch.full(
+                            (sp_batch["visits"].shape[0], N_EXTRAS),
+                            float("nan"),
+                            dtype=torch.float32,
+                            device=sp_batch["visits"].device,
+                        )
+                    )
                 elif cache_rows > 0:
                     ring_rows += cache_rows
                     cache_rows = 0
@@ -3145,7 +3360,15 @@ class ReplayBuffer:
                     batch_outcomes.append(_to_dev(torch.from_numpy(sp_outcomes)))
                     batch_full_search.append(_to_dev(torch.from_numpy(sp_full)))
                     batch_game_ids.append(_to_dev(torch.from_numpy(sp_game_ids)))
-                    batch_masks.append(_to_dev(torch.from_numpy(sp_visits > 0)))
+                    sp_mask_np, sp_mask_exact, sp_extras = self._sidecar_rows(sp_indices)
+                    _exact = torch.from_numpy(sp_mask_exact)
+                    _exact_mask = torch.from_numpy(np.ascontiguousarray(sp_mask_np))
+                    _fallback = torch.from_numpy(sp_visits > 0)
+                    batch_masks.append(
+                        _to_dev(torch.where(_exact.unsqueeze(1), _exact_mask, _fallback))
+                    )
+                    batch_exact.append(_to_dev(_exact))
+                    batch_extras.append(_to_dev(torch.from_numpy(sp_extras)))
 
                 if ring_rows == 0 and cache_rows == 0:
                     self.last_selfplay_source = "gpu_cache"
@@ -3166,6 +3389,13 @@ class ReplayBuffer:
                         self.gpu_cache is not None
                         and self.gpu_cache.device == dev
                         and len(self.gpu_cache) > 0
+                    )
+                    # Read the sidecars for ALL sampled rows up front (under the
+                    # same lock as the planes): a fully cache-resident sample has
+                    # no ring slots, and the per-tier split below still needs the
+                    # sidecar columns aligned with ``sp_indices``.
+                    sp_mask_np_all, sp_exact_all, sp_extras_all = self._sidecar_rows(
+                        sp_indices
                     )
                     if can_use_cache:
                         steps_ago = (self.write_head - 1 - sp_indices) % self.capacity
@@ -3195,7 +3425,20 @@ class ReplayBuffer:
                     batch_outcomes.append(sp_cache_batch["outcomes"])
                     batch_full_search.append(sp_cache_batch["is_full_search"])
                     batch_game_ids.append(sp_cache_batch["game_ids"])
-                    batch_masks.append(_visits_mask(sp_cache_batch["visits"]))
+                    _cm = torch.from_numpy(np.asarray(cache_mask, dtype=np.bool_))
+                    _exact_all = torch.from_numpy(sp_exact_all)
+                    _mask_all = torch.from_numpy(np.ascontiguousarray(sp_mask_np_all))
+                    batch_masks.append(
+                        _to_dev(
+                            torch.where(
+                                _exact_all[_cm].unsqueeze(1),
+                                _mask_all[_cm],
+                                _visits_mask(sp_cache_batch["visits"]),
+                            )
+                        )
+                    )
+                    batch_exact.append(_to_dev(_exact_all[_cm].clone()))
+                    batch_extras.append(_to_dev(torch.from_numpy(sp_extras_all)[_cm]))
 
                 if ring_sp_indices.size > 0:
                     batch_planes.append(_to_dev(torch.from_numpy(ring_planes)))
@@ -3203,7 +3446,20 @@ class ReplayBuffer:
                     batch_outcomes.append(_to_dev(torch.from_numpy(ring_outcomes)))
                     batch_full_search.append(_to_dev(torch.from_numpy(ring_full)))
                     batch_game_ids.append(_to_dev(torch.from_numpy(ring_game_ids)))
-                    batch_masks.append(_to_dev(torch.from_numpy(ring_visits > 0)))
+                    _rm = torch.from_numpy(np.asarray(~cache_mask, dtype=np.bool_))
+                    _exact_ring = torch.from_numpy(sp_exact_all)
+                    _mask_ring = torch.from_numpy(np.ascontiguousarray(sp_mask_np_all))
+                    batch_masks.append(
+                        _to_dev(
+                            torch.where(
+                                _exact_ring[_rm].unsqueeze(1),
+                                _mask_ring[_rm],
+                                torch.from_numpy(ring_visits > 0),
+                            )
+                        )
+                    )
+                    batch_exact.append(_to_dev(_exact_ring[_rm]))
+                    batch_extras.append(_to_dev(torch.from_numpy(sp_extras_all)[_rm]))
 
                 cache_count = int(cache_indices.size)
                 if cache_count == num_selfplay:
@@ -3251,6 +3507,21 @@ class ReplayBuffer:
                     else _visits_mask(h_visits)
                 )
                 batch_masks.append(h_masks)
+                _h_exact = torch.full(
+                    (h_masks.shape[0],),
+                    bool(self._human_gpu_masks is not None),
+                    dtype=torch.bool,
+                    device=h_masks.device,
+                )
+                batch_exact.append(_h_exact)
+                batch_extras.append(
+                    torch.full(
+                        (h_masks.shape[0], N_EXTRAS),
+                        float("nan"),
+                        dtype=torch.float32,
+                        device=h_masks.device,
+                    )
+                )
             else:
                 if (
                     getattr(self, "_human_cache_size", 0) > 0
@@ -3300,10 +3571,13 @@ class ReplayBuffer:
 
                 if getattr(self, "_human_cache_masks", None) is not None:
                     h_masks_np = np.asarray(self._human_cache_masks[h_indices], dtype=np.bool_)
+                    _h_exact_flag = True
                 elif getattr(self, "_human_gpu_masks", None) is not None:
                     h_masks_np = self._human_gpu_masks[h_indices].cpu().numpy()
+                    _h_exact_flag = True
                 else:
                     h_masks_np = self._human_mask_rows(h_indices)
+                    _h_exact_flag = h_masks_np is not None
                     if h_masks_np is None:
                         h_masks_np = h_visits_np > 0
 
@@ -3321,6 +3595,14 @@ class ReplayBuffer:
                 )
                 batch_masks.append(
                     _to_dev2(torch.from_numpy(np.ascontiguousarray(h_masks_np, dtype=np.bool_)))
+                )
+                batch_exact.append(
+                    _to_dev2(
+                        torch.full((num_human,), bool(_h_exact_flag), dtype=torch.bool)
+                    )
+                )
+                batch_extras.append(
+                    _to_dev2(torch.full((num_human, N_EXTRAS), float("nan"), dtype=torch.float32))
                 )
 
         # 3. Sample from tactical pool
@@ -3351,6 +3633,17 @@ class ReplayBuffer:
                     torch.full((num_tactical,), NO_GAME_ID, dtype=torch.int64, device=dev)
                 )
                 batch_masks.append(_visits_mask(t_visits))
+                batch_exact.append(
+                    torch.zeros(t_visits.shape[0], dtype=torch.bool, device=t_visits.device)
+                )
+                batch_extras.append(
+                    torch.full(
+                        (t_visits.shape[0], N_EXTRAS),
+                        float("nan"),
+                        dtype=torch.float32,
+                        device=t_visits.device,
+                    )
+                )
             else:
                 if self._tactical_cache_planes is not None:
                     t_indices = torch.randint(
@@ -3396,6 +3689,12 @@ class ReplayBuffer:
                     )
                 )
                 batch_masks.append(_to_dev_t(torch.from_numpy(t_visits_np > 0)))
+                batch_exact.append(
+                    _to_dev_t(torch.zeros(num_tactical, dtype=torch.bool))
+                )
+                batch_extras.append(
+                    _to_dev_t(torch.full((num_tactical, N_EXTRAS), float("nan"), dtype=torch.float32))
+                )
 
         if not batch_planes:
             raise ValueError(
@@ -3426,6 +3725,12 @@ class ReplayBuffer:
         legal_mask = (
             torch.cat(batch_masks, dim=0) if len(batch_masks) > 1 else batch_masks[0]
         )
+        legal_mask_exact = (
+            torch.cat(batch_exact, dim=0) if len(batch_exact) > 1 else batch_exact[0]
+        )
+        record_extras = (
+            torch.cat(batch_extras, dim=0) if len(batch_extras) > 1 else batch_extras[0]
+        )
 
         if len(batch_planes) > 1:
             # Audit RL-40: shuffle over the ASSEMBLED batch length. Every
@@ -3439,6 +3744,8 @@ class ReplayBuffer:
             full_search = full_search[perm]
             game_ids = game_ids[perm]
             legal_mask = legal_mask[perm]
+            legal_mask_exact = legal_mask_exact[perm]
+            record_extras = record_extras[perm]
 
         batch = {
             "planes": planes,
@@ -3447,6 +3754,10 @@ class ReplayBuffer:
             "is_full_search": full_search,
             "game_ids": game_ids,
             "legal_mask": legal_mask,
+            "legal_mask_exact": legal_mask_exact,
+            "record_extras": record_extras,
+            "root_q": record_extras[:, EXTRAS_COLUMNS.index("root_q")],
+            "plies_left": record_extras[:, EXTRAS_COLUMNS.index("plies_left")],
         }
         if return_tactical_mix:
             return batch, actual_human_mix, actual_tactical_mix
@@ -3464,7 +3775,16 @@ class ReplayBuffer:
                 raise
             self._save_meta(force=True)
         finally:
-            for name in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
+            for name in (
+                "planes",
+                "visits",
+                "outcomes",
+                "full_search",
+                "versions",
+                "game_ids",
+                "masks",
+                "extras",
+            ):
                 arr = getattr(self, name, None)
                 if isinstance(arr, np.memmap):
                     try:

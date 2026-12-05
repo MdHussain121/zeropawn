@@ -196,7 +196,7 @@ MCTS::StateEvalInfo MCTS::extract_state_info(const Game& state) {
 
 std::unique_ptr<MCTS::Node> MCTS::create_node_from_info(
     const Game& state, StateEvalInfo&& info, bool is_root,
-    const std::vector<float>& full_policy, float eval_val) {
+    const std::vector<float>& full_policy, float eval_val, float moves_left) {
     auto node = std::make_unique<Node>();
     // Node identity includes draw-relevant history: a tree built for a
     // position must not validate against a transposition with a different
@@ -252,6 +252,7 @@ std::unique_ptr<MCTS::Node> MCTS::create_node_from_info(
     }
 
     node->eval_val = eval_val;
+    node->moves_left = moves_left;
     node->scored = true;
     return node;
 }
@@ -264,18 +265,23 @@ std::unique_ptr<MCTS::Node> MCTS::create_node(const Game& state, bool is_root, c
     }
 
     const uint64_t h = MCTS::cache_key(state);
+    const int n_actions = state.num_actions();
     if (const CachedEval* cached = cache_lookup(h)) {
-        return create_node_from_info(state, std::move(info), is_root, cached->policy, cached->value);
+        return create_node_from_info(state, std::move(info), is_root,
+                                     cached_policy_full(*cached, n_actions), cached->value,
+                                     cached->moves_left);
     }
 
     auto eval_res = evaluator(state);
-    float eval_val = eval_res.second;
-    cache_insert(h, std::move(eval_res.first), eval_val);
+    const float eval_val = eval_res.value;
+    const float eval_m = eval_res.moves_left;
+    cache_insert(h, std::move(eval_res.policy), eval_val, eval_m);
     const CachedEval* cached = cache_lookup(h);
-    return create_node_from_info(state, std::move(info), is_root, cached->policy, eval_val);
+    return create_node_from_info(state, std::move(info), is_root,
+                                 cached_policy_full(*cached, n_actions), eval_val, eval_m);
 }
 
-int MCTS::select_action(const Node& node, float parent_q) const {
+int MCTS::select_action(const Node& node, float parent_q, bool is_root) const {
     int k = static_cast<int>(node.legal_actions.size());
     if (k == 0) return -1;
 
@@ -285,6 +291,20 @@ int MCTS::select_action(const Node& node, float parent_q) const {
     }
     float sqrt_total = std::sqrt(1.0f + static_cast<float>(total_visits));
 
+    // Exploration constant: flat c_puct by default (historical behaviour), or
+    // lc0's log schedule when adaptive_cpuct is on. The root may use its own
+    // constant (lc0 CPuctAtRoot), which is the knob that matters most in
+    // practice: root exploration should not grow with the visit count.
+    float c = config_.c_puct;
+    if (config_.adaptive_cpuct) {
+        const float n_total = static_cast<float>(total_visits);
+        c += config_.cpuct_factor *
+             std::log((n_total + config_.cpuct_base) / config_.cpuct_base);
+    }
+    if (is_root && config_.root_own_cpuct) {
+        c = config_.cpuct_root;
+    }
+
     int best_idx = 0;
     float best_score = -1e9f;
 
@@ -293,11 +313,30 @@ int MCTS::select_action(const Node& node, float parent_q) const {
         float q;
         if (n > 0) {
             q = (node.total_values[i] - static_cast<float>(node.virtual_losses[i])) / static_cast<float>(n);
+        } else if (config_.fpu_strategy == 1) {
+            // absolute: a fixed first-play value, independent of the parent.
+            q = config_.fpu_value;
+        } else if (config_.fpu_strategy == 2) {
+            // relative: discount the parent value by a fraction of its magnitude.
+            q = parent_q - config_.fpu_value * std::fabs(parent_q);
         } else {
+            // reduction (historical default)
             q = parent_q - config_.fpu_reduction;
         }
 
-        float u = config_.c_puct * node.priors[i] * sqrt_total / (1.0f + static_cast<float>(n));
+        float u = c * node.priors[i] * sqrt_total / (1.0f + static_cast<float>(n));
+        // Adoption ADP-12: MLH term, opt-in via mlh_weight. Uses the CHILD's own
+        // predicted moves left, and decays with visits so it cannot override Q
+        // once a child has been explored.
+        if (config_.mlh_weight != 0.0f && node.children[i] != nullptr) {
+            const float m = node.children[i]->moves_left;
+            if (m >= 0.0f) {
+                // `m` is the model's moves-left SIGNAL, which is trained on
+                // log1p(plies left) (see moves_left_loss), so it is used as-is
+                // rather than logged a second time.
+                q += config_.mlh_weight * m / (1.0f + static_cast<float>(n));
+            }
+        }
         float score = q + u;
 
         if (score > best_score) {
@@ -307,6 +346,76 @@ int MCTS::select_action(const Node& node, float parent_q) const {
     }
 
     return best_idx;
+}
+
+void MCTS::filter_root_moves(const std::vector<int>& allowed) {
+    if (!root_ || allowed.empty()) return;
+    const size_t k = root_->legal_actions.size();
+    std::vector<int> keep;
+    keep.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+        for (int a : allowed) {
+            if (root_->legal_actions[i] == a) {
+                keep.push_back(static_cast<int>(i));
+                break;
+            }
+        }
+    }
+    if (keep.empty()) {
+        throw std::invalid_argument("root move filter excludes every legal root move");
+    }
+    if (keep.size() == k) return;
+
+    std::vector<int> new_legal;
+    new_legal.reserve(keep.size());
+    for (int i : keep) new_legal.push_back(root_->legal_actions[static_cast<size_t>(i)]);
+
+    std::vector<float> new_priors;
+    new_priors.reserve(keep.size());
+    for (int i : keep) new_priors.push_back(root_->priors[static_cast<size_t>(i)]);
+
+    std::vector<int> new_visits;
+    new_visits.reserve(keep.size());
+    for (int i : keep) new_visits.push_back(root_->visit_counts[static_cast<size_t>(i)]);
+
+    std::vector<float> new_values;
+    new_values.reserve(keep.size());
+    for (int i : keep) new_values.push_back(root_->total_values[static_cast<size_t>(i)]);
+
+    std::vector<int> new_vl;
+    new_vl.reserve(keep.size());
+    for (int i : keep) new_vl.push_back(root_->virtual_losses[static_cast<size_t>(i)]);
+
+    std::vector<std::unique_ptr<Node>> new_children;
+    if (root_->children.size() == k) {
+        new_children.reserve(keep.size());
+        for (int i : keep) {
+            new_children.push_back(std::move(root_->children[static_cast<size_t>(i)]));
+        }
+    }
+
+    root_->legal_actions = std::move(new_legal);
+    root_->priors = std::move(new_priors);
+    root_->visit_counts = std::move(new_visits);
+    root_->total_values = std::move(new_values);
+    root_->virtual_losses = std::move(new_vl);
+    root_->children = std::move(new_children);
+    // Drop any stale virtual losses removed by the filter, then guarantee
+    // index alignment: a child vector that was empty (unexpanded root) is
+    // resized to the restricted action count so every index stays valid.
+    root_->children.resize(root_->legal_actions.size());
+    std::fill(root_->virtual_losses.begin(), root_->virtual_losses.end(), 0);
+
+    // The removed prior mass must not leak: the surviving priors are
+    // renormalised over the restricted set so the search sees a distribution.
+    float sum = 0.0f;
+    for (float p : root_->priors) sum += p;
+    if (sum > 1e-8f) {
+        for (float& p : root_->priors) p /= sum;
+    } else if (!root_->priors.empty()) {
+        const float uniform = 1.0f / static_cast<float>(root_->priors.size());
+        for (float& p : root_->priors) p = uniform;
+    }
 }
 
 int MCTS::find_action_index(const Node& node, int action) {
@@ -392,7 +501,10 @@ bool MCTS::advance_root(int action, const Game& new_state) {
     return promote_and_reroot(root_->children[idx], new_state);
 }
 
-SearchResult MCTS::search(const Game& root_state, int num_simulations, const Evaluator& evaluator, const BatchEvaluator& batch_evaluator, const AbortFn& abort_fn) {
+SearchResult MCTS::search(const Game& root_state, int num_simulations,
+                          const Evaluator& evaluator, const BatchEvaluator& batch_evaluator,
+                          const AbortFn& abort_fn, const std::vector<int>& root_moves,
+                          int max_tree_depth) {
     if (is_searching_) {
         throw std::runtime_error("MCTS re-entrancy not allowed");
     }
@@ -408,6 +520,12 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
     result.batch_size = config_.batch_size;
 
     int retained_visits = 0;
+    max_depth_reached_ = 0;
+    if (!root_moves.empty() && root_ != nullptr) {
+        // A restricted root set is per-search and may not match the retained
+        // tree's child set; discard the tree instead of filtering it.
+        reset_root();
+    }
     if (config_.reuse_tree && root_ != nullptr) {
         // Validate that retained root_ matches root_state
         if (root_->state_hash != MCTS::cache_key(root_state) ||
@@ -426,6 +544,10 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
 
     if (!root_) {
         root_ = create_node(root_state, true, evaluator);
+    }
+
+    if (!root_moves.empty()) {
+        filter_root_moves(root_moves);
     }
 
     int num_legal = static_cast<int>(root_->legal_actions.size());
@@ -496,10 +618,20 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
 
                 // Selection
                 while (!curr_node->is_terminal && curr_node->legal_actions.size() > 0) {
-                    int action_idx = select_action(*curr_node, parent_q);
+                    // `go depth N`: stop descending at the cap. The node reached
+                    // so far becomes the leaf, so the cap bounds tree growth
+                    // rather than silently redirecting visits elsewhere.
+                    if (max_tree_depth > 0 &&
+                        static_cast<int>(search_path.size()) >= max_tree_depth) {
+                        break;
+                    }
+                    int action_idx = select_action(*curr_node, parent_q, curr_node == root_.get());
                     if (action_idx < 0) break;
 
                     search_path.push_back({curr_node, action_idx});
+                    if (static_cast<int>(search_path.size()) > max_depth_reached_) {
+                        max_depth_reached_ = static_cast<int>(search_path.size());
+                    }
                     curr_node->virtual_losses[action_idx] += config_.virtual_loss;
 
                     // Parent Q for next level (inverted for opponent perspective)
@@ -550,7 +682,7 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
         BatchEvaluator effective_batch_eval = batch_evaluator;
         if (!effective_batch_eval) {
             effective_batch_eval = [&evaluator](const std::vector<const Game*>& states) {
-                std::vector<std::pair<std::vector<float>, float>> out;
+                std::vector<EvalOut> out;
                 out.reserve(states.size());
                 for (const auto* s : states) {
                     out.push_back(evaluator(*s));
@@ -567,6 +699,8 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
             int action_idx = -1;
             bool needs_eval = false;
             float leaf_val = 0.0f;
+            // Adoption ADP-12: moves left for this candidate's leaf (<0 unknown).
+            float leaf_m = -1.0f;
             // Policy/value captured at gather time. A cache hit must be held
             // until the child is constructed: later insertions in this batch may
             // evict the entry, and re-looking it up then silently fell back to
@@ -659,7 +793,11 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                         if (!curr_node->scored && curr_node != root_.get()) {
                             ++unscored_descents_;
                         }
-                        int action_idx = select_action(*curr_node, parent_q);
+                        if (max_tree_depth > 0 &&
+                            static_cast<int>(cand.search_path.size()) >= max_tree_depth) {
+                            break;
+                        }
+                        int action_idx = select_action(*curr_node, parent_q, curr_node == root_.get());
                         if (action_idx < 0) break;
 
                         cand.search_path.push_back({curr_node, action_idx});
@@ -702,7 +840,9 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                                 if (const CachedEval* cached = cache_lookup(h)) {
                                     cand.needs_eval = false;
                                     cand.leaf_val = cached->value;
-                                    cand.cached_policy = cached->policy;
+                                    cand.leaf_m = cached->moves_left;
+                                    cand.cached_policy = cached_policy_full(
+                                        *cached, cand.sim_state->num_actions());
                                     ++gather_cache_hits_;
                                 } else {
                                     cand.needs_eval = true;
@@ -771,13 +911,15 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                         size_t cand_idx = eval_indices[k];
                         Candidate& cand = candidates[cand_idx];
                         auto& eval_res = batch_results[k];
-                        cand.leaf_val = eval_res.second;
+                        cand.leaf_val = eval_res.value;
+                        cand.leaf_m = eval_res.moves_left;
 
                         const uint64_t h = MCTS::cache_key(*cand.sim_state);
                         cand.parent_node->children[cand.action_idx] = create_node_from_info(
-                            *cand.sim_state, std::move(cand.leaf_info), false, eval_res.first, cand.leaf_val
+                            *cand.sim_state, std::move(cand.leaf_info), false, eval_res.policy,
+                            cand.leaf_val, cand.leaf_m
                         );
-                        cache_insert(h, std::move(eval_res.first), cand.leaf_val);
+                        cache_insert(h, std::move(eval_res.policy), cand.leaf_val, cand.leaf_m);
                     }
                 }
 
@@ -796,7 +938,7 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations, const Eva
                             }
                             cand.parent_node->children[cand.action_idx] = create_node_from_info(
                                 *cand.sim_state, std::move(cand.leaf_info), false,
-                                cand.cached_policy, cand.leaf_val
+                                cand.cached_policy, cand.leaf_val, cand.leaf_m
                             );
                         }
                     }
@@ -922,14 +1064,60 @@ void MCTS::backup_path(const std::vector<std::pair<Node*, int>>& path, float lea
     }
 }
 
-void MCTS::cache_insert(uint64_t h, std::vector<float> policy, float value) {
+std::vector<float> MCTS::cached_policy_full(const CachedEval& cached, int num_actions) const {
+    if (!cached.sparse) {
+        return cached.policy;
+    }
+    std::vector<float> full(static_cast<size_t>(num_actions > 0 ? num_actions : 0), 0.0f);
+    for (size_t i = 0; i < cached.top_idx.size(); ++i) {
+        const int a = cached.top_idx[i];
+        if (a >= 0 && a < num_actions) {
+            full[static_cast<size_t>(a)] = cached.top_prob[i];
+        }
+    }
+    return full;
+}
+
+size_t MCTS::cache_policy_floats() const {
+    size_t total = 0;
+    for (const auto& entry : nn_cache_) {
+        total += entry.second.sparse
+                     ? (entry.second.top_prob.size() + entry.second.top_idx.size())
+                     : entry.second.policy.size();
+    }
+    return total;
+}
+
+void MCTS::cache_insert(uint64_t h, std::vector<float> policy, float value, float moves_left) {
+    CachedEval entry;
+    entry.value = value;
+    entry.moves_left = moves_left;
+    const int topk = config_.nn_cache_topk;
+    if (topk > 0 && static_cast<int>(policy.size()) > topk) {
+        // Keep only the K highest-probability moves: the search only ever reads
+        // the policy of legal children, and K is chosen >= the branching factor.
+        entry.sparse = true;
+        std::vector<int> idx(policy.size());
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(),
+                          [&policy](int a, int b) { return policy[a] > policy[b]; });
+        entry.top_idx.reserve(static_cast<size_t>(topk));
+        entry.top_prob.reserve(static_cast<size_t>(topk));
+        for (int i = 0; i < topk; ++i) {
+            entry.top_idx.push_back(static_cast<int32_t>(idx[i]));
+            entry.top_prob.push_back(policy[idx[i]]);
+        }
+    } else {
+        entry.policy = std::move(policy);
+    }
+
     auto it = nn_cache_.find(h);
     if (it != nn_cache_.end()) {
         // Refreshing an existing key must not leave a stale duplicate in the LRU list.
-        it->second.policy = std::move(policy);
-        it->second.value = value;
-        nn_cache_lru_.splice(nn_cache_lru_.begin(), nn_cache_lru_, it->second.lru_it);
-        it->second.lru_it = nn_cache_lru_.begin();
+        const auto lru_it = it->second.lru_it;
+        it->second = std::move(entry);
+        it->second.lru_it = lru_it;
+        nn_cache_lru_.splice(nn_cache_lru_.begin(), nn_cache_lru_, lru_it);
         return;
     }
     const size_t cap = (config_.nn_cache_cap > 0) ? config_.nn_cache_cap : NN_CACHE_CAP;
@@ -937,7 +1125,8 @@ void MCTS::cache_insert(uint64_t h, std::vector<float> policy, float value) {
         cache_evict_lru();
     }
     nn_cache_lru_.push_front(h);
-    nn_cache_.emplace(h, CachedEval{std::move(policy), value, nn_cache_lru_.begin()});
+    entry.lru_it = nn_cache_lru_.begin();
+    nn_cache_.emplace(h, std::move(entry));
 }
 
 void MCTS::debug_evict_all_cached_evals() {
@@ -987,7 +1176,10 @@ SearchResult MCTS::aggregate(const Node& root, int num_legal, int num_actions) c
     int total_visits = 0;
     int max_visits = -1;
     int best_act = -1;
+    int second_visits = -1;
+    int second_act = -1;
     float sum_q = 0.0f;
+    result.action_values.assign(num_actions, 0.0f);
 
     for (int i = 0; i < num_legal; ++i) {
         int act = root.legal_actions[i];
@@ -995,10 +1187,18 @@ SearchResult MCTS::aggregate(const Node& root, int num_legal, int num_actions) c
         total_visits += n;
         if (act >= 0 && act < num_actions) {
             result.action_visits[act] = static_cast<float>(n);
+            if (n > 0) {
+                result.action_values[act] = root.total_values[i] / static_cast<float>(n);
+            }
         }
         if (n > max_visits) {
+            second_visits = max_visits;
+            second_act = best_act;
             max_visits = n;
             best_act = act;
+        } else if (n > second_visits) {
+            second_visits = n;
+            second_act = act;
         }
         if (n > 0) {
             sum_q += root.total_values[i];
@@ -1010,7 +1210,9 @@ SearchResult MCTS::aggregate(const Node& root, int num_legal, int num_actions) c
     // max-scan above elects legal_actions[0] with an all-zero distribution —
     // a misleading non-crash result. Report the "no action" sentinel instead.
     result.best_action = (total_visits > 0) ? best_act : -1;
+    result.second_best_action = (total_visits > 0 && second_visits > 0) ? second_act : -1;
     result.root_value = (total_visits > 0) ? (sum_q / static_cast<float>(total_visits)) : 0.0f;
+    result.max_depth_reached = max_depth_reached_;
 
     if (total_visits > 0) {
         for (auto& v : result.action_visits) {
@@ -1040,9 +1242,11 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
     }
 
     if (root_cached != nullptr) {
-        set_priors(*root, root_cached->policy.data(),
-                   static_cast<int>(root_cached->policy.size()), num_actions, true);
+        const std::vector<float> root_policy = cached_policy_full(*root_cached, num_actions);
+        set_priors(*root, root_policy.data(), static_cast<int>(root_policy.size()), num_actions,
+                   true);
         root->eval_val = root_cached->value;
+        root->moves_left = root_cached->moves_left;
     } else {
         std::vector<float> root_planes(static_cast<size_t>(state_size));
         root_state.encode_state(root_planes.data());
@@ -1110,7 +1314,7 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
                     break;
                 }
 
-                int action_idx = select_action(*curr_node, parent_q);
+                int action_idx = select_action(*curr_node, parent_q, curr_node == root_.get());
                 if (action_idx < 0) {
                     for (auto& step : search_path) {
                         step.first->virtual_losses[step.second] -= config_.virtual_loss;
@@ -1150,8 +1354,10 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
 
             const uint64_t h = MCTS::cache_key(*sim_state);
             if (const CachedEval* cached = cache_lookup(h)) {
-                set_priors(*curr_node, cached->policy.data(),
-                           static_cast<int>(cached->policy.size()), num_actions, false);
+                const std::vector<float> cached_policy = cached_policy_full(*cached, num_actions);
+                set_priors(*curr_node, cached_policy.data(),
+                           static_cast<int>(cached_policy.size()), num_actions, false);
+                curr_node->moves_left = cached->moves_left;
                 backup_path(search_path, cached->value);
                 sims_done++;
                 continue;
