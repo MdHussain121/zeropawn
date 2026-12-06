@@ -579,10 +579,13 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--mlh-weight",
         type=float,
-        default=0.0,
+        default=None,
         help=(
-            "Weight of the moves-left term in selection (ADP-12; default: 0.0 = off). "
-            "Requires a checkpoint with the aux moves-left head."
+            "Moves-left weight, meaning depends on the mode (shared dest). RL mode "
+            "(ADP-12): weight of the moves-left term in PUCT selection, default 0.0 "
+            "= off; requires a checkpoint with the aux moves-left head. Supervised "
+            "mode (ADP-13): weight of the moves-left auxiliary LOSS, default = module "
+            "default 1.0 (0 disables)."
         ),
     )
     parser.add_argument(
@@ -1255,6 +1258,8 @@ def run_supervised_training(args: argparse.Namespace) -> int:
 
     # 9. Effective parameters (ASCII table replaces the Rich summary panel)
     seed = getattr(args, "seed", None)
+    mlh_weight_input = getattr(args, "mlh_weight", None)
+    mlh_max_effect_input = getattr(args, "mlh_max_effect", None)
     tactics_ratio = getattr(args, "tactics_ratio", None)
     if tactics_ratio is None:
         tactics_ratio = getattr(args, "source_ratio", None)
@@ -1330,6 +1335,23 @@ def run_supervised_training(args: argparse.Namespace) -> int:
                     "tactics_dir",
                     str(tactics_dir) if tactics_dir else "none",
                     "user" if tactics_dir_input else "default",
+                ),
+                # Audit S04-F01: surface the MLH aux-loss weight so the operator
+                # can see whether the ADP-13 term is enabled for this run (it
+                # used to be invisible — and silently 0.0 on `train --supervised`).
+                (
+                    "mlh_weight",
+                    str(mlh_weight_input)
+                    if mlh_weight_input is not None
+                    else "module default 1.0 (ADP-13 aux loss)",
+                    "user" if mlh_weight_input is not None else "default",
+                ),
+                (
+                    "mlh_max_effect",
+                    str(mlh_max_effect_input)
+                    if mlh_max_effect_input is not None
+                    else "module default 0.0345",
+                    "user" if mlh_max_effect_input is not None else "default",
                 ),
                 ("seed", seed, "user" if seed is not None else "default"),
             ]
@@ -1485,11 +1507,27 @@ def run_train_connect4(args: argparse.Namespace) -> int:
         return 1
 
 
+def _resolve_rl_mlh_weight(args: argparse.Namespace) -> float:
+    """Resolve the RL selection weight from the shared ``--mlh-weight`` dest.
+
+    Audit S04-F01: the main ``train`` parser's ``--mlh-weight`` shares one dest
+    between the RL PUCT-selection weight (ADP-12) and the supervised MLH
+    auxiliary-loss weight (ADP-13). The parser default is ``None`` ("module
+    default") so ``train --mode supervised`` no longer silently disables the
+    aux loss with the RL 0.0 off-default; the RL path resolves its own
+    historical 0.0 default here.
+    """
+    raw = getattr(args, "mlh_weight", None)
+    return 0.0 if raw is None else float(raw)
+
+
 def run_training(args: argparse.Namespace) -> int:
     if getattr(args, "train_subcommand", None) == "connect4":
         return run_train_connect4(args)
     if getattr(args, "supervised", False) or getattr(args, "mode", "rl") == "supervised":
         return run_supervised_training(args)
+
+    rl_mlh_weight = _resolve_rl_mlh_weight(args)
 
     from scripts.run_phase4_rl import Phase4Orchestrator, SafetyTriggerException
 
@@ -1823,7 +1861,7 @@ def run_training(args: argparse.Namespace) -> int:
                 max_reuse_ratio=getattr(args, "max_reuse_ratio", 16),
                 full_search_sims=getattr(args, "full_sims", 800),
                 fast_search_sims=getattr(args, "fast_sims", 150),
-                mlh_weight=getattr(args, "mlh_weight", 0.0),
+                mlh_weight=rl_mlh_weight,
                 reset_buffer=getattr(args, "reset_buffer", False),
                 max_wait_ms=max_wait_ms,
                 watchdog_rss_gb=watchdog_rss_gb,
@@ -1891,7 +1929,7 @@ def run_training(args: argparse.Namespace) -> int:
                 max_reuse_ratio=getattr(args, "max_reuse_ratio", 16),
                 full_search_sims=getattr(args, "full_sims", 800),
                 fast_search_sims=getattr(args, "fast_sims", 150),
-                mlh_weight=getattr(args, "mlh_weight", 0.0),
+                mlh_weight=rl_mlh_weight,
                 reset_buffer=getattr(args, "reset_buffer", False),
                 max_wait_ms=max_wait_ms,
                 watchdog_rss_gb=watchdog_rss_gb,

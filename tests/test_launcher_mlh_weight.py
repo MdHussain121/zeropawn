@@ -45,9 +45,17 @@ def _train_parser() -> argparse.ArgumentParser:
 
 
 def test_cli_exposes_mlh_weight_with_an_off_default():
+    """Audit S04-F01: the shared --mlh-weight dest defaults to None ("module
+    default") so `train --mode supervised` no longer inherits the RL 0.0
+    off-default; the RL path resolves 0.0 itself at dispatch time."""
+    from python.cli.commands_train import _resolve_rl_mlh_weight
+
     parser = _train_parser()
-    assert parser.parse_args(["train"]).mlh_weight == 0.0
+    assert parser.parse_args(["train"]).mlh_weight is None
     assert parser.parse_args(["train", "--mlh-weight", "0.4"]).mlh_weight == 0.4
+    # The RL default is resolved at the dispatch boundary, unchanged.
+    assert _resolve_rl_mlh_weight(parser.parse_args(["train"])) == 0.0
+    assert _resolve_rl_mlh_weight(parser.parse_args(["train", "--mlh-weight", "0.4"])) == 0.4
 
 
 def test_launcher_value_reaches_each_game_config(inference_client):
