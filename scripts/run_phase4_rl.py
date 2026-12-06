@@ -547,6 +547,11 @@ class Phase4Orchestrator:
         p_cand = [
             Path(puzzle_csv_path) if puzzle_csv_path else None,
             # Contamination-free eval set (see scripts/check_puzzle_overlap.py).
+            # S16-F15: the fallback chain used to end in tactics_train_300k.csv
+            # — a TRAINING tactics file — so --allow-uncertified-eval could
+            # silently evaluate on training data. No training CSVs here: when
+            # no candidate exists the requested path is kept and fails loudly
+            # at the certification gate / puzzle load instead.
             Path("data/puzzles/eval_certified_1200_1800.csv"),
             _repo_root / "data/puzzles/eval_certified_1200_1800.csv",
             Path("data/puzzles/lichess_puzzles_1000_1200_1600.csv"),
@@ -555,8 +560,6 @@ class Phase4Orchestrator:
             _repo_root / "data/puzzles/lichess_puzzles_5000_1800_2800.csv",
             Path("data/puzzles/lichess_puzzles_50000_1200_3000.csv"),
             _repo_root / "data/puzzles/lichess_puzzles_50000_1200_3000.csv",
-            Path("data/puzzles/tactics_train_300k.csv"),
-            _repo_root / "data/puzzles/tactics_train_300k.csv",
         ]
         resolved_puzzle_path = None
         for cand in p_cand:
@@ -3843,7 +3846,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--eval-sims",
         type=int,
         default=None,
-        help="MCTS simulations per move during match evaluation (default: 400)",
+        help=(
+            "MCTS simulations per move during match evaluation (default: unset, which "
+            "resolves to 400 in normal runs and 10 in --test-verify)"
+        ),
+    )
+    # S16-F15: these four path knobs are orchestrator ctor parameters with
+    # sensible defaults, but the standalone CLI could not redirect any of them.
+    parser.add_argument(
+        "--human-data-dir",
+        type=str,
+        default=None,
+        help=(
+            "Directory of the human replay dataset (default: unset, which uses "
+            "data/dataset_training/train when present, else data/dataset_scaled/train)"
+        ),
+    )
+    parser.add_argument(
+        "--puzzle-csv-path",
+        type=str,
+        default="data/puzzles/eval_certified_1200_1800.csv",
+        help=(
+            "Evaluation puzzle CSV (default: data/puzzles/eval_certified_1200_1800.csv; "
+            "must pass the certification gate unless --allow-uncertified-eval is given)"
+        ),
+    )
+    parser.add_argument(
+        "--openings-path",
+        type=str,
+        default="data/openings/eval_openings_50.epd",
+        help="Openings file for eval/promotion matches (default: data/openings/eval_openings_50.epd)",
     )
     parser.add_argument(
         "--promotion-min-games",
@@ -3883,6 +3915,20 @@ def build_parser() -> argparse.ArgumentParser:
         "(equivalent to --allow-uncertified-eval for the startup gate).",
     )
     return parser
+
+
+def _default_human_data_dir() -> str:
+    """The orchestrator ctor's smart human-data default (S16-F15).
+
+    The ctor only applies its signature default when the argument is OMITTED;
+    passing ``None`` explicitly would silently disable the human mix. main()
+    therefore reproduces the default here when ``--human-data-dir`` is unset.
+    """
+    return (
+        "data/dataset_training/train"
+        if Path("data/dataset_training/train").is_dir()
+        else "data/dataset_scaled/train"
+    )
 
 
 def main() -> None:
@@ -3926,6 +3972,9 @@ def main() -> None:
             watchdog_free_ram_gb=args.watchdog_free_ram_gb,
             max_wait_ms=args.max_wait_ms,
             stockfish_path=args.stockfish_path,
+            human_data_dir=args.human_data_dir or _default_human_data_dir(),
+            puzzle_csv_path=args.puzzle_csv_path,
+            openings_path=args.openings_path,
             stockfish_nodes=args.stockfish_nodes,
             stockfish_elo=None if args.stockfish_full_strength else args.stockfish_elo,
             promotion_sprt_max_games=args.promotion_sprt_max_games,
@@ -3986,6 +4035,9 @@ def main() -> None:
             watchdog_free_ram_gb=args.watchdog_free_ram_gb,
             max_wait_ms=args.max_wait_ms,
             stockfish_path=args.stockfish_path,
+            human_data_dir=args.human_data_dir or _default_human_data_dir(),
+            puzzle_csv_path=args.puzzle_csv_path,
+            openings_path=args.openings_path,
             stockfish_nodes=args.stockfish_nodes,
             stockfish_elo=None if args.stockfish_full_strength else args.stockfish_elo,
             promotion_sprt_max_games=args.promotion_sprt_max_games,
