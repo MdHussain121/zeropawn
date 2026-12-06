@@ -116,9 +116,9 @@ def benchmark_single_config(
         disable_resign_prob=0.10,
         position_sink=sink,
     )
-    # Set aggregator batch size to match server max_batch_size
-    worker.aggregator.max_batch_size = batch_size
-    worker.aggregator.max_wait_sec = timeout_ms / 1000.0
+    # Set aggregator batch size to match server max_batch_size.
+    # S17-F07: public batching knobs instead of mutating private config attrs.
+    worker.aggregator.set_batching_limits(max_batch_size=batch_size, max_wait_ms=timeout_ms)
 
     print("Starting worker threads...", flush=True)
     worker.start()

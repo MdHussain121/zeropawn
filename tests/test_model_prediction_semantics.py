@@ -232,21 +232,22 @@ def test_worker_aggregator_chain_applies_exactly_one_softmax():
 
     from python.constants import PLANES_SHAPE
 
-    agg = WorkerBatchAggregator(client=_StubClient())
-    results = []
-    batch = []
-    for _ in range(2):
-        ev = threading.Event()
-        slot = [None, None]
-        batch.append((np.zeros(PLANES_SHAPE, np.float32), slot, ev))
-        results.append((ev, slot))
-    agg._flush_batch(batch)
+    # S17-F07: go through the PUBLIC synthetic-submit path instead of poking
+    # the private _flush_batch/pending contract (whose tuple arity changed
+    # under the old 3-tuple/2-slot usage — the pre-remediation IndexError).
+    # max_batch_size=2 makes the second submission cross the capacity
+    # threshold, so the flush runs inline on the submitting thread — no
+    # dispatcher thread needed.
+    agg = WorkerBatchAggregator(client=_StubClient(), max_batch_size=2)
+    planes = np.zeros(PLANES_SHAPE, np.float32)
+    handles = [agg.submit_synthetic(planes) for _ in range(2)]
+    for handle in handles:
+        assert handle.event.is_set()
 
     expected_p = _softmax_np(p_logits)
     expected_w = _softmax_np(w_logits)
-    for i, (ev, slot) in enumerate(results):
-        assert ev.is_set()
-        policy, value = slot
+    for i, handle in enumerate(handles):
+        policy, value = handle.result()
         assert np.allclose(policy, expected_p[i], atol=1e-6)
         assert value == pytest.approx(float(expected_w[i, 0] - expected_w[i, 2]), abs=1e-6)
     # Test power: a (wrong) second softmax would be measurably different.

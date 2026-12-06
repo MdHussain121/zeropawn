@@ -57,6 +57,45 @@ class InferenceError(RuntimeError):
     """
 
 
+class PendingEvaluation:
+    """Public handle for one in-flight batched evaluation (audit S17-F07).
+
+    Returned by :meth:`WorkerBatchAggregator.submit_synthetic` so measurement
+    tools can issue bursts of requests without touching the aggregator's
+    private ``pending`` list — the pending tuple arity changed under the old
+    pending-poking bench stub (S17-F01) and every leftover-pending flush then
+    died on IndexError. This handle is the supported contract.
+    """
+
+    __slots__ = ("res_box", "event")
+
+    def __init__(self) -> None:
+        # Contract mirror of evaluate_game_state's pending result box:
+        # [policy, scalar_val, error, moves_left].
+        self.res_box: List[Any] = [None, None, None, None]
+        self.event = threading.Event()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        """Block until the evaluation is delivered; False on timeout."""
+        return self.event.wait(timeout)
+
+    def result(self) -> Tuple[np.ndarray, float]:
+        """(policy, scalar value) once delivered.
+
+        Raises TimeoutError when called before delivery and InferenceError
+        when the flush failed (fail closed — a failed evaluation is never
+        reported as a neutral one).
+        """
+        if not self.event.is_set():
+            raise TimeoutError("Synthetic evaluation has not completed")
+        res0, err = self.res_box[0], self.res_box[2]
+        if isinstance(res0, BaseException):
+            raise res0
+        if err is not None:
+            raise InferenceError(f"Leaf evaluation failed: {err}") from err
+        return res0, self.res_box[1]
+
+
 def resolve_opening_book_path(book_path: Optional[Union[str, Path]] = None) -> str:
     """Find the best available opening book file across CWD and REPO_ROOT."""
     if book_path:
@@ -242,32 +281,7 @@ class WorkerBatchAggregator:
         res_box: List[Any] = [None, None, None, None]  # [policy, scalar_val, error, moves_left]
         evt = threading.Event()
 
-        need_flush = False
-        batch_to_dispatch = None
-        arr_time = time.perf_counter()
-        with self.lock:
-            if not self.pending:
-                self.first_arrival_time = arr_time
-            self.pending.append((state, res_box, evt, arr_time))
-            need_flush = len(self.pending) >= self.max_batch_size
-            if need_flush:
-                if self.pipelined:
-                    batch_to_dispatch = self.pending[: self.max_batch_size]
-                    self.pending = self.pending[self.max_batch_size :]
-                if not self.pending:
-                    self.first_arrival_time = None
-                else:
-                    self.first_arrival_time = self.pending[0][3]
-            elif len(self.pending) == 1:
-                # Notify dispatcher so it can compute remaining wait time
-                self.cond.notify()
-        if need_flush:
-            with self._window_lock:
-                self.flush_capacity_count += 1
-            if self.pipelined and batch_to_dispatch is not None:
-                self.gpu_queue.put(batch_to_dispatch)
-            else:
-                self._flush_locked()
+        self._enqueue_eval(state, res_box, evt)
 
         t_before_wait = time.perf_counter()
         if not evt.wait(timeout=60):
@@ -296,6 +310,118 @@ class WorkerBatchAggregator:
         if self.mlh_enabled:
             return res0, res1, float(res_box[3])
         return res0, res1
+
+    def _enqueue_eval(
+        self, state: np.ndarray, res_box: List[Any], evt: threading.Event
+    ) -> None:
+        """Enqueue one already-encoded state under the pending contract.
+
+        Shared core of :meth:`evaluate_game_state` and :meth:`submit_synthetic`:
+        pending tuples are ``(state, res_box[4 slots], event, arrival_time)``
+        and a batch that reaches ``max_batch_size`` is flushed inline by the
+        enqueuing thread (capacity flush).
+        """
+        need_flush = False
+        batch_to_dispatch = None
+        arr_time = time.perf_counter()
+        with self.lock:
+            if not self.pending:
+                self.first_arrival_time = arr_time
+            self.pending.append((state, res_box, evt, arr_time))
+            need_flush = len(self.pending) >= self.max_batch_size
+            if need_flush:
+                if self.pipelined:
+                    batch_to_dispatch = self.pending[: self.max_batch_size]
+                    self.pending = self.pending[self.max_batch_size :]
+                if not self.pending:
+                    self.first_arrival_time = None
+                else:
+                    self.first_arrival_time = self.pending[0][3]
+            elif len(self.pending) == 1:
+                # Notify dispatcher so it can compute remaining wait time
+                self.cond.notify()
+        if need_flush:
+            with self._window_lock:
+                self.flush_capacity_count += 1
+            if self.pipelined and batch_to_dispatch is not None:
+                self.gpu_queue.put(batch_to_dispatch)
+            else:
+                self._flush_locked()
+
+    def submit_synthetic(self, state: np.ndarray) -> PendingEvaluation:
+        """Public synthetic-submit path for measurement/bench tools (S17-F01/F07).
+
+        Enqueues one ALREADY-ENCODED state with the production pending
+        contract and returns a :class:`PendingEvaluation` handle. Bench
+        scripts must use this instead of appending to ``pending`` directly:
+        the private tuple arity changed under the old stub (3-tuple ->
+        ``(state, box[4], evt, arrival_time)``) and every flush that left
+        items pending then died on ``IndexError``.
+        """
+        state = np.ascontiguousarray(state, dtype=np.float32)
+        handle = PendingEvaluation()
+        self._enqueue_eval(state, handle.res_box, handle.event)
+        return handle
+
+    def reset_window_counters(self) -> None:
+        """Zero every telemetry counter (public S17-F07 accessor).
+
+        Replaces the bench layer's inline eight-attribute resets (and the
+        ``get_window_queue_wait_ms()`` call that was used purely for its
+        resetting side effect): warm-up phases must not skew counted metrics.
+        """
+        with self._window_lock:
+            self._window_wait_time_sec = 0.0
+            self._window_wait_count = 0
+            self.flush_timeout_count = 0
+            self.flush_capacity_count = 0
+            self.inference_failure_count = 0
+            self.failed_flushes = 0
+            self.failed_eval_requests = 0
+            self.total_gil_eval_sec = 0.0
+            self.total_gil_wait_sec = 0.0
+            self.total_gil_dispatch_sec = 0.0
+            self.total_eval_calls = 0
+
+    def snapshot_counters(self) -> Dict[str, float]:
+        """Atomic copy of every telemetry counter (public S17-F07 accessor)."""
+        with self._window_lock:
+            return {
+                "window_wait_time_sec": self._window_wait_time_sec,
+                "window_wait_count": self._window_wait_count,
+                "flush_timeout_count": self.flush_timeout_count,
+                "flush_capacity_count": self.flush_capacity_count,
+                "inference_failure_count": self.inference_failure_count,
+                "failed_flushes": self.failed_flushes,
+                "failed_eval_requests": self.failed_eval_requests,
+                "total_gil_eval_sec": self.total_gil_eval_sec,
+                "total_gil_wait_sec": self.total_gil_wait_sec,
+                "total_gil_dispatch_sec": self.total_gil_dispatch_sec,
+                "total_eval_calls": self.total_eval_calls,
+                "last_model_version": self.last_model_version,
+            }
+
+    def set_batching_limits(
+        self,
+        max_batch_size: Optional[int] = None,
+        max_wait_ms: Optional[float] = None,
+    ) -> None:
+        """Public batching knobs (S17-F07): the bench layer mutated
+        ``max_batch_size``/``max_wait_sec`` directly. Deterministic mode pins
+        both (batch of one, no wait) and refuses changes.
+        """
+        if self.deterministic:
+            raise ValueError("batching limits are pinned in deterministic mode")
+        with self.lock:
+            if max_batch_size is not None:
+                if int(max_batch_size) < 1:
+                    raise ValueError("max_batch_size must be >= 1")
+                self.max_batch_size = int(max_batch_size)
+            if max_wait_ms is not None:
+                if float(max_wait_ms) < 0.0:
+                    raise ValueError("max_wait_ms must be >= 0")
+                self.max_wait_sec = float(max_wait_ms) / 1000.0
+            self.cond.notify()
 
     def get_window_queue_wait_ms(self) -> float:
         """Returns and resets average queue wait time in ms since last call."""

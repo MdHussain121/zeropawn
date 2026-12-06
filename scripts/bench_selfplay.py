@@ -538,17 +538,24 @@ class BenchmarkRunner:
                     if worker is not None:
                         worker.aggregator.get_window_queue_wait_ms()
                         prev_sims = worker.live_simulations
-                        # Reset aggregator telemetry counters so warmup phase does not skew counted metrics (ZC-148)
-                        agg = worker.aggregator
-                        agg.flush_timeout_count = 0
-                        agg.flush_capacity_count = 0
-                        agg.total_gil_eval_sec = 0.0
-                        agg.total_gil_wait_sec = 0.0
-                        agg.total_gil_dispatch_sec = 0.0
-                        agg.total_eval_calls = 0
-                        agg.inference_failure_count = 0
-                        agg.failed_flushes = 0
-                        agg.failed_eval_requests = 0
+                        # Reset aggregator telemetry counters so warmup phase does not skew counted metrics (ZC-148).
+                        # S17-F07: public reset API; the fallback keeps duck-typed
+                        # test doubles (which expose the counters as plain
+                        # attributes) working unchanged.
+                        _reset_counters = getattr(worker.aggregator, "reset_window_counters", None)
+                        if callable(_reset_counters):
+                            _reset_counters()
+                        else:
+                            agg = worker.aggregator
+                            agg.flush_timeout_count = 0
+                            agg.flush_capacity_count = 0
+                            agg.total_gil_eval_sec = 0.0
+                            agg.total_gil_wait_sec = 0.0
+                            agg.total_gil_dispatch_sec = 0.0
+                            agg.total_eval_calls = 0
+                            agg.inference_failure_count = 0
+                            agg.failed_flushes = 0
+                            agg.failed_eval_requests = 0
                     prev_positions = positions_generated[0]
                     prev_games = games_completed[0]
                     if trainer is not None:
@@ -775,15 +782,30 @@ class BenchmarkRunner:
         gil_summary = {}
         if worker is not None and hasattr(worker, "aggregator"):
             agg = worker.aggregator
-            t_eval = agg.total_gil_eval_sec
-            t_dispatch = agg.total_gil_dispatch_sec
-            t_wait = agg.total_gil_wait_sec
+            # S17-F07: public snapshot instead of reading private counter attrs
+            # (fallback reads the plain attributes for duck-typed test doubles).
+            _snapshot = getattr(agg, "snapshot_counters", None)
+            counters = (
+                _snapshot()
+                if callable(_snapshot)
+                else {
+                    "flush_timeout_count": agg.flush_timeout_count,
+                    "flush_capacity_count": agg.flush_capacity_count,
+                    "total_gil_eval_sec": agg.total_gil_eval_sec,
+                    "total_gil_wait_sec": agg.total_gil_wait_sec,
+                    "total_gil_dispatch_sec": agg.total_gil_dispatch_sec,
+                    "total_eval_calls": agg.total_eval_calls,
+                }
+            )
+            t_eval = counters["total_gil_eval_sec"]
+            t_dispatch = counters["total_gil_dispatch_sec"]
+            t_wait = counters["total_gil_wait_sec"]
             t_gil = t_eval + t_dispatch
             meas_start = counted_start if (counted_start is not None) else trial_start
             wall_sec = max(1e-6, time.time() - meas_start)
             gil_fraction = (t_gil / wall_sec) * 100.0
-            total_flushes = agg.flush_timeout_count + agg.flush_capacity_count
-            timeout_share = (agg.flush_timeout_count / max(1, total_flushes)) * 100.0
+            total_flushes = counters["flush_timeout_count"] + counters["flush_capacity_count"]
+            timeout_share = (counters["flush_timeout_count"] / max(1, total_flushes)) * 100.0
             gil_summary = {
                 "gil_eval_sec": round(t_eval, 3),
                 "gil_dispatch_sec": round(t_dispatch, 3),
@@ -791,10 +813,10 @@ class BenchmarkRunner:
                 "total_gil_sec": round(t_gil, 3),
                 "wall_sec": round(wall_sec, 2),
                 "gil_held_pct": round(gil_fraction, 2),
-                "flush_timeout_count": agg.flush_timeout_count,
-                "flush_capacity_count": agg.flush_capacity_count,
+                "flush_timeout_count": counters["flush_timeout_count"],
+                "flush_capacity_count": counters["flush_capacity_count"],
                 "timeout_share_pct": round(timeout_share, 2),
-                "total_eval_calls": agg.total_eval_calls,
+                "total_eval_calls": counters["total_eval_calls"],
             }
             logger.info(
                 "GIL ESTIMATE: Held %.2f%% of wall clock time (Eval: %.2fs, Dispatch: %.2fs, Wait: %.2fs)",
@@ -805,9 +827,9 @@ class BenchmarkRunner:
             )
             logger.info(
                 "BATCH FLUSHES: %d timeouts (%.1f%%), %d capacity",
-                agg.flush_timeout_count,
+                counters["flush_timeout_count"],
                 timeout_share,
-                agg.flush_capacity_count,
+                counters["flush_capacity_count"],
             )
 
         logger.info(
