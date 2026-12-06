@@ -147,6 +147,28 @@ def sprt_paired_games(games: list) -> tuple[list, list[float]]:
     return paired_games, pair_scores
 
 
+def order_batch_results_for_pairs(batch_results: list, n_already_played: int = 0) -> list:
+    """Restore submission (pair) order after out-of-order thread completion.
+
+    Games are submitted in color-reversed pairs (same opening: candidate-white
+    then candidate-black) but finish in arbitrary completion order, and
+    ``as_completed`` yields them in that order. The pentanomial test
+    (``sprt_paired_games``) treats CONSECUTIVE stored records as one
+    color-reversed pair (ZC-078), so storing completion order pairs games
+    from different openings, destroys the intra-opening correlation the
+    pentanomial test exists to capture, and makes the SPRT anti-conservative
+    (S18-F01). ``pair_idx`` + ``cand_white`` are recorded per game, so the
+    submission order is recoverable: sort by (pair_idx, candidate-color) and
+    re-derive ``game_idx`` from the final stored position.
+    """
+    ordered = sorted(
+        batch_results, key=lambda r: (r["pair_idx"], 0 if r["cand_white"] else 1)
+    )
+    for i, rec in enumerate(ordered):
+        rec["game_idx"] = n_already_played + i + 1
+    return ordered
+
+
 def primary_sprt(
     games: list,
     elo0: float,
@@ -735,7 +757,6 @@ class SprtMatchRunner:
                     p_idx, opening_idx, fen, cand_white, seed, game_info = futures[fut]
                     board_res, moves = fut.result()
                     record = {
-                        "game_idx": len(games_played) + len(batch_results) + 1,
                         "pair_idx": p_idx,
                         "opening_idx": opening_idx,
                         "opening_fen": fen,
@@ -760,7 +781,10 @@ class SprtMatchRunner:
                     record["cand_outcome"] = classify_sprt_record(record)
                     batch_results.append(record)
 
-            batch_results.sort(key=lambda r: r["game_idx"])
+            # S18-F01: completion order is a near-random permutation of the
+            # submitted pair order; restore pair adjacency before extending
+            # games_played (the pentanomial test pairs consecutive records).
+            batch_results = order_batch_results_for_pairs(batch_results, len(games_played))
             games_played.extend(batch_results)
             dt = time.time() - t0
 
