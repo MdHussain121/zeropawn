@@ -28,11 +28,17 @@ the scalar domains of every live record; it fails closed (raises
 Insertion validates every record before writing (``add_positions`` raises
 ``ReplayRecordValidationError`` and commits nothing).
 
-Randomness contract (audit SR-12 scope): buffer SAMPLING uses the
-process-global ``numpy``/``torch`` RNG (uniform draws, batch permutation). The
-orchestrator seeds those globals once when ``--seed`` is given, so sampling is
-reproducible run-scoped (not batch-scoped); self-play GAME randomness is
-per-game seeded (``master_seed + game_id``) and never touches the globals. The
+Randomness contract (audit SR-12 scope, updated for ZC-243): buffer SAMPLING
+(uniform ring draws, GPU-cache batch sampling, human/tactical index draws, and
+the batch permutation) draws exclusively from the dedicated ``self.generator``
+torch.Generator — it does NOT touch the process-global ``numpy``/``torch``
+RNG. ``self.generator`` is reproducible run-scoped only when the caller
+constructs the buffer with an explicit ``seed=`` (or ``generator=``); when
+neither is given (the production orchestrator passes only ``cache_rng_seed``,
+which seeds the GPU cache composition generator but is not a run-scope
+sampling seed), the generator is entropy-seeded and sampling is NOT
+reproducible. Self-play GAME randomness is per-game seeded
+(``master_seed + game_id``) and never touches the buffer generator. The
 cache/ring split and the staleness filter are deterministic given the sampled
 indices.
 """
@@ -1030,7 +1036,11 @@ class ReplayBuffer:
         # Adoption ADP-10/ADP-14 sidecars (packed legal masks + record-v3
         # fields). Additive: never listed in ``self.paths`` and never part of
         # the commit/generation protocol, so older buffers stay readable.
-        self._open_sidecars(create_new=create_new)
+        # S07-F02: opened only AFTER _load_meta() has adopted the on-disk
+        # geometry and validated it — opening them first recreated (zeroed)
+        # masks.bin/extras.bin whenever the constructor's capacity/num_actions
+        # disagreed with the on-disk meta, destroying record-v3 sidecar data on
+        # a load path documented as fail-closed.
 
         # Initialize or load metadata. A directory whose SHARD files exist must
         # go through _load_meta even when meta.json is missing: that path now
@@ -1053,6 +1063,7 @@ class ReplayBuffer:
             self._create_empty_files(force=create_new)
             self.buffer_generation = _mint_buffer_generation()
             self._save_meta()
+        self._open_sidecars(create_new=create_new)
 
         if self.in_memory:
             # Check host RAM headroom before allocating full ring buffer in RAM
@@ -1971,40 +1982,61 @@ class ReplayBuffer:
             # uncommitted marker instead of validating torn records as good.
             self._commit_state = "pending"
             self._save_meta(force=True)
-            for key in ("planes", "visits", "outcomes", "full_search", "versions", "game_ids"):
-                path = self.paths[key]
-                tmp = path.with_name(path.name + ".tmp")
-                arr = getattr(self, key)
-                shape = self._get_shape(key)
-                dtype = self._get_dtype(key)
-                m = np.memmap(tmp, dtype=dtype, mode="w+", shape=shape)
-                try:
-                    m[:] = arr[:]
-                    m.flush()
-                finally:
+            # S07-F01: the in-memory shards live in RAM, and producers mutate
+            # them under self._lock (add_position/add_positions). Copy without
+            # that lock and the shards on disk can be torn relative to each
+            # other and to the write_head/size triple the final meta records
+            # (meta counting records whose bytes were never copied). The
+            # artifact lock is cross-process only and does not cover them.
+            with self._lock:
+                for key in (
+                    "planes",
+                    "visits",
+                    "outcomes",
+                    "full_search",
+                    "versions",
+                    "game_ids",
+                ):
+                    path = self.paths[key]
+                    tmp = path.with_name(path.name + ".tmp")
+                    arr = getattr(self, key)
+                    shape = self._get_shape(key)
+                    dtype = self._get_dtype(key)
+                    m = np.memmap(tmp, dtype=dtype, mode="w+", shape=shape)
                     try:
-                        m._mmap.close()  # type: ignore[attr-defined]
-                    except (AttributeError, ValueError, OSError):
-                        logger.debug("transient memmap close failed for %s", key, exc_info=True)
-                    del m
-                os.replace(str(tmp), str(path))
-            for name, path in (("masks", self.masks_path), ("extras", self.extras_path)):
-                tmp = path.with_name(path.name + ".tmp")
-                arr = getattr(self, name)
-                m = np.memmap(tmp, dtype=arr.dtype, mode="w+", shape=arr.shape)
-                try:
-                    m[:] = arr[:]
-                    m.flush()
-                finally:
+                        m[:] = arr[:]
+                        m.flush()
+                    finally:
+                        try:
+                            m._mmap.close()  # type: ignore[attr-defined]
+                        except (AttributeError, ValueError, OSError):
+                            logger.debug(
+                                "transient memmap close failed for %s", key, exc_info=True
+                            )
+                        del m
+                    os.replace(str(tmp), str(path))
+                for name, path in (("masks", self.masks_path), ("extras", self.extras_path)):
+                    tmp = path.with_name(path.name + ".tmp")
+                    arr = getattr(self, name)
+                    m = np.memmap(tmp, dtype=arr.dtype, mode="w+", shape=arr.shape)
                     try:
-                        m._mmap.close()  # type: ignore[attr-defined]
-                    except (AttributeError, ValueError, OSError):
-                        logger.debug("transient memmap close failed for %s", name, exc_info=True)
-                    del m
-                os.replace(str(tmp), str(path))
-            # Every shard is durable: commit the generation.
-            self._commit_state = "committed"
-            self._save_meta(force=True)
+                        m[:] = arr[:]
+                        m.flush()
+                    finally:
+                        try:
+                            m._mmap.close()  # type: ignore[attr-defined]
+                        except (AttributeError, ValueError, OSError):
+                            logger.debug(
+                                "transient memmap close failed for %s", name, exc_info=True
+                            )
+                        del m
+                    os.replace(str(tmp), str(path))
+                # Every shard is durable: commit the generation. The final
+                # counters snapshot must sit in the same critical section as
+                # the copy so meta never describes more records than the
+                # published shards contain.
+                self._commit_state = "committed"
+                self._save_meta_locked(force=True)
 
     def enable_gpu_cache(
         self,
