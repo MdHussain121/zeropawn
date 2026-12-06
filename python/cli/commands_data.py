@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,23 @@ from python.cli.ui import COLOR_BORDER, console
 from python.constants import NUM_PLANES, BOARD_SIZE
 
 _BIN_FILES = ("planes.bin", "moves.bin", "outcomes.bin", "game_ids.bin", "plies.bin")
+
+# Parser-default inputs (S05-F04): the handlers need to distinguish "flag not
+# provided / left at its default" from "user explicitly typed a path", so the
+# dynamic defaults computed for the parsers live at module scope too.
+_DEFAULT_FILTER_INPUT = (
+    "data/elite_2500.pgn"
+    if ((REPO_ROOT / "data/elite_2500.pgn").exists() or Path("data/elite_2500.pgn").exists())
+    else "data/filtered_2200.pgn"
+)
+_DEFAULT_BUILD_PGN = next(
+    (
+        c
+        for c in ["data/filtered.pgn", "data/filtered_2500.pgn", "tmp/filtered.pgn", "data/elite_2500.pgn"]
+        if ((REPO_ROOT / c).exists() or Path(c).exists())
+    ),
+    "data/filtered.pgn",
+)
 
 
 def register_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -39,13 +57,8 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     p_dl.set_defaults(func=run_download)
 
     # 2. Filter
-    default_filter_in = (
-        "data/elite_2500.pgn"
-        if ((REPO_ROOT / "data/elite_2500.pgn").exists() or Path("data/elite_2500.pgn").exists())
-        else "data/filtered_2200.pgn"
-    )
     p_fl = sub.add_parser("filter", help="Filter raw PGN by Elo, time controls, and termination.")
-    p_fl.add_argument("--input", "-i", type=str, default=default_filter_in, help="Source PGN file")
+    p_fl.add_argument("--input", "-i", type=str, default=_DEFAULT_FILTER_INPUT, help="Source PGN file")
     p_fl.add_argument(
         "--output", "-o", type=str, default="data/filtered.pgn", help="Output PGN file"
     )
@@ -62,20 +75,10 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     p_fl.set_defaults(func=run_filter)
 
     # 3. Build Dataset
-    build_candidates = [
-        "data/filtered.pgn",
-        "data/filtered_2500.pgn",
-        "tmp/filtered.pgn",
-        "data/elite_2500.pgn",
-    ]
-    default_build_pgn = next(
-        (c for c in build_candidates if ((REPO_ROOT / c).exists() or Path(c).exists())),
-        "data/filtered.pgn",
-    )
     p_bd = sub.add_parser(
         "build", help="Convert filtered PGN to binary memmaps (planes, moves, outcomes)."
     )
-    p_bd.add_argument("--pgn", type=str, default=default_build_pgn, help="Input PGN")
+    p_bd.add_argument("--pgn", type=str, default=_DEFAULT_BUILD_PGN, help="Input PGN")
     p_bd.add_argument(
         "--output-dir",
         type=str,
@@ -486,8 +489,12 @@ def run_filter(args: argparse.Namespace) -> int:
         args.input = str(input_path)
 
     if not input_path.exists() and not input_str.startswith(("http://", "https://")):
-        # Auto-discovery fallback for default or missing input
-        candidates = (
+        # S05-F04: auto-discovery (candidate list + archive extraction) is a
+        # convenience for the *parser-default* input only. An explicitly
+        # user-supplied missing path must fail closed below instead of silently
+        # filtering an arbitrary unrelated file.
+        explicit_input = input_str != _DEFAULT_FILTER_INPUT
+        candidates = [] if explicit_input else (
             [
                 REPO_ROOT / "data" / "elite_2500.pgn",
                 REPO_ROOT / "data" / "filtered_2500.pgn",
@@ -508,7 +515,7 @@ def run_filter(args: argparse.Namespace) -> int:
             )
             args.input = str(found[0])
             input_path = Path(args.input)
-        else:
+        elif not explicit_input:
             # Check source_acquisition archives
             acq_zips = list(
                 (REPO_ROOT / "tmp/source_acquisition/master_games").glob("*.zip")
@@ -526,11 +533,28 @@ def run_filter(args: argparse.Namespace) -> int:
                         if pgn_files:
                             (REPO_ROOT / "data").mkdir(parents=True, exist_ok=True)
                             target_extracted = REPO_ROOT / "data" / "filtered_2200.pgn"
-                            with (
-                                zf.open(pgn_files[0]) as zf_in,
-                                open(target_extracted, "wb") as f_out,
-                            ):
-                                shutil.copyfileobj(zf_in, f_out)
+                            # S05-F03: stage the extraction and atomically
+                            # replace. A mid-copy failure (disk full, decode
+                            # error) must not leave a truncated
+                            # filtered_2200.pgn behind — that path is the
+                            # auto-discovery default input, so a partial file
+                            # would silently become the next run's input.
+                            staged = target_extracted.with_name(
+                                target_extracted.name + ".part"
+                            )
+                            try:
+                                with (
+                                    zf.open(pgn_files[0]) as zf_in,
+                                    open(staged, "wb") as f_out,
+                                ):
+                                    shutil.copyfileobj(zf_in, f_out)
+                                os.replace(staged, target_extracted)
+                            except Exception:
+                                try:
+                                    staged.unlink()
+                                except OSError:
+                                    pass
+                                raise
                             console.print(
                                 f"[bold green]Seeded {target_extracted} ({target_extracted.stat().st_size / 1e6:.1f} MB)[/bold green]"
                             )
@@ -684,8 +708,10 @@ def run_build_dataset(args: argparse.Namespace) -> int:
         args.pgn = str(pgn_path)
 
     if not pgn_path.exists() and not pgn_str.startswith(("http://", "https://")):
-        # Auto-discovery fallback for default or missing PGN
-        candidates = (
+        # S05-F04: auto-discovery applies to the parser-default PGN only; an
+        # explicitly user-supplied missing path must fail closed below.
+        explicit_pgn = pgn_str != _DEFAULT_BUILD_PGN
+        candidates = [] if explicit_pgn else (
             [
                 REPO_ROOT / "data" / "elite_2500.pgn",
                 REPO_ROOT / "data" / "filtered_2500.pgn",
@@ -1129,7 +1155,12 @@ def run_data_inspect(args: argparse.Namespace) -> int:
                     pass
 
         if meta:
-            table.add_row("Samples Count", f"{meta.get('num_samples', 'Unknown'):,}")
+            # S05-F02: 'Unknown' with a ',' format spec raises ValueError, and
+            # a null value raises TypeError — show Unknown instead.
+            n_samples = meta.get("num_samples")
+            table.add_row(
+                "Samples Count", f"{n_samples:,}" if isinstance(n_samples, int) else "Unknown"
+            )
             table.add_row("Kind / Category", str(meta.get("kind", "games")))
             table.add_row(
                 "Planes Shape", str(meta.get("planes_shape", [NUM_PLANES, BOARD_SIZE, BOARD_SIZE]))
