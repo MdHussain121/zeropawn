@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 @dataclass
@@ -31,6 +31,74 @@ class OperationDef:
     direct_command: str
     requires_model: str  # "none", "optional", "required"
     arguments: List[OpArgument] = field(default_factory=list)
+
+
+# ── CWD-independent candidate defaults (S03-F11) ───────────────────────────
+#
+# A few registry defaults encode "first existing data file" candidates.  They
+# used to be evaluated at IMPORT time against the process CWD, so launching
+# zeropawn from outside the repo root silently selected a different default
+# input than launching from the root.  The registry now stores the plain
+# fallback spellings and these helpers resolve the candidates at call time
+# relative to the CURRENT REPO_ROOT (mirroring get_default_config_file);
+# the enrichment pass applies them to the live registry entries.
+
+
+def _first_existing_repo_file(*candidates: str, fallback: Optional[str] = None) -> str:
+    """First candidate that exists relative to the current REPO_ROOT."""
+    from python.cli.common import REPO_ROOT
+
+    for c in candidates:
+        try:
+            if (Path(REPO_ROOT) / c).exists():
+                return c
+        except OSError:
+            continue
+    return fallback if fallback is not None else candidates[0]
+
+
+def default_filter_input_pgn() -> str:
+    """data filter --input: first existing candidate PGN (REPO_ROOT-anchored)."""
+    return _first_existing_repo_file(
+        "data/elite_2500.pgn", "data/filtered_2200.pgn", fallback="data/filtered_2200.pgn"
+    )
+
+
+def default_build_input_pgn() -> str:
+    """data build --pgn: first existing candidate PGN (REPO_ROOT-anchored)."""
+    return _first_existing_repo_file(
+        "data/filtered.pgn",
+        "data/filtered_2500.pgn",
+        "tmp/filtered.pgn",
+        "data/elite_2500.pgn",
+    )
+
+
+def default_tactics_csv() -> str:
+    """data build-tactics --csv: first puzzle CSV in REPO_ROOT/data/puzzles."""
+    from python.cli.common import REPO_ROOT
+
+    try:
+        for p in sorted((Path(REPO_ROOT) / "data" / "puzzles").glob("*.csv")):
+            return f"data/puzzles/{p.name}"
+    except OSError:
+        pass
+    return "data/puzzles/lichess_puzzles_10000_1600_2800.csv"
+
+
+_COMPUTED_DEFAULTS: Dict[Tuple[str, str], Any] = {
+    ("data_filter", "input"): default_filter_input_pgn,
+    ("data_build", "pgn"): default_build_input_pgn,
+    ("data_build_tactics", "csv"): default_tactics_csv,
+}
+
+
+def _apply_computed_defaults(op: OperationDef) -> None:
+    """Resolve the CWD-dependent candidate defaults for one operation."""
+    for arg in op.arguments:
+        resolver = _COMPUTED_DEFAULTS.get((op.id, arg.name))
+        if resolver is not None:
+            arg.default = resolver()
 
 
 CATEGORIES: Dict[int, str] = {
@@ -319,9 +387,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "input",
                 "--input",
                 "path",
-                "data/elite_2500.pgn"
-                if Path("data/elite_2500.pgn").exists()
-                else "data/filtered_2200.pgn",
+                "data/filtered_2200.pgn",  # S03-F11: resolved at call time
                 "Source PGN file path",
             ),
             OpArgument(
@@ -378,19 +444,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "pgn",
                 "--pgn",
                 "path",
-                next(
-                    (
-                        p
-                        for p in [
-                            "data/filtered.pgn",
-                            "data/filtered_2500.pgn",
-                            "tmp/filtered.pgn",
-                            "data/elite_2500.pgn",
-                        ]
-                        if Path(p).exists()
-                    ),
-                    "data/filtered.pgn",
-                ),
+                "data/filtered.pgn",  # S03-F11: resolved at call time
                 "Input PGN file path",
             ),
             OpArgument(
@@ -425,10 +479,8 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "csv",
                 "--csv",
                 "path",
-                next(
-                    (str(p).replace("\\", "/") for p in Path("data/puzzles").glob("*.csv")),
-                    "data/puzzles/lichess_puzzles_10000_1600_2800.csv",
-                ),
+                # S03-F11: resolved at call time against REPO_ROOT
+                "data/puzzles/lichess_puzzles_10000_1600_2800.csv",
                 "Input puzzles CSV file path",
             ),
             OpArgument(
@@ -2060,6 +2112,9 @@ def enrich_operations_registry_from_parser() -> None:
                         if meta is None or (meta.required and meta.default is None):
                             continue
                         a.default = meta.default
+                    # S03-F11: CWD-dependent "first existing data file" defaults
+                    # resolve at call time against the current REPO_ROOT.
+                    _apply_computed_defaults(op)
                     for arg_meta in node.arguments:
                         if arg_meta.is_inherited:
                             continue

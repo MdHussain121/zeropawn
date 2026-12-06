@@ -114,6 +114,59 @@ def load_checkpoint_state(
     return state, metadata, arch
 
 
+def peek_checkpoint_metadata(
+    path: Any, keys: Tuple[str, ...] = ("step", "epoch", "num_blocks", "num_filters", "in_channels")
+) -> Optional[Dict[str, Any]]:
+    """Read only the small top-level scalars from a checkpoint file.
+
+    Listing scans (``models list``, ``status``) used to ``torch.load`` every
+    discovered ``.pt`` at full size just to read three scalars — a multi-hundred
+    MB state dict materialized in CPU RAM per file (S03-F14 / S04-F17).  The
+    mmap-backed load keeps tensor storage out of RAM; a plain weights_only load
+    is the fallback for torch builds without ``mmap`` support and for legacy
+    (non-zipfile) checkpoint formats.
+
+    Returns the requested scalars (possibly ``{}`` when the payload is a dict
+    that carries none of them), or ``None`` when the file could not be read as
+    a dict payload at all (corrupt/truncated, legacy format, non-dict payload,
+    untrusted pickled content) — discovery stays non-fatal and callers decide
+    how to flag the row.
+    """
+    import pickle
+    import zipfile
+
+    import torch
+
+    def _scalars(ckpt: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(ckpt, dict):
+            return None
+        return {k: ckpt[k] for k in keys if k in ckpt}
+
+    try:
+        try:
+            return _scalars(
+                torch.load(str(path), map_location="cpu", weights_only=True, mmap=True)
+            )
+        except TypeError:
+            # torch build without mmap support: retry plainly below.
+            pass
+        except RuntimeError:
+            # Legacy (non-zipfile) serialization or an mmap-level failure:
+            # retry plainly below; if that also fails, the outer handler
+            # reports the file as unreadable.
+            pass
+        return _scalars(torch.load(str(path), map_location="cpu", weights_only=True))
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        EOFError,
+        pickle.UnpicklingError,
+        zipfile.BadZipFile,
+    ):
+        return None
+
+
 def load_chessnet_checkpoint(
     path: Any,
     device: Any = "cpu",

@@ -39,16 +39,26 @@ def get_checkpoint_directories() -> List[Path]:
 def discover_checkpoints() -> List[Dict[str, Any]]:
     """Scan and return all available model checkpoints sorted by step or modification time.
 
-    Never crashes on corrupted or non-model files.
+    Never crashes on corrupted or non-model files.  Quarantined/disqualified
+    artifacts are never advertised as selectable (ZC-010, S04-F15) — the same
+    screen ``common.get_available_checkpoints`` applies, so the interactive
+    selector can no longer offer an artifact every load path refuses.
     """
     checkpoints: List[Dict[str, Any]] = []
     seen_paths = set()
+
+    # Never advertise a quarantined/disqualified artifact as selectable (ZC-010).
+    from python.common.quarantine import is_checkpoint_disqualified
 
     for d in get_checkpoint_directories():
         for p in sorted(d.glob("*.pt")):
             if p in seen_paths or not p.is_file():
                 continue
             seen_paths.add(p)
+
+            if is_checkpoint_disqualified(p, repo_root=_cli_common.REPO_ROOT):
+                logger.warning("Skipping quarantined checkpoint %s", p)
+                continue
 
             stat = p.stat()
             size_mb = stat.st_size / (1024**2)
@@ -68,25 +78,38 @@ def discover_checkpoints() -> List[Dict[str, Any]]:
                 "is_valid": True,
             }
 
-            # Fast metadata probe without loading massive tensors if possible
-            try:
-                # Use torch.load with CPU mapping
-                data = torch.load(p, map_location="cpu", weights_only=True)
-                if isinstance(data, dict):
-                    ckpt_info["step"] = data.get("step")
-                    ckpt_info["epoch"] = data.get("epoch")
-                    val_loss = data.get("best_val_loss") or data.get("val_loss") or data.get("loss")
-                    if val_loss is not None:
-                        try:
-                            ckpt_info["val_loss"] = float(val_loss)
-                        except (ValueError, TypeError):
-                            pass
-                    ckpt_info["blocks"] = data.get("num_blocks")
-                    ckpt_info["filters"] = data.get("num_filters")
-                del data
-            except Exception:
+            # S04-F17: mmap-backed metadata peek instead of a full tensor
+            # load per discovered file.  ``None`` means unreadable (flag the
+            # row invalid); ``{}`` means a readable dict without scalars
+            # (still valid, metadata unknown) — the original semantics.
+            from python.model.checkpoint_loader import peek_checkpoint_metadata
+
+            meta = peek_checkpoint_metadata(
+                p,
+                keys=(
+                    "step",
+                    "epoch",
+                    "best_val_loss",
+                    "val_loss",
+                    "loss",
+                    "num_blocks",
+                    "num_filters",
+                ),
+            )
+            if meta is None:
                 # Still a valid file entry, but note that metadata probe failed
                 ckpt_info["is_valid"] = False
+            elif meta:
+                ckpt_info["step"] = meta.get("step")
+                ckpt_info["epoch"] = meta.get("epoch")
+                val_loss = meta.get("best_val_loss") or meta.get("val_loss") or meta.get("loss")
+                if val_loss is not None:
+                    try:
+                        ckpt_info["val_loss"] = float(val_loss)
+                    except (ValueError, TypeError):
+                        pass
+                ckpt_info["blocks"] = meta.get("num_blocks")
+                ckpt_info["filters"] = meta.get("num_filters")
 
             checkpoints.append(ckpt_info)
 
@@ -235,18 +258,34 @@ def select_model_interactive(
         return ckpts[default_idx - 1]["path"]
 
 
-def inspect_model(checkpoint_path: Union[str, Path]) -> int:
-    """Detailed model architecture, parameter count, and tensor inspection."""
-    p = Path(checkpoint_path)
-    ok, err = validate_checkpoint_file(p)
-    if not ok:
-        console.print(f"[bold red]Error:[/] {err}")
-        return 1
+def _load_validated_checkpoint(path: Union[str, Path]) -> Tuple[Optional[Any], Optional[str]]:
+    """Validate and load a checkpoint in ONE pass (S04-F17).
 
+    ``validate_checkpoint_file`` + a second identical ``torch.load`` used to
+    deserialize every inspected file twice; this helper performs the same
+    checks (exists, .pt suffix, loadable dict, tensor-only unpickler) and
+    returns the payload, or ``(None, error_message)``.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None, f"Model file not found: {p}"
+    if p.suffix.lower() != ".pt":
+        return None, f"Invalid model file format '{p.suffix}': must be .pt"
     try:
         data = torch.load(p, map_location="cpu", weights_only=True)
     except Exception as e:
-        console.print(f"[bold red]Failed to load checkpoint:[/] {e}")
+        return None, f"Failed to load checkpoint '{p.name}': {e}"
+    if not isinstance(data, dict):
+        return None, "Checkpoint file does not contain a state dictionary."
+    return data, None
+
+
+def inspect_model(checkpoint_path: Union[str, Path]) -> int:
+    """Detailed model architecture, parameter count, and tensor inspection."""
+    p = Path(checkpoint_path)
+    data, err = _load_validated_checkpoint(p)
+    if err is not None:
+        console.print(f"[bold red]Error:[/] {err}")
         return 1
 
     console.print(
@@ -303,14 +342,14 @@ def inspect_model(checkpoint_path: Union[str, Path]) -> int:
 def compare_models(path_a: Union[str, Path], path_b: Union[str, Path]) -> int:
     """Compare two checkpoints: parameter counts, steps, loss, and weight differences."""
     p_a, p_b = Path(path_a), Path(path_b)
-    for p in (p_a, p_b):
-        ok, err = validate_checkpoint_file(p)
-        if not ok:
-            console.print(f"[bold red]Error:[/] {err}")
-            return 1
-
-    d_a = torch.load(p_a, map_location="cpu", weights_only=True)
-    d_b = torch.load(p_b, map_location="cpu", weights_only=True)
+    d_a, err_a = _load_validated_checkpoint(p_a)
+    if err_a is not None:
+        console.print(f"[bold red]Error:[/] {err_a}")
+        return 1
+    d_b, err_b = _load_validated_checkpoint(p_b)
+    if err_b is not None:
+        console.print(f"[bold red]Error:[/] {err_b}")
+        return 1
 
     comp_table = Table(
         title="[bold bright_cyan]Checkpoint Comparison[/bold bright_cyan]",

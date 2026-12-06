@@ -519,8 +519,6 @@ def get_available_checkpoints() -> list[dict[str, Any]]:
     DEFAULT checkpoint is resolved by :func:`get_default_checkpoint_path`
     through the registry — never by "whatever this scan ranks first".
     """
-    import torch
-
     checkpoints: list[dict[str, Any]] = []
 
     # S3-05: single shared directory list, resolved from the CURRENT
@@ -553,18 +551,26 @@ def get_available_checkpoints() -> list[dict[str, Any]]:
             size_mb = stat.st_size / (1024 * 1024)
             mtime = stat.st_mtime
 
-            # Read lightweight metadata if possible
+            # Read lightweight metadata if possible.  S03-F14: this used to
+            # torch.load the FULL state dict per discovered file just for three
+            # scalars (hundreds of MB materialized per checkpoint); the shared
+            # mmap-backed peek keeps tensor storage out of RAM and stays
+            # non-fatal on unreadable files.
+            from python.model.checkpoint_loader import peek_checkpoint_metadata
+
             step = "unknown"
             blocks = 12
             filters = 128
-            try:
-                ckpt_data = torch.load(f, map_location="cpu", weights_only=True)
-                if isinstance(ckpt_data, dict):
-                    step = ckpt_data.get("step", "unknown")
-                    blocks = ckpt_data.get("num_blocks", 12)
-                    filters = ckpt_data.get("num_filters", 128)
-            except (OSError, RuntimeError, ValueError, EOFError) as e:
-                logger.debug("checkpoint metadata read failed for %s: %s", f, e)
+            meta = peek_checkpoint_metadata(f, keys=("step", "num_blocks", "num_filters"))
+            if meta:
+                if "step" in meta:
+                    step = meta["step"]
+                if "num_blocks" in meta:
+                    blocks = meta["num_blocks"]
+                if "num_filters" in meta:
+                    filters = meta["num_filters"]
+            elif meta is None:
+                logger.debug("checkpoint metadata read failed for %s", f)
 
             checkpoints.append(
                 {
