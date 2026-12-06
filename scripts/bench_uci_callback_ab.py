@@ -56,14 +56,16 @@ def run_once(engine, callback):
     game = zeropawn_cpp.ChessGame()
     mcts = zeropawn_cpp.MCTS(engine.mcts_config)
     t0 = time.perf_counter()
-    res = mcts.search(game, SIMS, callback, engine._eval_batch_callback)
+    # S17-F07: use the public accessor instead of the private attributes.
+    _serial_cb, batch_cb = engine.eval_callbacks()
+    res = mcts.search(game, SIMS, callback, batch_cb)
     dt = time.perf_counter() - t0
     return dt, res.best_action
 
 
 def main():
     engine = UCIEngine(checkpoint_path=CKPT, use_book=False)
-    fast_cb = engine._eval_callback
+    fast_cb = engine.eval_callbacks()[0]  # S17-F07: public accessor
     slow_cb = slow_callback_factory(engine)
     print(f"device={engine.device} sims={SIMS} pairs={PAIRS} (interleaved A-B)")
 

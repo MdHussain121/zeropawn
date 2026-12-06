@@ -402,6 +402,17 @@ class UCIEngine:
             return
         self._sims_per_sec = 0.7 * self._sims_per_sec + 0.3 * measured
 
+    def eval_callbacks(self) -> tuple:
+        """Public accessor for the (serial, batched) leaf-evaluation callbacks.
+
+        S17-F07: the bench scripts reached into the private
+        ``_eval_callback`` / ``_eval_batch_callback`` attributes, so any
+        refactor of the UCI evaluator internals silently broke (or skewed)
+        the benchmarks. Returns the bound methods in the argument order
+        ``MCTS.search`` expects: ``(serial_callback, batched_callback)``.
+        """
+        return self._eval_callback, self._eval_batch_callback
+
     def _wait_for_running_search(self, timeout: Optional[float] = None) -> bool:
         """Block until any in-flight search finishes (state-mutation safety).
 
