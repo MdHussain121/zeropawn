@@ -975,6 +975,11 @@ class Phase4Orchestrator:
             entropy_bonus=self.entropy_bonus,
             artifact_ticket=self.artifact_ticket,
             seed=self.seed,
+            # Adoption ADP-13 (audit S09-F02): the trainer must train the
+            # moves-left aux head with the SAME configured weight the
+            # self-play search uses; without this hop the RL-side MLH
+            # auxiliary loss was unreachable dead code.
+            mlh_weight=self.mlh_weight,
         )
 
         # Audit RL-03: record the recovery decision durably in the run ledger
@@ -1547,6 +1552,12 @@ class Phase4Orchestrator:
     def _current_model_sha(self) -> str:
         """SHA-256 of the exact weights being evaluated (first 16 hex chars)."""
         path = getattr(self, "_last_saved_ckpt_path", None)
+        if not path:
+            # Before this process saves its first eval checkpoint, the live
+            # weights are exactly the resumed checkpoint's weights (S16-F02 /
+            # ZC-142): hash the resume source so baseline-row provenance can
+            # match and the recorded Cycle-0 baseline is actually reusable.
+            path = getattr(self, "_resumed_from", None)
         if not path:
             return "unknown"
         try:
