@@ -268,6 +268,10 @@ def quarantine_verdict(path: Path, index: Dict[str, Any]) -> Optional[str]:
 class Phase4Orchestrator:
     """Orchestrates Phase 4 self-play + RL training run with 6-hour evaluations and stop conditions."""
 
+    # S16-F05: the low-GPU safety trigger measures a sustained window in
+    # wall-clock seconds, not in telemetry-flush checks.
+    LOW_GPU_SUSTAINED_SEC = 600
+
     def __init__(
         self,
         max_hours: float = 72.0,
@@ -619,6 +623,7 @@ class Phase4Orchestrator:
         self.initial_policy_entropy: Optional[float] = None
         self.entropy_history: list[float] = []
         self.low_gpu_util_counter = 0
+        self._low_gpu_since: Optional[float] = None
         self.progress_reporter = ProgressReporter(interval_sec=10.0)
 
         # ── Terminal-report state (printing only; no training logic) ──
@@ -627,6 +632,10 @@ class Phase4Orchestrator:
         self._train_busy_sec = 0.0
         self._warnings = 0
         self._exit_reason = "ok"
+        # S16-F07: terminal outcome is stamped once, guarded, from either
+        # the watchdog thread or the main loop — never a racy bare write.
+        self._status_for_checkpoint: Optional[str] = None
+        self._terminal_status_lock = threading.Lock()
         self._warned_false_resign = False
         self._warned_low_gpu = False
         self._adj_games = 0
@@ -1339,8 +1348,15 @@ class Phase4Orchestrator:
                 rejected.append(f"{f.name}: run_state={run_state!r} (failed/cancelled run)")
                 continue
 
-            # Check if run_manifest.json marks the run as failed/cancelled (ZC-087)
-            manifest_path = f.parent / "run_manifest.json"
+            # Check if run_manifest.json marks the run as failed/cancelled
+            # (ZC-087). S16-F03: _write_run_manifest writes to the LOG dir
+            # (runs/phase4_rl/run_manifest.json), not the checkpoint dir, so
+            # the old f.parent lookup never found the file and this safety
+            # gate silently never fired. Read the real manifest path, keeping
+            # the old location as a fallback.
+            manifest_path = getattr(self, "run_manifest_path", None)
+            if manifest_path is None or not manifest_path.is_file():
+                manifest_path = f.parent / "run_manifest.json"
             if manifest_path.is_file():
                 try:
                     with open(manifest_path, "r", encoding="utf-8") as mf:
@@ -1998,6 +2014,13 @@ class Phase4Orchestrator:
         self, max_puzzles: Optional[int] = None, match_openings: Optional[int] = None
     ) -> dict:
         """Run evaluation cycle: 1,000 puzzles + match vs Stockfish."""
+        # S16-F08: honor a watchdog abort (or any stop_event) BEFORE starting
+        # a potentially hours-long cycle — the max-duration final eval used to
+        # run unconditionally even when stop_event was already set.
+        if self.stop_event.is_set():
+            raise SafetyTriggerException(
+                "eval cycle skipped: stop_event already set (S16-F08)"
+            )
         openings = match_openings if match_openings is not None else self.eval_openings
         logger.info("=" * 70)
         logger.info(
@@ -2093,6 +2116,17 @@ class Phase4Orchestrator:
             logger.exception("Failed to persist puzzle eval result; continuing eval cycle")
 
         self.puzzle_solve_history.append(solve_rate)
+
+        # S16-F08: a watchdog memory-safety abort must take effect between the
+        # puzzle phase and the match phase. The puzzle row is already persisted
+        # above (Stage A §7), so bailing here loses nothing; without this check
+        # a 100+ game match ran to completion while RSS pressure was most
+        # dangerous. (Finer-grained per-game checks live in MatchRunner.)
+        if self.stop_event.is_set():
+            raise SafetyTriggerException(
+                "eval cycle aborted by stop_event after the puzzle phase; "
+                "puzzle row persisted, match skipped (S16-F08)"
+            )
 
         # 2. Evaluate Match vs Stockfish
         logger.info(
@@ -2557,9 +2591,19 @@ class Phase4Orchestrator:
         )
         if not cuda_in_use or shutil.which("nvidia-smi") is None:
             self.low_gpu_util_counter = 0
+            self._low_gpu_since = None
         elif gpu_util is not None and 0.0 <= float(gpu_util) < 60.0:
+            # S16-F05: this trigger is WALL-CLOCK based, not step based. The
+            # old "120 checks (~10 minutes)" comment was wrong — check
+            # cadence follows the telemetry flush (every 50 train steps, or
+            # every 5 in verify mode), so at 1 step/s 120 checks took ~100
+            # minutes and at slower step rates the trigger latency was
+            # unbounded. Now the sustained window is measured in seconds.
+            now = time.monotonic()
+            if getattr(self, "_low_gpu_since", None) is None:
+                self._low_gpu_since = now
             self.low_gpu_util_counter += 1
-            if self.low_gpu_util_counter >= 120:  # sustained over 120 checks (~10 minutes)
+            if now - self._low_gpu_since >= self.LOW_GPU_SUSTAINED_SEC:  # >= 10 min wall clock
                 self._note_trigger(
                     "_warned_low_gpu",
                     "TRIGGER",
@@ -2570,10 +2614,12 @@ class Phase4Orchestrator:
                 )
                 raise SafetyTriggerException(
                     f"CRITICAL STOP TRIGGER: GPU utilization remained below 60% for "
-                    f"{self.low_gpu_util_counter} consecutive checks (current: {float(gpu_util):.1f}%)."
+                    f"{self.low_gpu_util_counter} consecutive checks "
+                    f"({now - self._low_gpu_since:.0f}s wall clock, current: {float(gpu_util):.1f}%)."
                 )
         else:
             self.low_gpu_util_counter = 0
+            self._low_gpu_since = None
 
     # ── Terminal report (printing only; every value measured or tagged) ──
 
@@ -2913,8 +2959,7 @@ class Phase4Orchestrator:
                         pass
                     self._watchdog_tripped = True
                     self._watchdog_reason = msg
-                    self._status_for_checkpoint = "SAFETY_STOP"
-                    self._exit_reason = "safety"
+                    self._set_terminal_status("SAFETY_STOP", "safety")
                     self.stop_event.set()
                     return
                 if free_bytes < self._watchdog_free_ram_bytes:
@@ -2938,8 +2983,7 @@ class Phase4Orchestrator:
                         pass
                     self._watchdog_tripped = True
                     self._watchdog_reason = msg
-                    self._status_for_checkpoint = "SAFETY_STOP"
-                    self._exit_reason = "safety"
+                    self._set_terminal_status("SAFETY_STOP", "safety")
                     self.stop_event.set()
                     return
             except Exception as exc:
@@ -2947,6 +2991,33 @@ class Phase4Orchestrator:
             time.sleep(5.0)
 
     # ──────────────────────────────────────────────────────────────────────
+
+    _TERMINAL_STATUS_PRIORITY = {"SAFETY_STOP": 4, "FAILED": 3, "INTERRUPTED": 2, "SUCCESS": 1}
+
+    def _set_terminal_status(self, status: str, exit_reason: str) -> None:
+        """Stamp the terminal outcome once (S16-F07).
+
+        First writer wins; a later write may only UPGRADE the severity
+        (safety > error > interrupted > success), so a late watchdog trip
+        can never interleave with stop()'s ledger advance or the
+        run_summary write into a contradictory final stamp.
+        """
+        # Bare/test instances may predate the ctor-init lock: create lazily.
+        lock = getattr(self, "_terminal_status_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._terminal_status_lock = lock
+        with lock:
+            current = getattr(self, "_status_for_checkpoint", None)
+            if current is None:
+                self._status_for_checkpoint = status
+                self._exit_reason = exit_reason
+                return
+            old_p = self._TERMINAL_STATUS_PRIORITY.get(str(current), 0)
+            new_p = self._TERMINAL_STATUS_PRIORITY.get(str(status), 0)
+            if new_p > old_p:
+                self._status_for_checkpoint = status
+                self._exit_reason = exit_reason
 
     def run(self) -> int:
         """Run Phase 4 continuous self-play, training, and 6-hour evaluation cycles.
@@ -3253,8 +3324,7 @@ class Phase4Orchestrator:
                 )
 
         except SafetyTriggerException as ste:
-            self._status_for_checkpoint = "SAFETY_STOP"
-            self._exit_reason = "safety"
+            self._set_terminal_status("SAFETY_STOP", "safety")
             self.stop()
             emit_error(
                 error_block(
@@ -3269,8 +3339,7 @@ class Phase4Orchestrator:
         except KeyboardInterrupt:
             logger.info("KeyboardInterrupt received. Stopping run cleanly...")
             self._event("SHUTDOWN", "Ctrl+C received; stopping cleanly")
-            self._status_for_checkpoint = "INTERRUPTED"
-            self._exit_reason = "interrupted"
+            self._set_terminal_status("INTERRUPTED", "interrupted")
             self.stop()
             self._print_summary("INTERRUPTED")
             return 0
@@ -3278,13 +3347,11 @@ class Phase4Orchestrator:
             return self._handle_unexpected_error(e)
         else:
             if getattr(self, "_watchdog_tripped", False):
-                self._status_for_checkpoint = "SAFETY_STOP"
-                self._exit_reason = "safety"
+                self._set_terminal_status("SAFETY_STOP", "safety")
                 self.stop()
                 self._print_summary("FAILED")
                 return 1
-            self._status_for_checkpoint = "SUCCESS"
-            self._exit_reason = "ok"
+            self._set_terminal_status("SUCCESS", "ok")
             self.stop()
             # stop() records a failed final-artifact save; a run that could not
             # persist its final checkpoint did not succeed (ZC-143).
@@ -3300,8 +3367,7 @@ class Phase4Orchestrator:
     def _handle_unexpected_error(self, e: Exception) -> int:
         """Clean up after an unhandled exception and report it (always logs the traceback)."""
         logger.exception("Phase 4 run failed: %s", e)
-        self._status_for_checkpoint = "FAILED"
-        self._exit_reason = "error"
+        self._set_terminal_status("FAILED", "error")
         self.stop()
         emit_error(
             error_block(
@@ -3419,8 +3485,7 @@ class Phase4Orchestrator:
             self._event("SHUTDOWN", f"final checkpoint failed: {exc}")
             # ZC-143: a run that could not persist its final artifact did not
             # succeed; report FAILED and exit non-zero.
-            self._status_for_checkpoint = "FAILED"
-            self._exit_reason = "final_checkpoint_save_failed"
+            self._set_terminal_status("FAILED", "final_checkpoint_save_failed")
             self._final_checkpoint_failed = True
         try:
             # F-15: Ensure at least one telemetry row is logged and durably flushed before close
