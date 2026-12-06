@@ -922,16 +922,32 @@ def is_checkpoint_disqualified(path, *, repo_root=None) -> bool:
 
     Loaders call this before serving weights so a quarantined checkpoint cannot
     be reintroduced through an explicit path.
+
+    S15-F04: the screen is fail-open by design (an unreadable quarantine
+    registry must not block every load), but the degradation is no longer
+    silent — an infrastructure failure that skips the screen is logged at
+    WARNING so operators can see that a disqualified artifact may be served.
     """
     p = Path(path)
     if not p.is_file():
         return False
-    try:
-        sha = compute_file_sha256(p)
-    except OSError:
+    sha = compute_file_sha256(p)
+    if not sha:
+        logger.warning(
+            "Checkpoint disqualification screen skipped for %s: SHA-256 could "
+            "not be computed (unreadable file); the artifact is served "
+            "unscreened.",
+            p,
+        )
         return False
     try:
         manager = QuarantineManager(repo_root=repo_root)
-    except Exception:  # pragma: no cover - unreadable registry must not block loads
+    except Exception as e:  # pragma: no cover - unreadable registry must not block loads
+        logger.warning(
+            "Checkpoint disqualification screen skipped for %s: quarantine "
+            "registry unavailable (%s); the artifact is served unscreened.",
+            p,
+            e,
+        )
         return False
     return manager.is_disqualified_hash(sha)

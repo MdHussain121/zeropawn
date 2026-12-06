@@ -32,6 +32,7 @@ Registry file: ``docs/checkpoint_registry.json`` (tracked in the repository;
 from __future__ import annotations
 
 import json
+import re
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -178,7 +179,17 @@ def load_registry(repo_root: str | Path = ".") -> Dict[str, Any]:
             "scripts/validate_checkpoints.py --write to create it from the "
             "current artifacts."
         )
-    return json.loads(reg_path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(reg_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        # S14-F09: a corrupt/truncated registry (hand-edited copy, torn write
+        # predating the atomic-write fix) must fail closed with the module's
+        # actionable message instead of a raw JSONDecodeError traceback.
+        raise DefaultCheckpointError(
+            f"Checkpoint registry at {reg_path} is corrupt (invalid JSON: {e}). "
+            "Restore it from version control or regenerate it with "
+            "scripts/validate_checkpoints.py --write."
+        ) from e
 
 
 def registry_path(repo_root: str | Path = ".") -> Path:
@@ -513,12 +524,26 @@ def verify_checkpoint_identity(
             "entry_id": same_path.get("id"),
             "detail": "registry entry is 'verified' but records no sha256",
         }
+    if status == "verified":
+        return {
+            "status": "verified",
+            "sha256": sha,
+            "entry_id": same_path.get("id"),
+            "role": same_path.get("role"),
+            "designated_warm_start": bool(same_path.get("designated_warm_start", False)),
+        }
+    # S14-F01: only genuinely verified entries may carry the 'verified'
+    # label.  Any other registry status (curator-added 'unverified' /
+    # 'deprecated' / 'superseded', or a typo like 'verifed') is echoed
+    # fail-closed instead of being silently blessed; consumers refuse the
+    # known-bad statuses and surface unknown ones in their [IDENTITY] logs.
     return {
-        "status": "verified",
+        "status": status or "unverified",
         "sha256": sha,
         "entry_id": same_path.get("id"),
         "role": same_path.get("role"),
         "designated_warm_start": bool(same_path.get("designated_warm_start", False)),
+        "detail": f"registry entry status {status!r} is not 'verified'",
     }
 
 
@@ -886,7 +911,16 @@ def resolve_default_checkpoint(
             f"{detail}\n" + _recovery_hint(repo_root)
         )
 
-    eligible.sort(key=lambda e: str(e.get("id", "")), reverse=True)
+    # S14-F10: the documented tie-break is "highest registry id wins (ids are
+    # assigned in designation order)".  Raw string order only matches that
+    # while ids share a fixed zero-padded width ("ckpt-100" < "ckpt-99"
+    # lexicographically); sort on the id's numeric component instead.
+    def _id_sort_key(e: Dict[str, Any]) -> tuple:
+        eid = str(e.get("id", ""))
+        m = re.search(r"\d+", eid)
+        return (int(m.group()) if m else -1, eid)
+
+    eligible.sort(key=_id_sort_key, reverse=True)
     if len(eligible) > 1:
         logger.warning(
             "Multiple designated checkpoints in the registry (%s); selecting %s "
