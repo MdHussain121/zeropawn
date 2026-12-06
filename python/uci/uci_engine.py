@@ -1482,6 +1482,25 @@ class UCIEngine:
             self.prev_moves_at_search = None
 
         elif cmd == "go":
+            # S13-F05: the search-finish guard must precede ANY native game
+            # access — this handler reads self.game below (side_to_move(), and
+            # via _go_search_limits legal_moves_uci()/string_to_action())
+            # while a live search walks those objects with the GIL released
+            # (the module's own F-03 invariant). Waiting first also means a
+            # `go` arriving during a stalled search is refused before any of
+            # that happens.
+            #
+            # Wait for any in-flight search BEFORE mutating the ponder flags:
+            # clearing _is_pondering first made a still-running ponder search
+            # believe a ponderhit arrived (ZC-215); the ponder-flag mutation
+            # further down still runs after this wait.
+            if not self._wait_for_running_search():
+                logger.error(
+                    "Refusing 'go': previous search has not finished; its bestmove "
+                    "will be emitted when it completes"
+                )
+                return True
+
             side = self.game.side_to_move()
 
             args = tokens[1:]
@@ -1535,15 +1554,6 @@ class UCIEngine:
                 max_depth = 0
             for note in limit_notes:
                 self._write_stdout(f"info string {note}\n")
-            # Wait for any in-flight search BEFORE mutating the ponder flags:
-            # clearing _is_pondering first made a still-running ponder search
-            # believe a ponderhit arrived (ZC-215).
-            if not self._wait_for_running_search():
-                logger.error(
-                    "Refusing 'go': previous search has not finished; its bestmove "
-                    "will be emitted when it completes"
-                )
-                return True
 
             if arg_dict.get("ponder"):
                 self._is_pondering = True
