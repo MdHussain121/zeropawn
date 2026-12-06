@@ -512,6 +512,10 @@ class BenchmarkRunner:
         prev_train_steps = 0
 
         counted_rows: List[Dict[str, Any]] = []
+        # S17-F04: a watchdog halt must be visible in the trial summary and the
+        # aggregated result — a watchdog-truncated trial is NOT a normal short
+        # trial, and A/B tooling must be able to exclude it from means.
+        watchdog_event: Optional[Dict[str, Any]] = None
 
         try:
             while True:
@@ -616,6 +620,12 @@ class BenchmarkRunner:
                     emit_report(
                         event_line("WATCHDOG", f"RSS {proc_rss_mb:.0f}MB > 6000MB; halting")
                     )
+                    watchdog_event = {
+                        "reason": "proc_rss_mb",
+                        "rss_mb": round(proc_rss_mb, 1),
+                        "free_ram_mb": round(free_ram_mb, 1),
+                        "at_sec": round(elapsed_total, 1),
+                    }
                     break
                 if free_ram_mb < self.watchdog_free_ram_mb:
                     logger.critical(
@@ -625,6 +635,12 @@ class BenchmarkRunner:
                     emit_report(
                         event_line("WATCHDOG", f"free RAM {free_ram_mb:.0f}MB < 2000MB; halting")
                     )
+                    watchdog_event = {
+                        "reason": "free_ram_mb",
+                        "rss_mb": round(proc_rss_mb, 1),
+                        "free_ram_mb": round(free_ram_mb, 1),
+                        "at_sec": round(elapsed_total, 1),
+                    }
                     break
 
                 elapsed_phase = (
@@ -807,6 +823,11 @@ class BenchmarkRunner:
             )
         )
         summary = self._summarize_rows(counted_rows)
+        if watchdog_event is not None:
+            # S17-F04: surface the halt so consumers (ab_bench, bench_pipelined,
+            # sweep_dispatcher_timeout) can flag/exclude this trial instead of
+            # silently averaging partial counted rows.
+            summary["watchdog_triggered"] = watchdog_event
         summary["mem_start"] = mem_start
         summary["mem_end"] = mem_end
         summary["gil_summary"] = gil_summary
@@ -875,6 +896,11 @@ class BenchmarkRunner:
             "full_sims": self.full_sims,
             "fast_sims": self.fast_sims,
             "full_search_prob": self.full_search_prob,
+            # S17-F04: top-level watchdog accounting so a safety halt is visible
+            # without inspecting per-trial summaries.
+            "watchdog_triggered_trials": sum(
+                1 for ts in trial_summaries if ts.get("watchdog_triggered")
+            ),
             "trial_summaries": trial_summaries,
             "aggregated": aggregated,
             "timestamp": datetime.now().isoformat(),
