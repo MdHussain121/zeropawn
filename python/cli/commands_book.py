@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 
 import chess
@@ -370,6 +371,19 @@ def run_book_evaluate(args: argparse.Namespace) -> int:
                         needed = max(0, int(original_freq) - len(ev.distinct_game_ids))
                         for i in range(needed):
                             ev.distinct_game_ids.add(f"reconstructed_{uci}_{i}")
+                    # Preserve previously recorded Stockfish soundness evidence
+                    # (S05-F20). Dropping it re-qualifies stockfish-qualified
+                    # moves (freq < min_game_frequency) as "pending", and the
+                    # include_all=False re-export then silently deletes them
+                    # from the canonical book.
+                    if ev_dict.get("stockfish_evaluated"):
+                        ev.stockfish_evaluated = True
+                        if ev.stockfish_cp is None:
+                            ev.stockfish_cp = ev_dict.get("stockfish_cp")
+                        if ev.stockfish_mate is None:
+                            ev.stockfish_mate = ev_dict.get("stockfish_mate")
+                        if ev.stockfish_sound is None:
+                            ev.stockfish_sound = ev_dict.get("stockfish_sound")
 
     evaluator = StockfishSoundnessEvaluator(nodes=args.nodes)
     print_info(
@@ -384,7 +398,19 @@ def run_book_evaluate(args: argparse.Namespace) -> int:
         f"Stockfish evaluation finished: {res['moves_evaluated']} moves evaluated, {res['sound_moves_found']} sound moves found (cache size={res['cache_size']})."
     )
 
-    corpus.export_curated_db(book_path, include_all=False)
+    # Atomic replace (S05-F20): export to a temp file first so a mid-write
+    # failure (disk full, decode error) cannot leave a truncated/corrupt
+    # canonical book behind.
+    tmp_export = book_path.with_name(book_path.name + ".tmp")
+    try:
+        corpus.export_curated_db(tmp_export, include_all=False)
+        os.replace(tmp_export, book_path)
+    finally:
+        if tmp_export.exists():
+            try:
+                tmp_export.unlink()
+            except OSError:
+                pass
     print_success(f"Updated curated opening book at {book_path}")
     return 0
 
