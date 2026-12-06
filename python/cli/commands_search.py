@@ -125,7 +125,13 @@ def run_search(args: argparse.Namespace) -> int:
             print_error(str(e))
             return 1
     model = None
-    if ckpt_path and Path(ckpt_path).is_file():
+    if ckpt_path:
+        if not Path(ckpt_path).is_file():
+            # Fail closed (S06-F01): a requested checkpoint that does not exist
+            # must never silently degrade to the uniform-policy evaluator. The
+            # explicit '' request is the only way to run model-less.
+            print_error(f"Checkpoint not found: {ckpt_path}")
+            return 1
         try:
             model, _ = load_engine_model(ckpt_path, device=device)
             model.eval()
