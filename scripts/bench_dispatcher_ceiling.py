@@ -72,25 +72,16 @@ class StubGameWorker:
         k = self.burst_k
 
         while self.running and time.time() < end_time and self.aggregator.running:
-            # Issue K requests
+            # Issue K requests as one burst (S17-F01: through the aggregator's
+            # PUBLIC synthetic-submit path — the old stub poked `pending` with
+            # the pre-ZC-149 3-tuple/2-slot contract, so every flush that left
+            # items pending died on IndexError and the script could not run).
             t0 = time.perf_counter()
-            boxes = [[None, None] for _ in range(k)]
-            events = [threading.Event() for _ in range(k)]
+            handles = [self.aggregator.submit_synthetic(self.dummy_state) for _ in range(k)]
 
-            with self.aggregator.lock:
-                for i in range(k):
-                    self.aggregator.pending.append((self.dummy_state, boxes[i], events[i]))
-                need_flush = len(self.aggregator.pending) >= self.aggregator.max_batch_size
-                if not need_flush:
-                    self.aggregator.cond.notify()
-            if need_flush:
-                with self.aggregator._window_lock:
-                    self.aggregator.flush_capacity_count += 1
-                self.aggregator._flush_locked()
-
-            # Wait for each request event individually and measure turnaround latency from dispatch (ZC-149)
-            for evt in events:
-                if not evt.wait(timeout=10.0):
+            # Wait for each request individually and measure turnaround latency from dispatch (ZC-149)
+            for handle in handles:
+                if not handle.wait(timeout=10.0):
                     # A dropped request was previously recorded as a ~10 s latency,
                     # dominating the percentiles (ZC-043).
                     self.timed_out_requests += 1
@@ -188,6 +179,8 @@ def run_burst_trial(
     # cpu_unboxing is the CPU overhead of converting tensor -> numpy / python list and setting events
     est_unbox_ms = max(0.0, mean_lat - avg_inference_latency_ms)
 
+    # S17-F07: public counter snapshot instead of reading private attrs.
+    agg_counters = aggregator.snapshot_counters()
     res = {
         "burst_k": burst_k,
         "num_games": num_games,
@@ -204,8 +197,8 @@ def run_burst_trial(
         "inference_latency_ms": round(avg_inference_latency_ms, 2),
         f"{device_type}_inference_latency_ms": round(avg_inference_latency_ms, 2),
         "estimated_unbox_wait_ms": round(est_unbox_ms, 2),
-        "timeout_flushes": aggregator.flush_timeout_count,
-        "capacity_flushes": aggregator.flush_capacity_count,
+        "timeout_flushes": agg_counters["flush_timeout_count"],
+        "capacity_flushes": agg_counters["flush_capacity_count"],
         "timed_out_requests": sum(w.timed_out_requests for w in workers),
         "warmup_sec": round(warmup_sec, 2),
     }
