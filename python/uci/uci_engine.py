@@ -322,7 +322,14 @@ class UCIEngine:
             if tm is not None and tp_key is not None:
                 # SearchTimeManager applies its own movetime margin (0.9).
                 # ZC-224: Allow simulation cap to scale down to 1.
-                sims = max(1, min(10000, tm.sims_for_budget(tp_key, movetime_ms, "movetime")))
+                # S13-F03: the hardcoded 10,000 ceiling truncated go movetime
+                # on fast hardware (rate > ~1250 sims/s aborted at 3-7 s
+                # instead of honoring the requested budget). The returned
+                # wall-clock deadline is the real bound; the sim ceiling now
+                # scales with the measured rate, floored at 10,000, so the
+                # deadline binds first.
+                sims_cap = max(10000, int(rate * (movetime_ms / 1000.0)))
+                sims = max(1, min(sims_cap, tm.sims_for_budget(tp_key, movetime_ms, "movetime")))
             else:
                 sims = max(1, int((budget_ms / 1000.0) * rate))
             return (sims, now + budget_ms / 1000.0, False)
@@ -353,7 +360,11 @@ class UCIEngine:
                 # with the /40 movestogo clamp; SearchTimeManager applies the
                 # soft 0.8 clock margin.
                 # ZC-224: Allow simulation cap to scale down to 1.
-                sims = max(1, min(10000, tm.sims_for_budget(tp_key, allocated_ms, "clock")))
+                # S13-F03: scale the ceiling with the measured rate (floored
+                # at 10,000) so clocked budgets are not truncated on fast
+                # hardware; the deadline remains the real bound.
+                sims_cap = max(10000, int(rate * (allocated_ms / 1000.0)))
+                sims = max(1, min(sims_cap, tm.sims_for_budget(tp_key, allocated_ms, "clock")))
             else:
                 sims = max(1, int((allocated_ms / 1000.0) * rate))
             return (sims, now + allocated_ms / 1000.0, False)
