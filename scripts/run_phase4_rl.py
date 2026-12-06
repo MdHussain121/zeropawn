@@ -583,8 +583,16 @@ class Phase4Orchestrator:
             openings_p = _repo_root / openings_p
         self.openings_path = openings_p
 
-        stockfish_p = Path(stockfish_path)
-        if not stockfish_p.is_file() and (_repo_root / stockfish_p).is_file():
+        # S16-F01: the ctor default is None (design intent: fall through to
+        # MatchRunner/StockfishPlayer's own get_default_stockfish_path()
+        # resolution). Path(None) raised TypeError, killing every standalone
+        # launch before any work — preserve None instead of wrapping it.
+        stockfish_p = Path(stockfish_path) if stockfish_path else None
+        if (
+            stockfish_p is not None
+            and not stockfish_p.is_file()
+            and (_repo_root / stockfish_p).is_file()
+        ):
             stockfish_p = _repo_root / stockfish_p
         self.stockfish_path = stockfish_p
         self.stockfish_nodes = stockfish_nodes
@@ -3772,6 +3780,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--stockfish-path",
+        type=str,
+        default=None,
+        help=(
+            "Path to the Stockfish binary for eval/promotion matches (default: unset, "
+            "which lets MatchRunner resolve STOCKFISH_PATH env, tools/ candidates, or PATH)"
+        ),
+    )
+    parser.add_argument(
         "--stockfish-nodes",
         type=int,
         default=1000,
@@ -3908,6 +3925,7 @@ def main() -> None:
             watchdog_rss_gb=args.watchdog_rss_gb,
             watchdog_free_ram_gb=args.watchdog_free_ram_gb,
             max_wait_ms=args.max_wait_ms,
+            stockfish_path=args.stockfish_path,
             stockfish_nodes=args.stockfish_nodes,
             stockfish_elo=None if args.stockfish_full_strength else args.stockfish_elo,
             promotion_sprt_max_games=args.promotion_sprt_max_games,
@@ -3967,6 +3985,7 @@ def main() -> None:
             watchdog_rss_gb=args.watchdog_rss_gb,
             watchdog_free_ram_gb=args.watchdog_free_ram_gb,
             max_wait_ms=args.max_wait_ms,
+            stockfish_path=args.stockfish_path,
             stockfish_nodes=args.stockfish_nodes,
             stockfish_elo=None if args.stockfish_full_strength else args.stockfish_elo,
             promotion_sprt_max_games=args.promotion_sprt_max_games,
