@@ -181,11 +181,16 @@ def run_preset_exec(args: argparse.Namespace) -> int:
             command_name=getattr(sub_args, "command", "") or (cmd_tokens[0] if cmd_tokens else ""),
             cli_args=sub_args,
             preset_dict=p,
-            config_path=getattr(sub_args, "config", None),
+            # S03-F08: the operator's global --config (parsed onto the presets
+            # namespace) must apply here too — the stored preset tokens never
+            # carry it, so sub_args.config alone would silently resolve the
+            # default config file instead.
+            config_path=getattr(sub_args, "config", None) or getattr(args, "config", None),
             # Only user-supplied overrides are Tier 1. Passing the preset's own
             # expanded tokens as raw_argv promoted preset values above
             # ZEROPAWN_* environment variables (ZC-029).
             raw_argv=list(getattr(args, "extra_args", None) or []),
+            parser=parser,
         )
         setattr(sub_args, "_resolved_config", resolved)
         propagate_resolved_to_args(resolved, sub_args, parser=parser)

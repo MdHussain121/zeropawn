@@ -343,6 +343,39 @@ def with_global_config(tokens: List[str], config_path: Optional[str]) -> List[st
     return ["--config", str(config_path), *tokens]
 
 
+def build_operation_tokens(op: OperationDef, params: Dict[str, Any]) -> List[str]:
+    """Map user-visible parameters onto the operation's command-line flags.
+
+    S03-F03: bool (store_true-backed) arguments append their flag whenever the
+    final value is truthy — regardless of how it compares to the op-registry
+    default.  The previous `val != default` gate left a boolean whose registry
+    default was True but whose parser flag was `store_true` (parser default
+    False) permanently inert: it could neither be enabled (val == default ->
+    no token) nor disabled.  Non-bool arguments are emitted only when they
+    differ from the registered default or are required, so Quick Run with
+    Defaults stays token-identical to the bare command (S03-F04).
+    """
+    tokens: List[str] = []
+    for arg_def in op.arguments:
+        val = params.get(arg_def.name, arg_def.default)
+        if getattr(arg_def, "is_positional", False):
+            if val is not None and str(val).strip() != "":
+                tokens.append(str(val))
+            elif arg_def.default is not None and str(arg_def.default).strip() != "":
+                tokens.append(str(arg_def.default))
+        elif arg_def.type == "bool":
+            if val:
+                tokens.append(arg_def.flag)
+        elif val != arg_def.default or arg_def.required:
+            if val is not None:
+                if arg_def.flag == "--inputs" and isinstance(val, str) and " " in val:
+                    tokens.append(arg_def.flag)
+                    tokens.extend(val.split())
+                else:
+                    tokens.extend([arg_def.flag, str(val)])
+    return tokens
+
+
 def execute_operation_from_interactive(
     op: OperationDef,
     params: Dict[str, Any],
@@ -375,24 +408,9 @@ def execute_operation_from_interactive(
             tokens.append(part)
 
     # Map parameters to command flags / positional arguments
-    for arg_def in op.arguments:
-        val = params.get(arg_def.name, arg_def.default)
-        if getattr(arg_def, "is_positional", False):
-            if val is not None and str(val).strip() != "":
-                tokens.append(str(val))
-            elif arg_def.default is not None and str(arg_def.default).strip() != "":
-                tokens.append(str(arg_def.default))
-        else:
-            if val != arg_def.default or arg_def.required:
-                if arg_def.type == "bool":
-                    if val:
-                        tokens.append(arg_def.flag)
-                elif val is not None:
-                    if arg_def.flag == "--inputs" and isinstance(val, str) and " " in val:
-                        tokens.append(arg_def.flag)
-                        tokens.extend(val.split())
-                    else:
-                        tokens.extend([arg_def.flag, str(val)])
+    # (S03-F03/S03-F04: shared builder — bool flags emit on truthiness,
+    # non-bool flags only when they differ from the parser-accurate default).
+    tokens.extend(build_operation_tokens(op, params))
 
     # Target subparser inspection for intelligent checkpoint appending (S5-04):
     # the injection consults the real parser (via the operations/parser
@@ -465,6 +483,7 @@ def execute_operation_from_interactive(
             preset_dict=preset_dict,
             config_path=getattr(sub_args, "config", None),
             raw_argv=tokens,
+            parser=parser,
         )
         setattr(sub_args, "_resolved_config", resolved)
         propagate_resolved_to_args(resolved, sub_args, parser=parser)
@@ -510,6 +529,10 @@ def launch_preset_quick(preset_id: str) -> int:
     # Single-source token builder (S5-03): identical to the tokens validated
     # at save time and to the `presets run` path.
     tokens = preset_launch_tokens(p)
+    # S03-F08: honour the interactive menu's global --config here too, like
+    # every other launch path (ZC-031 threads _INTERACTIVE_CONFIG_PATH into
+    # the operation path; Path A silently dropped it).
+    tokens = with_global_config(tokens, _INTERACTIVE_CONFIG_PATH)
 
     console.print(
         Panel(
@@ -530,6 +553,7 @@ def launch_preset_quick(preset_id: str) -> int:
             preset_dict=p,
             config_path=getattr(sub_args, "config", None),
             raw_argv=tokens,
+            parser=parser,
         )
         setattr(sub_args, "_resolved_config", resolved)
         propagate_resolved_to_args(resolved, sub_args, parser=parser)
@@ -1064,6 +1088,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             preset_dict=preset_dict,
             config_path=getattr(args, "config", None),
             raw_argv=argv,
+            parser=parser,
         )
         setattr(args, "_resolved_config", resolved)
 

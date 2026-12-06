@@ -72,7 +72,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "concurrent_games",
                 "--concurrent-games",
                 "int",
-                48,
+                24,
                 "Number of concurrent self-play workers",
                 min_val=1,
                 max_val=128,
@@ -99,7 +99,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "batch_size",
                 "--batch-size",
                 "int",
-                256,
+                512,
                 "Training batch size for neural network updates",
                 min_val=16,
                 max_val=2048,
@@ -684,7 +684,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "workers",
                 "--workers",
                 "int",
-                1,
+                4,
                 "Concurrent match worker threads",
                 min_val=1,
                 max_val=32,
@@ -1032,7 +1032,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "mcts_puzzles",
                 "--mcts-puzzles",
                 "int",
-                20,
+                50,
                 "Number of puzzles evaluated with MCTS",
                 min_val=0,
                 max_val=10000,
@@ -1077,7 +1077,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "human_guess",
                 "--human-guess",
                 "bool",
-                True,
+                False,
                 "Guess moves interactively before seeing AI solution",
             ),
         ],
@@ -1707,7 +1707,7 @@ OPERATIONS_REGISTRY: List[OperationDef] = [
                 "weights_only",
                 "--weights-only",
                 "bool",
-                True,
+                False,
                 "Strip optimizer, scheduler, and RNG state",
             ),
         ],
@@ -2041,6 +2041,25 @@ def enrich_operations_registry_from_parser() -> None:
                     num_existing_pos = len(
                         [a for a in op.arguments if getattr(a, "is_positional", False)]
                     )
+                    # S03-F04: single-source existing literal defaults from the
+                    # live parser catalog so "Quick Run with Defaults" runs with
+                    # the same values as the bare command.  Required arguments
+                    # keep their curated sample values (the parser default is
+                    # None for required flags) and positionals are untouched.
+                    meta_by_flag: Dict[str, Any] = {}
+                    for m in node.arguments:
+                        if m.is_inherited:
+                            continue
+                        for f in m.flags or ():
+                            meta_by_flag.setdefault(f, m)
+                        meta_by_flag.setdefault(m.name, m)
+                    for a in op.arguments:
+                        if getattr(a, "is_positional", False) or a.required:
+                            continue
+                        meta = meta_by_flag.get(a.flag) or meta_by_flag.get(a.name)
+                        if meta is None or (meta.required and meta.default is None):
+                            continue
+                        a.default = meta.default
                     for arg_meta in node.arguments:
                         if arg_meta.is_inherited:
                             continue

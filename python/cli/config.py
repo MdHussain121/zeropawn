@@ -163,6 +163,13 @@ class ConfigField:
             return None
         if self.type_name == "int":
             try:
+                # S03-F15: int() silently truncates a fractional float (3.7 -> 3);
+                # say so loudly instead of altering the value invisibly.
+                if isinstance(val, float) and not val.is_integer():
+                    emit_config_warning(
+                        f"Truncating fractional value {val!r} for integer field "
+                        f"'{self.key}' to {int(val)}."
+                    )
                 return int(val)
             except (ValueError, TypeError):
                 return val
@@ -1343,7 +1350,24 @@ def _candidate_attrs(cf: ConfigField) -> Tuple[Tuple[str, str], ...]:
     return tuple(candidates)
 
 
-def _cli_tier_value(cf: ConfigField, cli_dict: Dict[str, Any]) -> Any:
+def _attr_flags_typed(cf: ConfigField, attr: str, typed_flags: Set[str]) -> bool:
+    """True when at least one flag that actually writes ``attr`` was typed."""
+    if attr == cf.alias and f"--{cf.alias.replace('_', '-')}" in typed_flags:
+        return True
+    if attr == cf.key and f"--{cf.key.replace('.', '-')}" in typed_flags:
+        return True
+    for flag in cf.cli_flags:
+        if flag in typed_flags and flag.lstrip("-").replace("-", "_") == attr:
+            return True
+    return False
+
+
+def _cli_tier_value(
+    cf: ConfigField,
+    cli_dict: Dict[str, Any],
+    allowed_attrs: Optional[Set[str]] = None,
+    typed_flags: Optional[Set[str]] = None,
+) -> Any:
     """Extract the CLI-tier value for ``cf`` from a parsed-namespace dict.
 
     Positive candidates resolve to the first non-None attribute (alias, key,
@@ -1353,10 +1377,21 @@ def _cli_tier_value(cf: ConfigField, cli_dict: Dict[str, Any]) -> Any:
     eval.use_book=False; reading the truthy ``no_book`` dest directly would
     claim book usage was ENABLED, and the pre-fix code masked this by
     accident — it coerced eval.book_path's unrelated path string instead.)
+
+    ``allowed_attrs`` (S03-F17) restricts the readable dests to the ones the
+    field is authorized to propagate onto for the current command (the same
+    set ``_propagation_targets`` would write).  ``typed_flags`` (S03-F17)
+    additionally requires that the flag actually targeting a candidate dest
+    was typed: on ``puzzles`` the ``--batch-size`` token must not let the
+    reader fall back onto the unrelated ``mcts_batch_size`` dest's *default*.
     Returns ``_NO_CLI_VALUE`` when no candidate carries a value.
     """
     negated_hit = False
     for attr, transform in _candidate_attrs(cf):
+        if allowed_attrs is not None and attr not in allowed_attrs:
+            continue
+        if typed_flags is not None and not _attr_flags_typed(cf, attr, typed_flags):
+            continue
         if attr not in cli_dict or cli_dict[attr] is None:
             continue
         if transform == "negate":
@@ -1556,6 +1591,7 @@ def resolve_configuration(
     preset_dict: Optional[Dict[str, Any]] = None,
     config_path: Optional[Union[str, Path]] = None,
     raw_argv: Optional[List[str]] = None,
+    parser: Optional[argparse.ArgumentParser] = None,
 ) -> ResolvedConfiguration:
     """Derive effective configuration honoring strict 5-tier precedence:
 
@@ -1564,8 +1600,18 @@ def resolve_configuration(
     Tier 3: Explicitly selected preset parameters (--preset)
     Tier 4: Configuration file values (configs/config.json)
     Tier 5 (Lowest): Built-in defaults
+
+    When ``parser`` is supplied, the typed command token is canonicalized via
+    its subparser registry (S03-F06) so the resolved-config display, the
+    COMMAND_SHORT_FLAGS lookup, CLI-tier scoping (S03-F17) and propagation all
+    share one canonical command name (``mcts``/``think`` -> ``search``).
     """
     records: Dict[str, ProvenanceRecord] = {}
+
+    # S03-F06: canonicalize the typed command token before it reaches the
+    # display filter, the short-flag table, or any per-command scoping.
+    if command_name and parser is not None:
+        command_name = _canonical_command_name(parser, command_name.split()[0])
 
     # Tier 4: Config file
     file_settings = load_config_file(config_path)
@@ -1623,21 +1669,27 @@ def resolve_configuration(
                     break
 
         # Check Tier 3: Preset parameter
+        # S03-F02: an invalid preset value must fall back to the next lower
+        # tier (the already-resolved config-file value), not to the built-in
+        # default, and must not claim the preset tier in the provenance when
+        # it was rejected (mirrors the env tier's ZC-229 behavior).
+        preset_raw: Any = None
         if cf.alias in preset_params:
-            effective_val = _coerce_tier_value(cf, preset_params[cf.alias], "preset")
-            source = "preset"
-            is_override = True
+            preset_raw = preset_params[cf.alias]
         elif cf.key in preset_params:
-            effective_val = _coerce_tier_value(cf, preset_params[cf.key], "preset")
-            source = "preset"
-            is_override = True
+            preset_raw = preset_params[cf.key]
         elif cf.key == "eval.mcts_sims":
             for extra in ("simulations", "sims"):
                 if extra in preset_params:
-                    effective_val = _coerce_tier_value(cf, preset_params[extra], "preset")
-                    source = "preset"
-                    is_override = True
+                    preset_raw = preset_params[extra]
                     break
+        if preset_raw is not None:
+            coerced = _coerce_tier_value(cf, preset_raw, "preset", fallback=effective_val)
+            is_valid, _ = cf.validate(preset_raw)
+            if is_valid:
+                effective_val = coerced
+                source = "preset"
+                is_override = True
 
         # Check Tier 2: Environment variables (ZEROPAWN_* with fallback to legacy env vars)
         env_names = [
@@ -1651,15 +1703,18 @@ def resolve_configuration(
             if env_val is not None:
                 is_valid, err = cf.validate(env_val)
                 if not is_valid:
-                    # Emit warning but preserve lower-tier setting (config file / preset / default) (ZC-229)
+                    # Emit warning but preserve lower-tier setting (config file / preset / default) (ZC-229).
+                    # S03-F15: keep scanning the remaining spellings so an invalid
+                    # canonical form does not shadow a valid alias form
+                    # (first-VALID-match wins, not first-present-match).
                     emit_config_warning(
                         f"Ignoring invalid environment variable {env_name} value for '{cf.key}': {env_val!r} ({err}) — "
                         f"falling back to lower-tier setting {effective_val!r}."
                     )
-                else:
-                    effective_val = cf.coerce(env_val)
-                    source = "env"
-                    is_override = True
+                    continue
+                effective_val = cf.coerce(env_val)
+                source = "env"
+                is_override = True
                 break
 
         # Check Tier 1: Explicit CLI arguments
@@ -1680,27 +1735,66 @@ def resolve_configuration(
         # limitation: argparse prefix abbreviations (e.g. ``--dev`` for
         # ``--device``) are not detected and keep the historical behavior.
         if explicit_flags:
-            matched = False
-            for flag in cf.cli_flags:
-                if flag in explicit_flags:
-                    matched = True
-                    break
-            if not matched:
-                dash_alias = f"--{cf.alias.replace('_', '-')}"
-                dash_key = f"--{cf.key.replace('.', '-')}"
-                if dash_alias in explicit_flags or dash_key in explicit_flags:
-                    matched = True
-            if not matched:
-                scoped = COMMAND_SHORT_FLAGS.get(command_name, {}).get(cf.key, ())
-                if any(flag in explicit_flags for flag in scoped):
-                    matched = True
+            # S03-F17: scope CLI-tier detection to fields the canonical
+            # command actually consumes (its applicable_workflows display list
+            # or its explicit propagate_attrs authorization).  A flag token
+            # shared across parsers with different meanings (--batch-size on
+            # puzzles is the policy-eval batch) must not mark an unrelated
+            # field (training.batch_size) as a CLI override for this command.
+            # The gate needs a CANONICAL command name: it only applies when a
+            # parser was supplied so typed aliases (mcts/think) could be
+            # canonicalized above; an empty command_name or parser-less
+            # programmatic calls keep the historical unscoped behavior.
+            consumes_command = True
+            if command_name and parser is not None:
+                workflows = cf.applicable_workflows
+                consumes_command = (
+                    command_name in workflows
+                    or "all" in workflows
+                    or (cf.propagate_attrs is not None and command_name in cf.propagate_attrs)
+                )
+            if consumes_command:
+                matched = False
+                matched_via_scoped = False
+                for flag in cf.cli_flags:
+                    if flag in explicit_flags:
+                        matched = True
+                        break
+                if not matched:
+                    dash_alias = f"--{cf.alias.replace('_', '-')}"
+                    dash_key = f"--{cf.key.replace('.', '-')}"
+                    if dash_alias in explicit_flags or dash_key in explicit_flags:
+                        matched = True
+                if not matched:
+                    scoped = COMMAND_SHORT_FLAGS.get(command_name, {}).get(cf.key, ())
+                    if any(flag in explicit_flags for flag in scoped):
+                        matched = True
+                        matched_via_scoped = True
 
-            if matched:
-                cli_val = _cli_tier_value(cf, cli_dict)
-                if cli_val is not _NO_CLI_VALUE:
-                    effective_val, source, is_override = _apply_cli_override(
-                        cf, cli_val, effective_val, source, is_override
+                if matched:
+                    # S03-F17: only read the CLI value from dests the field is
+                    # authorized to propagate onto for this command (mirrors
+                    # _propagation_targets), and only when the flag actually
+                    # targeting that dest was typed — a shared flag token
+                    # (puzzles' --batch-size) must not let the reader fall back
+                    # onto an unrelated dest's parser default.  Scoped short
+                    # flags (COMMAND_SHORT_FLAGS) are a curated mapping, so a
+                    # scoped match reads the authorized dests directly.
+                    allowed_attrs: Optional[Set[str]] = None
+                    if cf.propagate_attrs:
+                        spec = cf.propagate_attrs.get(command_name) or cf.propagate_attrs.get("*")
+                        if spec is not None:
+                            allowed_attrs = {attr for attr, _ in spec}
+                    cli_val = _cli_tier_value(
+                        cf,
+                        cli_dict,
+                        allowed_attrs=allowed_attrs,
+                        typed_flags=None if matched_via_scoped else explicit_flags,
                     )
+                    if cli_val is not _NO_CLI_VALUE:
+                        effective_val, source, is_override = _apply_cli_override(
+                            cf, cli_val, effective_val, source, is_override
+                        )
         elif raw_argv is None and cli_dict:
             # S5-01 / ZC-230: When raw_argv is None, preserve explicit dictionary or
             # Namespace keys passed directly (e.g. in tests or programmatic invocation).

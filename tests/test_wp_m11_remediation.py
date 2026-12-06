@@ -129,23 +129,30 @@ class TestZC228WizardNegationFlags:
         assert "--verify" not in tokens
 
     def test_build_preset_tokens_omits_flag_when_default_true_kept(self):
-        op = get_operation_by_id("models_export")
+        # S03-F03 remediation note: models_export.weights_only previously
+        # carried a registry default of True while its parser flag is
+        # store_true (parser default False) — that inverted default was
+        # corrected to False, so this default=True ZC-228 pin moved to
+        # data_relabel.policy_targets (whose parser declares default=True
+        # explicitly).
+        op = get_operation_by_id("data_relabel")
         assert op is not None
-        # weights_only has default=True, required=False
-        arg = next(a for a in op.arguments if a.name == "weights_only")
+        # policy_targets has default=True, required=False
+        arg = next(a for a in op.arguments if a.name == "policy_targets")
         assert arg.default is True
         assert arg.required is False
 
-        # When kept at default True, neither --weights-only nor --no-weights-only is emitted
-        params = {"weights_only": True}
+        # When kept at default True, neither --policy-targets nor
+        # --no-policy-targets is emitted
+        params = {"policy_targets": True}
         tokens, note = build_preset_tokens(op, params, selected_model=None)
-        assert "--no-weights-only" not in tokens
-        assert "--weights-only" not in tokens
+        assert "--no-policy-targets" not in tokens
+        assert "--policy-targets" not in tokens
 
-        # When deselected (False), --no-weights-only is emitted
-        params_desel = {"weights_only": False}
+        # When deselected (False), --no-policy-targets is emitted
+        params_desel = {"policy_targets": False}
         tokens_desel, _ = build_preset_tokens(op, params_desel, selected_model=None)
-        assert "--no-weights-only" in tokens_desel
+        assert "--no-policy-targets" in tokens_desel
 
     def test_build_preset_tokens_emits_positive_flag_for_default_false(self):
         op = get_operation_by_id("data_download")
