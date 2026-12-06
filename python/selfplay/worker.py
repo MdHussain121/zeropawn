@@ -690,9 +690,13 @@ class WorkerBatchAggregator:
 
         policies = np.stack([np.asarray(rb[0], dtype=np.float32) for rb, _ in res_boxes], axis=0)
         values = np.array([float(rb[1]) for rb, _ in res_boxes], dtype=np.float32)
-        if self.mlh_enabled:
-            mlh = np.array([float(rb[3]) for rb, _ in res_boxes], dtype=np.float32)
-            return policies, values, mlh
+        # Audit S08-F02: always return exactly (policy_array, value_array).
+        # The ``search_batched`` binding hard-requires a 2-tuple ("batch_evaluator
+        # must return (policy_array, value_array)"), and the legacy batched path
+        # has no moves-left consumer — with ``mlh_enabled`` this used to return a
+        # 3-tuple that made EVERY batched search raise RuntimeError (a permanent
+        # invalid-game loop). The serial evaluator (evaluate_game_state) keeps
+        # its (policy, value, moves_left) contract, which the C++ search accepts.
         return policies, values
 
 
@@ -808,6 +812,7 @@ class SelfPlayGame:
         book_path: Optional[str] = None,
         book_policy: str = "weighted_blend",
         book_max_ply: int = 30,
+        mlh_weight: float = 0.0,
     ) -> None:
         self.game_id = game_id
         self.aggregator = aggregator
@@ -903,6 +908,11 @@ class SelfPlayGame:
                 self.opening_book = None
 
         # MCTS Config
+        # Audit S08-F01: the ADP-12 moves-left selection weight must be set on
+        # the config BEFORE the C++ MCTS objects are constructed — the C++
+        # stores MCTSConfig by copy, so a post-construction mutation never
+        # reaches the search (the MLH term silently stayed 0.0).
+        self.mlh_weight = float(mlh_weight)
         self.mcts_config = zeropawn_cpp.MCTSConfig()
         self.mcts_config.c_puct = c_puct
         self.mcts_config.fpu_reduction = fpu_reduction
@@ -911,6 +921,7 @@ class SelfPlayGame:
         self.mcts_config.dirichlet_alpha = dirichlet_alpha
         self.mcts_config.dirichlet_weight = dirichlet_weight
         self.mcts_config.seed = mcts_seed
+        self.mcts_config.mlh_weight = self.mlh_weight
         # LRU-bounded per-game cache (SR-03): replaces the old wholesale
         # clear() at 2048 entries — same memory envelope (~2048 x 18.7 KB per
         # game), but eviction is least-recently-used instead of forgetting
@@ -934,6 +945,9 @@ class SelfPlayGame:
         no_noise_cfg.seed = mcts_seed
         no_noise_cfg.nn_cache_cap = 2048
         no_noise_cfg.reuse_tree = _reuse_tree
+        # S08-F01: the no-noise tree must carry the same moves-left weight —
+        # it serves the fast-search plies where the MLH term also applies.
+        no_noise_cfg.mlh_weight = self.mlh_weight
         self._mcts_no_noise = zeropawn_cpp.MCTS(no_noise_cfg)
 
         # Game state
@@ -988,7 +1002,6 @@ class SelfPlayGame:
         from python.eval.match_runner import assert_search_mode_supported
 
         assert_search_mode_supported(self.search_mode, "SelfPlayGame.play_game")
-        noise_enabled = bool(self.mcts_config.add_noise)
         start_time = time.perf_counter()
         resigned = False
         resigned_side_white = None
@@ -1051,7 +1064,10 @@ class SelfPlayGame:
             # 2. Playout cap randomization
             is_full_search = self._rng.random() < self.full_search_prob
             num_sims = self.full_search_sims if is_full_search else self.fast_search_sims
-            self.mcts_config.add_noise = bool(noise_enabled and is_full_search)
+            # Noise governance (audit S08-F06): the dual-tree selection below is
+            # the SINGLE noise mechanism. Writing ``self.mcts_config.add_noise``
+            # here was dead code — the C++ trees read the config copy they were
+            # constructed with — and it corrupted the Python-side observable.
             active_mcts = (
                 self._mcts_no_noise
                 if (not is_full_search and self.mcts is self._mcts_with_noise)
@@ -1599,9 +1615,13 @@ class SelfPlayWorker:
                 book_path=self.book_path,
                 book_policy=self.book_policy,
                 book_max_ply=self.book_max_ply,
+                # Adoption ADP-12 (audit S08-F01): the opt-in MLH term is set
+                # on the game's MCTS configs BEFORE the C++ trees are
+                # constructed (SelfPlayGame.__init__), because the C++ MCTS
+                # stores its config by copy — a post-construction mutation
+                # never reaches the search.
+                mlh_weight=self.mlh_weight,
             )
-            # Adoption ADP-12: opt-in MLH term for this run (0 = untouched).
-            game.mcts_config.mlh_weight = self.mlh_weight
 
             with self.counter_lock:
                 self.active_games[thread_id] = game
