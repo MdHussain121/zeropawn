@@ -45,6 +45,19 @@ from python.eval.stats import (  # noqa: F401 — elo_interval is a deliberate r
 logger = logging.getLogger("match_runner")
 
 
+def _is_cuda_device(device: Any) -> bool:
+    """True for any CUDA device string ("cuda", "cuda:0", ...).
+
+    S13-F11: the evaluator closures gated autocast/channels_last on
+    ``device == "cuda"`` exact equality, so a caller passing ``cuda:0``
+    silently lost the bf16/channels-last path (numerics + perf drift).
+    ``python/eval/puzzles.py`` fixed the same defect for its autocast context
+    via ZC-149 (``torch.amp.autocast`` itself rejects an indexed device
+    string, so the context is built with the bare ``"cuda"`` kind).
+    """
+    return str(device).startswith("cuda")
+
+
 def _compute_material_balance(opening_fen: str, moves: list[str], engine_is_white: bool) -> int:
     """Compute material balance (engine - opponent) from pawn values (P=1, N=3, B=3, R=5, Q=9)."""
     try:
@@ -825,12 +838,12 @@ class MatchRunner:
         # move history; the former FEN round-trip zeroed the repetition plane.
         planes = zeropawn_cpp.encode_state(game)
         t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
-        if self.device == "cuda":
+        if _is_cuda_device(self.device):
             t = t.to(memory_format=torch.channels_last)
 
         autocast_ctx = (
             torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if self.device == "cuda"
+            if _is_cuda_device(self.device)
             else nullcontext()
         )
         with torch.no_grad():
@@ -854,12 +867,12 @@ class MatchRunner:
             )
         t = torch.from_numpy(np.ascontiguousarray(batch_planes, dtype=np.float32))
         t = t.view(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE).to(self.device, non_blocking=True)
-        if self.device == "cuda":
+        if _is_cuda_device(self.device):
             t = t.to(memory_format=torch.channels_last)
 
         autocast_ctx = (
             torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if self.device == "cuda"
+            if _is_cuda_device(self.device)
             else nullcontext()
         )
         with torch.no_grad():
@@ -883,12 +896,12 @@ class MatchRunner:
 
         batch_arr = np.stack(batch_planes)
         t = torch.from_numpy(batch_arr).to(self.device)
-        if self.device == "cuda":
+        if _is_cuda_device(self.device):
             t = t.to(memory_format=torch.channels_last)
 
         autocast_ctx = (
             torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if self.device == "cuda"
+            if _is_cuda_device(self.device)
             else nullcontext()
         )
         with torch.no_grad():
