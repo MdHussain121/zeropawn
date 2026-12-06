@@ -22,7 +22,6 @@ import copy
 import hashlib
 import logging
 from pathlib import Path
-from contextlib import nullcontext
 import queue
 import random
 import subprocess
@@ -36,6 +35,8 @@ import torch
 import zeropawn_cpp
 from python.constants import BOARD_SIZE, NUM_ACTIONS, NUM_PLANES
 from python.model.chess_net import ChessNet
+from python.eval import position_eval
+from python.eval.position_eval import evaluate_positions
 from python.eval.stats import (  # noqa: F401 — elo_interval is a deliberate re-export (WP4 item 5)
     elo_confidence_interval,
     elo_interval,
@@ -55,7 +56,7 @@ def _is_cuda_device(device: Any) -> bool:
     via ZC-149 (``torch.amp.autocast`` itself rejects an indexed device
     string, so the context is built with the bare ``"cuda"`` kind).
     """
-    return str(device).startswith("cuda")
+    return position_eval.is_cuda_device(device)
 
 
 def _compute_material_balance(opening_fen: str, moves: list[str], engine_is_white: bool) -> int:
@@ -837,26 +838,14 @@ class MatchRunner:
         # Encode the passed C++ game directly (audit H-2): it carries the real
         # move history; the former FEN round-trip zeroed the repetition plane.
         planes = zeropawn_cpp.encode_state(game)
-        t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
-        if _is_cuda_device(self.device):
-            t = t.to(memory_format=torch.channels_last)
+        # S13-F11: shared evaluator core (autocast/channels_last/no_grad/
+        # softmax single source). The model lock stays the caller's concern.
+        with self._lock:
+            policy, scalar_val, _ = evaluate_positions(self.model, planes, self.device)
 
-        autocast_ctx = (
-            torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if _is_cuda_device(self.device)
-            else nullcontext()
-        )
-        with torch.no_grad():
-            with self._lock:
-                with autocast_ctx:
-                    p_logits, v_wdl = self.model(t)
-            # Array return (audit H-4): the binding fast-paths numpy arrays;
-            # .tolist() serialization cost ~2.4x at B=16.
-            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy()
-            v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
-            scalar_val = float(v_probs[0] - v_probs[2])
-
-        return (p_probs.astype(np.float32), scalar_val)
+        # Array return (audit H-4): the binding fast-paths numpy arrays;
+        # .tolist() serialization cost ~2.4x at B=16.
+        return (policy, scalar_val)
 
     def _batched_eval_callback(self, batch_planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         n = int(batch_planes.shape[0])
@@ -866,24 +855,11 @@ class MatchRunner:
                 np.zeros((0,), dtype=np.float32),
             )
         t = torch.from_numpy(np.ascontiguousarray(batch_planes, dtype=np.float32))
-        t = t.view(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE).to(self.device, non_blocking=True)
-        if _is_cuda_device(self.device):
-            t = t.to(memory_format=torch.channels_last)
-
-        autocast_ctx = (
-            torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if _is_cuda_device(self.device)
-            else nullcontext()
+        t = t.view(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
+        policy, values, _ = evaluate_positions(
+            self.model, t, self.device, non_blocking=True
         )
-        with torch.no_grad():
-            with self._lock:
-                with autocast_ctx:
-                    p_logits, v_wdl = self.model(t)
-            policy = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
-            wdl = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()
-            values = (wdl[:, 0] - wdl[:, 2]).astype(np.float32)
-
-        return policy.astype(np.float32), values
+        return policy, values
 
     def _eval_batch_callback(self, games: list) -> list[tuple[list[float], float]]:
         if not games:
@@ -895,26 +871,11 @@ class MatchRunner:
             batch_planes.append(zeropawn_cpp.encode_state(g))
 
         batch_arr = np.stack(batch_planes)
-        t = torch.from_numpy(batch_arr).to(self.device)
-        if _is_cuda_device(self.device):
-            t = t.to(memory_format=torch.channels_last)
-
-        autocast_ctx = (
-            torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if _is_cuda_device(self.device)
-            else nullcontext()
-        )
-        with torch.no_grad():
-            with self._lock:
-                with autocast_ctx:
-                    p_logits, v_wdl = self.model(t)
-            p_probs = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
-            v_probs = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()
-            scalar_vals = (v_probs[:, 0] - v_probs[:, 2]).astype(float)
+        policy, values, _ = evaluate_positions(self.model, batch_arr, self.device)
 
         # Array returns (audit H-4): binding fast-paths numpy arrays; no
         # per-leaf .tolist() serialization.
-        return [(p_probs[i], float(scalar_vals[i])) for i in range(len(games))]
+        return [(policy[i], float(values[i])) for i in range(len(games))]
 
     def _play_game_worker(
         self,

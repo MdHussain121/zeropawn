@@ -48,6 +48,7 @@ from python.cli.common import (
     resolve_device,
     setup_environment,
 )
+from python.eval.position_eval import evaluate_positions
 from python.model.checkpoint_registry import DefaultCheckpointError
 from python.model.chess_net import ChessNet
 from python.uci.time_management import (
@@ -542,9 +543,6 @@ class UCIEngine:
         # The former FEN round-trip (ChessGame(game.get_fen())) erased history
         # and pinned plane 30 to zero at play time (audit H-2).
         planes = self.zeropawn_cpp.encode_state(game)
-        t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
-        if self.device == "cuda":
-            t = t.to(memory_format=torch.channels_last)
 
         # Adoption ADP-12 (audit S13-F12): when the MLH term is enabled the
         # evaluator pays for the aux head and hands the native search a third
@@ -555,31 +553,22 @@ class UCIEngine:
         _mlh_mode = float(getattr(self, "mlh_weight", 0.0)) > 0.0 and hasattr(
             self.model, "forward_with_aux"
         )
-        with torch.no_grad():
-            with self._lock:
-                if self.device == "cuda":
-                    with torch.amp.autocast(self.device, dtype=torch.bfloat16):
-                        if _mlh_mode:
-                            p_logits, v_wdl, moves_left_pred = self.model.forward_with_aux(t)
-                        else:
-                            p_logits, v_wdl = self.model(t)
-                else:
-                    if _mlh_mode:
-                        p_logits, v_wdl, moves_left_pred = self.model.forward_with_aux(t)
-                    else:
-                        p_logits, v_wdl = self.model(t)
-            p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy()
-            v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
-            scalar_val = float(v_probs[0] - v_probs[2])
+        # S13-F11: shared evaluator core (single source for autocast/
+        # channels_last/no_grad/softmax — an indexed device like "cuda:0" now
+        # takes the same CUDA path as "cuda"). The model lock stays the
+        # caller's concern.
+        with self._lock:
+            policy, scalar_val, moves_left = evaluate_positions(
+                self.model, planes, self.device, moves_left=_mlh_mode
+            )
 
         if _mlh_mode:
-            moves_left = float(moves_left_pred.reshape(-1)[0].float().item())
-            return (p_probs.astype(np.float32), scalar_val, moves_left)
+            return (policy, scalar_val, moves_left)
 
         # Return a float32 ndarray (not a Python list): the native binding has
         # a memcpy fast path for arrays; .tolist() serialization cost the
         # batched play-time path a measured ~2.4x in throughput (audit H-4).
-        return (p_probs.astype(np.float32), scalar_val)
+        return (policy, scalar_val)
 
     def _eval_batch_callback(self, games: List[Any]) -> List[Tuple[Any, float]]:
         if not games:
@@ -595,9 +584,6 @@ class UCIEngine:
         batch_planes = [self.zeropawn_cpp.encode_state(g) for g in games]
 
         batch_arr = np.stack(batch_planes)
-        t = torch.from_numpy(batch_arr).to(self.device)
-        if self.device == "cuda":
-            t = t.to(memory_format=torch.channels_last)
 
         # Audit S13-F12 corollary: in MLH mode the batched callback must return
         # the moves-left third element too. The native batch evaluator accepts
@@ -607,33 +593,21 @@ class UCIEngine:
         _mlh_mode = float(getattr(self, "mlh_weight", 0.0)) > 0.0 and hasattr(
             self.model, "forward_with_aux"
         )
-        with torch.no_grad():
-            with self._lock:
-                if self.device == "cuda":
-                    with torch.amp.autocast(self.device, dtype=torch.bfloat16):
-                        if _mlh_mode:
-                            p_logits, v_wdl, mlh_preds = self.model.forward_with_aux(t)
-                        else:
-                            p_logits, v_wdl = self.model(t)
-                else:
-                    if _mlh_mode:
-                        p_logits, v_wdl, mlh_preds = self.model.forward_with_aux(t)
-                    else:
-                        p_logits, v_wdl = self.model(t)
-            p_probs = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
-            v_probs = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()
-            scalar_vals = (v_probs[:, 0] - v_probs[:, 2]).astype(float)
+        # S13-F11: shared evaluator core (see _eval_callback).
+        with self._lock:
+            policy, values, mlh_vals = evaluate_positions(
+                self.model, batch_arr, self.device, moves_left=_mlh_mode
+            )
 
         if _mlh_mode:
-            mlh_vals = mlh_preds.reshape(-1).float().cpu().numpy()
             return [
-                (p_probs[i], float(scalar_vals[i]), float(mlh_vals[i]))
+                (policy[i], float(values[i]), float(mlh_vals[i]))
                 for i in range(len(games))
             ]
 
         # Array returns (not .tolist() lists): the binding fast-paths numpy
         # arrays; list serialization cost ~2.4x throughput at B=16 (audit H-4).
-        return [(p_probs[i], float(scalar_vals[i])) for i in range(len(games))]
+        return [(policy[i], float(values[i])) for i in range(len(games))]
 
     def _init_opening_book(self) -> None:
         try:

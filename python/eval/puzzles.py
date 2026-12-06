@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import copy
 import csv
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -27,18 +26,18 @@ except ImportError:
 
 
 from python.eval.match_runner import check_search_mode, require_serial_search
+from python.eval.position_eval import autocast_ctx as _shared_autocast_ctx
+from python.eval.position_eval import evaluate_positions, is_cuda_device
 
 
 def _autocast_ctx(device: Any):
-    """Device-agnostic autocast context.
+    """Device-agnostic autocast context (S13-F11 shared core).
 
     ``torch.amp.autocast`` rejects a device string with an index such as
     ``cuda:0``, which is exactly what a caller passing ``--device cuda:0``
     supplied (ZC-149).
     """
-    if str(device).startswith("cuda"):
-        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
-    return nullcontext()
+    return _shared_autocast_ctx(device)
 
 
 def _plays_immediate_checkmate(game: Any, move_uci: str) -> bool:
@@ -213,7 +212,7 @@ class PuzzleEvaluator:
             # Encode states
             planes_list = [zeropawn_cpp.encode_state(g) for g in games]
             planes_tensor = torch.from_numpy(np.stack(planes_list)).to(self.device)
-            if str(self.device).startswith("cuda"):
+            if is_cuda_device(self.device):
                 planes_tensor = planes_tensor.to(memory_format=torch.channels_last)
 
             with _autocast_ctx(self.device):
@@ -262,7 +261,7 @@ class PuzzleEvaluator:
 
                     pl = zeropawn_cpp.encode_state(curr_g)
                     t = torch.from_numpy(pl).unsqueeze(0).to(self.device)
-                    if str(self.device).startswith("cuda"):
+                    if is_cuda_device(self.device):
                         t = t.to(memory_format=torch.channels_last)
                     with _autocast_ctx(self.device):
                         lgt, _ = self.model(t)
@@ -317,18 +316,11 @@ class PuzzleEvaluator:
             # Encode the passed C++ game directly (audit H-2): the former FEN
             # round-trip erased move history and zeroed the repetition plane.
             planes = zeropawn_cpp.encode_state(game)
-            t = torch.from_numpy(planes).unsqueeze(0).to(self.device)
-            if str(self.device).startswith("cuda"):
-                t = t.to(memory_format=torch.channels_last)
-            autocast_ctx = _autocast_ctx(self.device)
-            with torch.no_grad():
-                with autocast_ctx:
-                    p_logits, v_wdl = self.model(t)
-                p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy()
-                v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
-                scalar_val = float(v_probs[0] - v_probs[2])
+            # S13-F11: shared evaluator core (single source for autocast/
+            # channels_last/no_grad/softmax — same path as MatchRunner/UCIEngine).
+            policy, scalar_val, _ = evaluate_positions(self.model, planes, self.device)
             # Array return (audit H-4): binding fast-paths numpy arrays.
-            return (p_probs.astype(np.float32), scalar_val)
+            return (policy, scalar_val)
 
         def batched_eval_fn(batch_planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             n = int(batch_planes.shape[0])
@@ -338,17 +330,11 @@ class PuzzleEvaluator:
                     np.zeros((0,), dtype=np.float32),
                 )
             t = torch.from_numpy(np.ascontiguousarray(batch_planes, dtype=np.float32))
-            t = t.view(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE).to(self.device, non_blocking=True)
-            if str(self.device).startswith("cuda"):
-                t = t.to(memory_format=torch.channels_last)
-            autocast_ctx = _autocast_ctx(self.device)
-            with torch.no_grad():
-                with autocast_ctx:
-                    p_logits, v_wdl = self.model(t)
-                policy = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
-                wdl = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()
-                values = (wdl[:, 0] - wdl[:, 2]).astype(np.float32)
-            return policy.astype(np.float32), values
+            t = t.view(n, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
+            policy, values, _ = evaluate_positions(
+                self.model, t, self.device, non_blocking=True
+            )
+            return policy, values
 
         for p in puzzles_to_eval:
             try:
