@@ -420,13 +420,28 @@ def train_step(
     label_smoothing: float = 0.05,
     value_loss_weight: float = 0.5,
     policy_target_temp: float = 1.0,
+    mlh_weight: Optional[float] = None,
+    mlh_max_effect: Optional[float] = None,
 ) -> tuple[float, float, float, float, float, float, bool, Optional[dict[str, float]]]:
     """Single optimization step or accumulation micro-step.
+
+    ``mlh_weight``/``mlh_max_effect`` are the resolved ADP-13 moves-left
+    auxiliary-loss parameters; ``None`` falls back to the module defaults
+    (audit S09-F03: ``train_supervised`` passes the resolved values explicitly
+    instead of leaking overrides through the process-global ``MLH_WEIGHT``/
+    ``MLH_MAX_EFFECT``).
 
     Returns ``(total_loss, policy_loss, wdl_loss, top1, top3, entropy, skip,
     grad_diag)`` where ``grad_diag`` carries the pre-clip total and value-head
     gradient norms on optimizer-step micro-batches (None otherwise).
     """
+    # Audit S09-F03: resolve the MLH parameters from the arguments, with the
+    # module constants as the documented fallback — never from mutable module
+    # globals written by a previous train_supervised() call in this process.
+    _mlh_weight = float(mlh_weight) if mlh_weight is not None else float(MLH_WEIGHT)
+    _mlh_max_effect = (
+        float(mlh_max_effect) if mlh_max_effect is not None else float(MLH_MAX_EFFECT)
+    )
     device = torch.device(device)
     device_type: str = device.type
     planes = batch["planes"].to(device, memory_format=torch.channels_last, non_blocking=True)
@@ -454,7 +469,7 @@ def train_step(
         # dataset's plies_left stream, take the aux head from the same forward
         # pass instead of paying for a second one.
         _mlh_pred = None
-        if MLH_WEIGHT > 0.0 and "plies_left" in batch and hasattr(model, "forward_with_aux"):
+        if _mlh_weight > 0.0 and "plies_left" in batch and hasattr(model, "forward_with_aux"):
             policy_logits, wdl_logits, _mlh_pred = model.forward_with_aux(planes)
         else:
             policy_logits, wdl_logits = model(planes)
@@ -500,14 +515,14 @@ def train_step(
             from python.train.train_rl import moves_left_loss
 
             mlh_loss = moves_left_loss(
-                _mlh_pred, batch["plies_left"].to(device).float(), MLH_MAX_EFFECT
+                _mlh_pred, batch["plies_left"].to(device).float(), _mlh_max_effect
             )
         else:
             mlh_loss = None
 
         loss_to_backward = policy_loss_scaled + wdl_loss_scaled
         if mlh_loss is not None:
-            loss_to_backward = loss_to_backward + MLH_WEIGHT * mlh_loss
+            loss_to_backward = loss_to_backward + _mlh_weight * mlh_loss
 
         # Metrics for reporting
         unscaled_wdl = (
@@ -899,6 +914,10 @@ def _build_run_metadata(
     log_dir: str | Path,
     mlh_weight: Optional[float] = None,
     mlh_max_effect: Optional[float] = None,
+    device: Optional[torch.device] = None,
+    policy_target_temp: float = 0.5,
+    label_smoothing: float = 0.05,
+    value_loss_weight: float = 0.5,
 ) -> dict[str, Any]:
     """Assemble the run manifest written next to the checkpoints (audit SLQ-02)."""
     import platform as _platform
@@ -935,7 +954,9 @@ def _build_run_metadata(
             "dataset_build_dir": build_dir_val,
         }
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = (
+        torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
     return {
         "entry": "python.train.train_supervised",
         "created_at": time.time(),
@@ -969,6 +990,9 @@ def _build_run_metadata(
             "gradient_accumulation_steps": accum_steps,
             "mlh_weight": mlh_weight if mlh_weight is not None else MLH_WEIGHT,
             "mlh_max_effect": mlh_max_effect if mlh_max_effect is not None else MLH_MAX_EFFECT,
+            "policy_target_temp": float(policy_target_temp),
+            "label_smoothing": float(label_smoothing),
+            "value_loss_weight": float(value_loss_weight),
             "epochs": epochs,
             "max_steps": max_steps,
             "gpu_resident": gpu_resident,
@@ -1030,13 +1054,30 @@ def train_supervised(
     drop_remainder: bool = False,
     mlh_weight: Optional[float] = None,
     mlh_max_effect: Optional[float] = None,
+    device: Optional[str] = None,
+    policy_target_temp: float = 0.5,
+    label_smoothing: float = 0.05,
+    value_loss_weight: float = 0.5,
     **kwargs: Any,
 ) -> dict[str, float]:
     """Execute supervised training loop.
 
     ``seed`` sets Python/numpy/torch RNGs once up front (None = unseeded,
     today's behavior). Seeding is initialization only; no training math changes.
+
+    ``device`` honours an explicit request ("cpu"/"cuda") instead of silently
+    training on CUDA whenever it is available (audit S04-F02: these four
+    parameters used to be swallowed by ``**kwargs``). ``policy_target_temp``,
+    ``label_smoothing`` and ``value_loss_weight`` are threaded into
+    :func:`train_step` (defaults mirror the documented CLI defaults).
     """
+    if kwargs:
+        # Fail loudly on unknown kwargs instead of silently ignoring them
+        # (audit S04-F02: four CLI flags were lost exactly this way).
+        raise TypeError(
+            "train_supervised() got unexpected keyword argument(s): "
+            + ", ".join(sorted(kwargs))
+        )
     if artifact_ticket is None:
         from python.common.artifacts import ProductionWriteTicket, is_production_artifact
 
@@ -1083,16 +1124,20 @@ def train_supervised(
         }
 
     # Adoption ADP-13 (normalised 2026-12-06): MLH aux loss is ON by default
-    # (module default); explicit arguments override env/module defaults here.
-    global MLH_WEIGHT, MLH_MAX_EFFECT
-    if mlh_weight is not None:
-        MLH_WEIGHT = float(mlh_weight)
-    if mlh_max_effect is not None:
-        MLH_MAX_EFFECT = float(mlh_max_effect)
-    if MLH_WEIGHT > 0.0:
+    # (module default); explicit arguments override env/module defaults HERE,
+    # as resolved locals (audit S09-F03: this used to mutate the module-global
+    # MLH_WEIGHT/MLH_MAX_EFFECT, leaking the override into every later
+    # train_step in the same process).
+    mlh_weight_resolved = (
+        float(mlh_weight) if mlh_weight is not None else float(MLH_WEIGHT)
+    )
+    mlh_max_effect_resolved = (
+        float(mlh_max_effect) if mlh_max_effect is not None else float(MLH_MAX_EFFECT)
+    )
+    if mlh_weight_resolved > 0.0:
         print(
             f"[mlh] moves-left aux loss ENABLED (ADP-13): "
-            f"weight={MLH_WEIGHT} max_effect={MLH_MAX_EFFECT}"
+            f"weight={mlh_weight_resolved} max_effect={mlh_max_effect_resolved}"
         )
     else:
         print("[mlh] moves-left aux loss disabled (weight=0.0)")
@@ -1158,7 +1203,12 @@ def train_supervised(
     if seed is not None:
         loader_generator = torch.Generator()
         loader_generator.manual_seed(int(seed))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Audit S04-F02: honour an explicit device request instead of silently
+    # training on CUDA whenever it is available.
+    if device is not None:
+        device = torch.device(device)
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Resolve effective batch size and gradient accumulation steps
     effective_batch_size = int(batch_size)
@@ -1441,8 +1491,12 @@ def train_supervised(
         verify_identity=verify_identity,
         checkpoint_dir=ckpt_dir,
         log_dir=log_dir,
-        mlh_weight=MLH_WEIGHT,
-        mlh_max_effect=MLH_MAX_EFFECT,
+        mlh_weight=mlh_weight_resolved,
+        mlh_max_effect=mlh_max_effect_resolved,
+        device=device,
+        policy_target_temp=policy_target_temp,
+        label_smoothing=label_smoothing,
+        value_loss_weight=value_loss_weight,
     )
     run_metadata["model"]["param_count"] = sum(p.numel() for p in model.parameters())
     run_metadata.setdefault("run_type", "supervised")
@@ -1846,6 +1900,14 @@ def train_supervised(
                         accum_steps=w_size,
                         step_optimizer=is_last,
                         zero_grad=is_first,
+                        # Audit S04-F02/S09-F03: thread the CLI/resolved loss
+                        # parameters explicitly instead of relying on module
+                        # globals or train_step's legacy defaults.
+                        label_smoothing=label_smoothing,
+                        value_loss_weight=value_loss_weight,
+                        policy_target_temp=policy_target_temp,
+                        mlh_weight=mlh_weight_resolved,
+                        mlh_max_effect=mlh_max_effect_resolved,
                     )
                     mb_size = b["planes"].shape[0]
                     if not skip:
