@@ -372,6 +372,8 @@ class RLTrainer:
         label: str = "rl-trainer",
         normalize_policy_by_batch: bool = True,
         seed: Optional[int] = None,
+        mlh_weight: float = 0.0,
+        mlh_max_effect: float = 0.0345,
     ) -> None:
         """Construct the trainer.
 
@@ -462,6 +464,14 @@ class RLTrainer:
             float(entropy_bonus_end) if entropy_bonus_end is not None else None
         )
         self.normalize_policy_by_batch = bool(normalize_policy_by_batch)
+        # Adoption ADP-13 (audit S09-F02): the RL-side moves-left auxiliary
+        # loss was unreachable dead code — nothing ever assigned these
+        # attributes, so ``_train_step_impl``'s branch could never activate.
+        # The production launcher threads the configured MLH weight here (the
+        # same value that governs self-play PUCT selection); 0.0 keeps the
+        # aux branch inert (legacy behavior).
+        self.mlh_weight = float(mlh_weight)
+        self.mlh_max_effect = float(mlh_max_effect)
 
         # Optimizer: SGD with momentum 0.9 and weight decay 1e-4
         self.optimizer = SGD(
@@ -548,6 +558,8 @@ class RLTrainer:
                 "policy_target_temp": float(policy_target_temp),
                 "entropy_bonus": float(entropy_bonus),
                 "entropy_bonus_end": self.entropy_bonus_end,
+                "mlh_weight": float(self.mlh_weight),
+                "mlh_max_effect": float(self.mlh_max_effect),
             },
         )
         self.provenance: Dict[str, Any] = {}
