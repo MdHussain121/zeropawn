@@ -292,14 +292,23 @@ class BinaryChessDataset(Dataset):
         # Adoption ADP-13: optional supervised MLH target (moves left). Datasets
         # built before record v3 simply do not have the file, in which case the
         # key is not emitted at all rather than filled with zeros.
+        # Audit S11-F02: when the stream IS present it must pass the same
+        # exact-size gate as every other per-sample array — a truncated file
+        # used to be silently dropped (MLH loss silently disabled) and trailing
+        # bytes were silently ignored.
         self.plies_left = None
         _plies_left_path = self.data_dir / "plies_left.bin"
         if self.num_samples > 0 and _plies_left_path.exists():
             _need = self.num_samples * np.dtype(np.int16).itemsize
-            if _plies_left_path.stat().st_size >= _need:
-                self.plies_left = np.memmap(
-                    _plies_left_path, dtype=np.int16, mode="r", shape=(self.num_samples,)
-                )
+            _check_st_size(
+                _plies_left_path,
+                _need,
+                sample_stride=np.dtype(np.int16).itemsize,
+                exact=True,
+            )
+            self.plies_left = np.memmap(
+                _plies_left_path, dtype=np.int16, mode="r", shape=(self.num_samples,)
+            )
 
         # Open memmap arrays in read-only mode
         if self.num_samples > 0:
@@ -545,6 +554,7 @@ class BinaryChessDataset(Dataset):
             "value_targets",
             "policy_targets",
             "dtz_targets",
+            "plies_left",  # audit S11-F01: the ADP-13 stream leaked here
         ):
             arr = getattr(self, name, None)
             if isinstance(arr, np.memmap):
@@ -834,11 +844,13 @@ class GpuResidentDataLoader:
             # Optional ADP-13 stream: carried into batches as "plies_left" so the
             # MLH auxiliary loss fires on the GPU-resident path exactly as on the
             # disk-backed path. Absent stream => key absent => MLH off (legacy).
+            # Audit S11-F02: a present stream must pass the exact-size gate — a
+            # truncated file used to be silently dropped (MLH silently disabled).
             plies_left_path = self.data_dir / "plies_left.bin"
-            if (
-                plies_left_path.exists()
-                and plies_left_path.stat().st_size >= self.num_samples * 2
-            ):
+            if plies_left_path.exists():
+                _check_st_size(
+                    plies_left_path, self.num_samples * 2, sample_stride=2, exact=True
+                )
                 plies_left_m: Optional[np.ndarray] = np.memmap(
                     plies_left_path, dtype=np.int16, mode="r", shape=(self.num_samples,)
                 )

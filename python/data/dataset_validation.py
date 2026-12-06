@@ -61,6 +61,9 @@ logger = logging.getLogger(__name__)
 # present it is size-checked, hashed, and bound into the validation receipt.
 # Unlike the other optional arrays its exact byte size is not itemsize-scaled,
 # so _array_num_bytes special-cases it.
+# plies_left.bin (audit S11-F02, ADP-13) is likewise optional-but-gated: when
+# present it is size-checked, hashed, and bound into the receipt like every
+# other per-sample stream.
 ARRAY_DTYPES: Dict[str, str] = {
     "planes.bin": "float32",
     "moves.bin": "int16",
@@ -72,6 +75,7 @@ ARRAY_DTYPES: Dict[str, str] = {
     "dtz_targets.bin": "float32",
     "masks.bin": "uint8",
     "stm.bin": "uint8",
+    "plies_left.bin": "int16",
 }
 
 
@@ -383,6 +387,27 @@ def validate_split(
             f"{negative_plies} negative ply values",
         )
     )
+
+    # Audit S11-F02 (ADP-13): when the optional MLH target stream is present,
+    # its value domain is {-1 (unknown sentinel)} ∪ [0, inf). Anything below
+    # the sentinel is corruption that would train the moves-left head on
+    # garbage; the exact-size gate above already covers truncation/trailing
+    # bytes and the receipt binds the bytes.
+    plies_left_path = split_dir / "plies_left.bin"
+    if plies_left_path.is_file() and num_samples > 0:
+        plies_left_vals = np.fromfile(plies_left_path, dtype=np.int16)
+        bad_plies_left = int((plies_left_vals < -1).sum())
+        report.add(
+            CheckResult(
+                "plies_left_domain",
+                CheckStatus.PASS if bad_plies_left == 0 else CheckStatus.FAIL,
+                (
+                    f"all {plies_left_vals.size} plies_left values >= -1 (record-v3 sentinel)"
+                    if bad_plies_left == 0
+                    else f"{bad_plies_left} plies_left values below the -1 sentinel"
+                ),
+            )
+        )
 
     # Role-vs-labels rule: WDL-required roles cannot consist only of masked rows.
     n_masked = int((outcomes == OUTCOME_UNAVAILABLE).sum())
@@ -973,6 +998,7 @@ def verify_receipt(
             "value_targets.bin",
             "policy_targets.bin",
             "dtz_targets.bin",
+            "plies_left.bin",
         ):
             fpath = split_path / fname
             frel = f"{split_name}/{fname}"
