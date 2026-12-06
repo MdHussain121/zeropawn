@@ -128,17 +128,72 @@ def rescore_buffer(
     return stats
 
 
+def _load_checkpoint_state(checkpoint: str, torch_device) -> Tuple[dict, Optional[int], Optional[int]]:
+    """Load a checkpoint and return (state_dict, num_blocks, num_filters).
+
+    Canonical unwrap chain (S18-F02): the supervised trainer saves the weights
+    under ``"model"`` (train_supervised), the RL checkpoint registry under
+    ``"model_state_dict"``; ``"state_dict"`` is the generic fallback. The old
+    ``model_state_dict``-only unwrap passed the WHOLE checkpoint dict to
+    ``load_state_dict(..., strict=False)``, which silently left the network
+    randomly initialized. Architecture is inferred from checkpoint metadata or
+    the state-dict keys themselves (same approach as run_sprt._load_model).
+    """
+    import torch
+
+    # weights_only=True (S18-F23): the payload needs only tensors + scalars,
+    # so the operator-supplied file must go through the tensor-only unpickler.
+    ckpt = torch.load(checkpoint, map_location=torch_device, weights_only=True)
+    if not isinstance(ckpt, dict):
+        return ckpt, None, None  # raw tensor payload; strict load will reject it
+    state = ckpt.get("model")
+    if state is None:
+        state = ckpt.get("model_state_dict")
+    if state is None:
+        state = ckpt.get("state_dict", ckpt)
+    num_blocks = ckpt.get("num_blocks") or ckpt.get("arch_blocks")
+    num_filters = ckpt.get("num_filters") or ckpt.get("arch_filters")
+    if isinstance(state, dict):
+        if num_filters is None:
+            stem = state.get("stem_conv.weight")
+            if stem is not None and hasattr(stem, "shape") and len(stem.shape) > 0:
+                num_filters = int(stem.shape[0])
+        if num_blocks is None:
+            b_ids = {
+                int(k.split(".")[1])
+                for k in state
+                if k.startswith("blocks.") and k.split(".")[1].isdigit()
+            }
+            if b_ids:
+                num_blocks = len(b_ids)
+    return state, num_blocks, num_filters
+
+
 def _torch_evaluator(checkpoint: Optional[str], device: str) -> Evaluator:
     import torch
 
     from python.model.chess_net import ChessNet
 
+    if not checkpoint:
+        # S18-F02: a random/fresh net must never re-score the live replay
+        # buffer — with --write it would overwrite root_q/policy targets
+        # with garbage.
+        raise ValueError(
+            "rescore_buffer requires --checkpoint: refusing to re-score the "
+            "live replay buffer with a random/fresh network."
+        )
+
     torch_device = torch.device(device)
-    net = ChessNet()
-    if checkpoint:
-        state = torch.load(checkpoint, map_location=torch_device)
-        state = state.get("model_state_dict", state) if isinstance(state, dict) else state
-        net.load_state_dict(state, strict=False)
+    state, num_blocks, num_filters = _load_checkpoint_state(checkpoint, torch_device)
+    if not isinstance(state, dict) or not state:
+        raise ValueError(f"checkpoint {checkpoint!r} contains no state_dict to load")
+    net = ChessNet(
+        num_blocks=int(num_blocks or 12),
+        num_filters=int(num_filters or 128),
+    )
+    # strict=True (S18-F02): a key/shape mismatch must fail loudly instead of
+    # silently leaving the network randomly initialized.
+    net.load_state_dict(state, strict=True)
     net.to(torch_device).eval()
 
     def evaluate(planes: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -224,6 +279,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         return _self_test()
     if args.buffer_dir is None:
         parser.error("--buffer-dir is required (or use --self-test)")
+    if not args.checkpoint:
+        # S18-F02: never re-score the live replay buffer with a random/fresh
+        # net — a certified checkpoint is mandatory.
+        parser.error(
+            "--checkpoint is required: refusing to re-score the live replay "
+            "buffer with a random/fresh network."
+        )
 
     from python.selfplay.replay_buffer import ReplayBuffer
 
