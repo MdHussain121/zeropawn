@@ -472,12 +472,15 @@ def test_invalid_206_content_range_aborts(tmp_path, monkeypatch):
     dest.parent.mkdir(parents=True)
     part = Path(str(dest) + ".part")
     part.write_bytes(b"1234567890")  # 10 bytes on disk
+    # S12-F06: a resume now requires the validator sidecar a previous partial
+    # download would have recorded.
+    Path(str(part) + ".etag").write_text('"etag-v1"', encoding="utf-8")
     body = b"1234567890" + b"x" * 90
     _patch_download(
         monkeypatch,
         body,
         status=206,
-        headers={"Content-Range": "bytes 0-99/100"},  # wrong resume offset (0 != 10)
+        headers={"Content-Range": "bytes 0-99/100", "ETag": '"etag-v1"'},  # wrong resume offset (0 != 10)
     )
     with pytest.raises(ValueError, match="Content-Range"):
         dl.download_file("http://example.test/f.bin", dest)
@@ -490,6 +493,9 @@ def test_ignored_range_restarts_from_zero(tmp_path, monkeypatch):
     dest = tmp_path / "out" / "file.bin"
     dest.parent.mkdir(parents=True)
     Path(str(dest) + ".part").write_bytes(b"STALE-HEADER-DATA-xx")  # 20 stale bytes
+    # S12-F06: resume with the recorded validator; the server's non-matching
+    # object answers 200 and the download restarts from zero.
+    Path(str(dest) + ".part.etag").write_text('"etag-v1"', encoding="utf-8")
     body = b"y" * 100
     calls = _patch_download(monkeypatch, body, status=200)
     dl.download_file("http://example.test/f.bin", dest)

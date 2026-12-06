@@ -188,9 +188,33 @@ def download_file(
             print(f"Resuming download from byte {stale}...")
 
     headers = {"User-Agent": "ZeroPawn/1.0"}
+    etag_dest = Path(str(part_dest) + ".etag")
     existing_bytes = part_dest.stat().st_size if part_dest.exists() else 0
     if existing_bytes > 0:
-        headers["Range"] = f"bytes={existing_bytes}-"
+        stored_validator = None
+        if etag_dest.is_file():
+            try:
+                stored_validator = etag_dest.read_text(encoding="utf-8").strip() or None
+            except OSError:
+                stored_validator = None
+        if not stored_validator:
+            # S12-F06: without a recorded validator, a resumed byte range could
+            # be answered against a DIFFERENT remote object (re-published
+            # archive), silently mixing an old prefix with a new suffix — and
+            # the post-hoc .sha256 sidecar would bless the mixed file. Fail
+            # closed: restart from byte 0.
+            print(
+                "No stored ETag/Last-Modified for the partial download; "
+                "restarting from byte 0 (S12-F06)."
+            )
+            try:
+                part_dest.unlink()
+            except OSError:
+                pass
+            existing_bytes = 0
+        else:
+            headers["Range"] = f"bytes={existing_bytes}-"
+            headers["If-Range"] = stored_validator
 
     expected_total: Optional[int] = (
         max_bytes if max_bytes is not None else (remote_size if remote_size > 0 else None)
@@ -246,6 +270,16 @@ def download_file(
         elif isinstance(status, int) and status not in (200, 206):
             raise ValueError(f"Unexpected HTTP status {status} at download start.")
 
+        # S12-F06: persist the remote object's validator so a later interrupted
+        # download can resume with an If-Range precondition instead of blindly
+        # trusting the byte prefix.
+        _current_validator = resp.headers.get("ETag") or resp.headers.get("Last-Modified")
+        if _current_validator:
+            try:
+                etag_dest.write_text(_current_validator, encoding="utf-8")
+            except OSError:
+                pass
+
         with open(part_dest, mode) as f_out:
             while expected_total is None or total_downloaded < expected_total:
                 if expected_total is not None:
@@ -291,6 +325,12 @@ def download_file(
         )
 
     part_dest.replace(destination)
+    # The published file is complete: the validator sidecar served its purpose
+    # for interrupted resumes and would otherwise go stale.
+    try:
+        etag_dest.unlink()
+    except OSError:
+        pass
 
     digest = sha256_file(destination)
     Path(str(destination) + ".sha256").write_text(

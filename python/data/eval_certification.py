@@ -110,10 +110,25 @@ def position_key(fen: str) -> str:
 
     Halfmove clock and fullmove number are excluded because they do not change the
     position's identity for training/evaluation contamination purposes.
+
+    The en-passant field is canonicalized by LEGALITY (S12-F04): python-chess's
+    default ``fen()`` spelling only omits an unusable ep square, so the
+    legal-ep and standard-ep spellings of one position previously produced two
+    different keys and were never collapsed. Rebuilding the ep field the way
+    ``Board.fen(en_passant="legal")`` does maps both spellings to one key.
+    Malformed FENs fall back to the raw spelling.
     """
     fields = fen.strip().split()
     if len(fields) < 4:
         return fen.strip()
+    try:
+        import chess
+
+        canon = chess.Board(fen).fen(en_passant="legal").split()
+        if len(canon) >= 4:
+            return f"{canon[0]} {canon[1]} {canon[2]} {canon[3]}"
+    except Exception:
+        pass
     placement, side, castling, ep = fields[0], fields[1], fields[2], fields[3]
     if ep == "-":
         ep = ""

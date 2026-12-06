@@ -18,6 +18,7 @@ Blended Target:
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import os
 import queue
@@ -31,6 +32,8 @@ from typing import Any, Optional
 import numpy as np
 
 from python.data.build_dataset import OUTCOME_UNAVAILABLE
+
+logger = logging.getLogger(__name__)
 
 _repo_root = Path(__file__).resolve().parent.parent.parent
 if str(_repo_root) not in sys.path:
@@ -80,9 +83,14 @@ def centipawns_to_wdl(cp: float) -> tuple[float, float, float]:
     """
     cp_clamped = max(-2000.0, min(2000.0, float(cp)))
 
-    # Stockfish / Lichess WDL model anchors
-    # a: eval where win rate is 50%, b: scaling parameter
-    # For standard material: a = 371.66, b = 75.44 => a/b ~ 4.9265
+    # Fallback logistic slope (S12-F02 calibration note): only the RATIO
+    # a/b ~ 4.9265 of the Stockfish/Lichess WDL parameters (a = 371.66 cp,
+    # b = 75.44 cp) is used, as a slope around cp = +100. So P(win) = 50%
+    # at +1.00 pawn — NOT at a = 371.66 cp as the native Stockfish WDL
+    # model `z = (a - cp) / b` would have it. This fallback therefore
+    # carries a much heavier draw mass near equality than the native
+    # UCI_ShowWDL path it substitutes for when native WDL is unavailable;
+    # keep the two paths in mind when comparing blended value targets.
     a = 371.66
     b = 75.44
     ratio = a / b
@@ -184,16 +192,26 @@ class StockfishEvaluator:
         self._reader_thread = threading.Thread(target=self._reader_worker, daemon=True)
         self._reader_thread.start()
 
-        self._send_cmd("uci")
-        self._wait_for("uciok")
-        self._send_cmd(f"setoption name Threads value {threads}")
-        self._send_cmd(f"setoption name Hash value {hash_mb}")
-        if self.show_wdl:
-            self._send_cmd("setoption name UCI_ShowWDL value true")
-        if self.multipv > 1:
-            self._send_cmd(f"setoption name MultiPV value {self.multipv}")
-        self._send_cmd("isready")
-        self._wait_for("readyok")
+        # S12-F01: a failed UCI handshake (broken/feature-poor binary, hung
+        # engine) must not leak the spawned child process plus its pipes —
+        # every failed construction used to leak one Stockfish process.
+        try:
+            self._send_cmd("uci")
+            self._wait_for("uciok")
+            self._send_cmd(f"setoption name Threads value {threads}")
+            self._send_cmd(f"setoption name Hash value {hash_mb}")
+            if self.show_wdl:
+                self._send_cmd("setoption name UCI_ShowWDL value true")
+            if self.multipv > 1:
+                self._send_cmd(f"setoption name MultiPV value {self.multipv}")
+            self._send_cmd("isready")
+            self._wait_for("readyok")
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                logger.debug("cleanup after failed Stockfish handshake failed", exc_info=True)
+            raise
 
     def is_alive(self) -> bool:
         """Return True if the underlying Stockfish process is running."""

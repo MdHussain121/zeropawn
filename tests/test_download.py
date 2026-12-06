@@ -67,10 +67,14 @@ def test_download_file_partial(tmp_path):
 def test_download_file_resume_respects_max_bytes_cap(tmp_path):
     """NEW-BUG (audit 2026-11-28 w3-2): a resumed (HTTP 206) download must keep
     the --max-bytes cap (expected_total = min(max_bytes, remote_size)) instead
-    of silently replacing the cap with the full remote size."""
+    of silently replacing the cap with the full remote size.
+
+    S12-F06: the resume now also requires the validator sidecar recorded by a
+    previous partial download and sends it as If-Range."""
     dest = tmp_path / "test_resume.bin"
     part = Path(str(dest) + ".part")
     part.write_bytes(b"A" * 400)
+    Path(str(part) + ".etag").write_text('"etag-v1"', encoding="utf-8")
 
     full_size = 1000
     cap = 600
@@ -78,12 +82,21 @@ def test_download_file_resume_respects_max_bytes_cap(tmp_path):
     mock_resp = MagicMock()
     mock_resp.__enter__.return_value = mock_resp
     mock_resp.status = 206
-    headers = {"Content-Range": f"bytes 400-{full_size - 1}/{full_size}"}
+    headers = {
+        "Content-Range": f"bytes 400-{full_size - 1}/{full_size}",
+        "ETag": '"etag-v1"',
+    }
     mock_resp.headers.get.side_effect = lambda k, default=None: headers.get(k, default)
     mock_resp.read.side_effect = [b"B" * (cap - 400)]
 
+    captured_requests = []
+
+    def fake_urlopen(req, timeout=None):
+        captured_requests.append(req)
+        return mock_resp
+
     with patch("python.data.download.get_remote_file_size", return_value=full_size):
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             download_file(
                 url="https://fake.url/test.bin",
                 destination=dest,
@@ -97,3 +110,7 @@ def test_download_file_resume_respects_max_bytes_cap(tmp_path):
         "resumed capped download must stop at the cap, not run to the full remote size"
     )
     assert dest.stat().st_size == cap
+    req = captured_requests[0]
+    assert req.headers.get("If-range") == '"etag-v1"', (
+        "resumed download must send the stored validator as If-Range (S12-F06)"
+    )
