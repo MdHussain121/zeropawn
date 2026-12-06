@@ -33,6 +33,7 @@ from python.model.checkpoint_schema import (
 )
 from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
+from python.train import train_supervised as train_supervised_module
 from python.train.train_supervised import (
     _atomic_torch_save,
     evaluate,
@@ -79,29 +80,131 @@ def test_zc092_validation_loss_evaluates_unsmoothed():
 # ── ZC-093: AdamW weight decay excludes BatchNorm scales and biases ──────────
 
 
-def test_zc093_adamw_weight_decay_parameter_groups():
-    """ZC-093: 1D parameters and biases are assigned weight_decay=0.0."""
-    model = ChessNet(num_blocks=2, num_filters=32)
+def _train_tiny_and_capture_adamw_groups(tmp_path, monkeypatch, inject_defect=False):
+    """Run the real ``train_supervised`` on a tiny synthetic split and capture
+    the ``optim_groups`` actually handed to ``torch.optim.AdamW``.
 
-    decay_params = []
-    no_decay_params = []
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if param.ndim <= 1 or name.endswith(".bias"):
-            no_decay_params.append((name, param))
+    With ``inject_defect=True`` the captured groups are rewritten to the
+    pre-ZC-093 shape (a single fully-decayed group) before reaching AdamW,
+    which is used to prove the assertions below detect the original defect.
+    """
+    import numpy as np
+    from types import SimpleNamespace
+
+    from python.data.build_dataset import save_dataset_split
+    from python.train.train_supervised import train_supervised
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "models").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("python.common.artifacts.repo_root", lambda: fake_repo)
+
+    def make_rows(n):
+        return [
+            SimpleNamespace(
+                planes=np.zeros(PLANES_SHAPE, dtype=np.float32),
+                move_idx=0,
+                outcome=0,
+                game_id=i,
+                ply=1,
+                pos_hash=0,
+                legal_mask=np.packbits(np.ones(4672, dtype=bool)),
+                stm=0,
+                plies_left=-1,  # Adoption ADP-13: MLH target (-1 = not computed)
+            )
+            for i in range(n)
+        ]
+
+    ds_dir = tmp_path / "synth"
+    save_dataset_split(ds_dir / "train", make_rows(4), "train")
+    save_dataset_split(ds_dir / "val", make_rows(4), "val")
+
+    real_adamw = torch.optim.AdamW
+    captured: dict = {}
+
+    class _ChessNetSpy(ChessNet):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            captured["model"] = self
+
+    def _adamw_spy(params, *args, **kwargs):
+        groups = [dict(g) for g in params]
+        if inject_defect:
+            # Original defect shape: one group, every parameter decayed.
+            all_params = [p for g in groups for p in g["params"]]
+            groups = [{"params": all_params, "weight_decay": 1e-4}]
+        captured["groups"] = groups
+        return real_adamw(groups, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim, "AdamW", _adamw_spy)
+    monkeypatch.setattr(train_supervised_module, "ChessNet", _ChessNetSpy)
+
+    train_supervised(
+        train_dir=ds_dir / "train",
+        val_dir=ds_dir / "val",
+        batch_size=4,
+        micro_batch_size=2,
+        gradient_accumulation_steps=2,
+        base_lr=0.001,
+        warmup_steps=1,
+        epochs=1,
+        max_steps=1,
+        checkpoint_dir=fake_repo / "models" / "ckpt_zc093",
+        log_dir=tmp_path / "runs_zc093",
+        num_blocks=2,
+        num_filters=32,
+        num_workers=0,
+        gpu_resident=False,
+        allow_uncertified_data=True,
+        verify_identity="stat",
+        device="cpu",
+    )
+    assert "groups" in captured and "model" in captured
+    return captured["groups"], captured["model"]
+
+
+def _assert_adamw_param_groups_exclude_1d(groups, model):
+    """ZC-093 contract: BatchNorm affine weights/biases (and every other 1-D
+    parameter) must sit in the weight_decay=0.0 AdamW group by identity."""
+    all_names = dict(model.named_parameters())
+    assert len(groups) == 2, (
+        f"expected a decay/no-decay split, got {len(groups)} group(s)"
+    )
+    by_wd = {g["weight_decay"]: g for g in groups}
+    assert 0.0 in by_wd, "no weight_decay=0.0 parameter group"
+    decay_group = by_wd[1e-4]
+    no_decay = by_wd[0.0]
+    decay_params = list(decay_group["params"])
+    no_decay_params = list(no_decay["params"])
+    assert decay_params and no_decay_params
+
+    for name, param in all_names.items():
+        if param.ndim <= 1:
+            assert any(p is param for p in no_decay_params), (
+                f"{name} (ndim={param.ndim}) must have weight_decay=0.0"
+            )
         else:
-            decay_params.append((name, param))
+            assert any(p is param for p in decay_params), (
+                f"{name} must be in the decayed group"
+            )
 
-    assert len(no_decay_params) > 0
-    assert len(decay_params) > 0
+    bn_params = [(n, p) for n, p in all_names.items() if "bn" in n]
+    assert bn_params, "model under test has no BatchNorm parameters"
+    for name, param in bn_params:
+        assert any(p is param for p in no_decay_params), (
+            f"BatchNorm parameter {name} must not be weight-decayed (ZC-093)"
+        )
 
-    # Ensure all BatchNorm weight (scale) and bias parameters are in no_decay
-    for name, param in model.named_parameters():
-        if "bn" in name:
-            assert any(p is param for _, p in no_decay_params), f"{name} should not have weight decay"
-        if name.endswith(".bias"):
-            assert any(p is param for _, p in no_decay_params), f"{name} should not have weight decay"
+    # Coverage: every trainable parameter appears in exactly one group.
+    seen_ids = [id(p) for g in groups for p in g["params"]]
+    assert len(seen_ids) == len(set(seen_ids)), "a parameter is in multiple groups"
+    assert set(seen_ids) == {id(p) for p in all_names.values()}
+
+
+def test_zc093_adamw_weight_decay_parameter_groups(tmp_path, monkeypatch):
+    """ZC-093: the optimizer train_supervised actually builds puts 1-D
+    parameters (BatchNorm scales/biases, biases) in the weight_decay=0.0 group."""
+    groups, model = _train_tiny_and_capture_adamw_groups(tmp_path, monkeypatch)
+    _assert_adamw_param_groups_exclude_1d(groups, model)
 
 
 # ── ZC-094: evaluate() on empty validation loader returns complete schema ────
