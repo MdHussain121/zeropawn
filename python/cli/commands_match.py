@@ -538,12 +538,28 @@ def run_batch_match(args: argparse.Namespace) -> int:
     if getattr(args, "no_pgn", False):
         pgn_path = None
     elif getattr(args, "pgn", None):
-        pgn_path = str(safe_resolve(args.pgn))
+        # S05-F16: safe_resolve raises for parent traversal / NUL bytes; route
+        # that through the same tidy _fail path as --openings above.
+        try:
+            pgn_path = str(safe_resolve(args.pgn))
+        except (ValueError, OSError) as e:
+            return _fail(
+                f"Invalid --pgn path: {e}",
+                "path escapes repo or is malformed",
+                "pass a repo-relative PGN path, then see LOG",
+            )
     else:
         pgn_path = str(runs_dir / f"match_{timestamp_str}_{ckpt_tag}.pgn")
 
     if getattr(args, "output_json", None):
-        json_path = str(safe_resolve(args.output_json))
+        try:
+            json_path = str(safe_resolve(args.output_json))
+        except (ValueError, OSError) as e:
+            return _fail(
+                f"Invalid --output path: {e}",
+                "path escapes repo or is malformed",
+                "pass a repo-relative JSON path, then see LOG",
+            )
     else:
         json_path = str(runs_dir / f"match_{timestamp_str}_{ckpt_tag}.json")
 

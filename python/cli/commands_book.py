@@ -16,6 +16,7 @@ from python.cli.common import (
     print_error,
     print_info,
     print_success,
+    print_warning,
     setup_environment,
 )
 from python.data.opening_book import OpeningBook
@@ -311,24 +312,29 @@ def run_book_build(args: argparse.Namespace) -> int:
 
     print_success(f"Exported curated opening book to {exported}")
 
-    # Synchronize to CWD and REPO_ROOT only if target is the canonical book or --force is given
+    # Synchronize to CWD and REPO_ROOT only when the export target *is* the
+    # canonical book (S05-F21): a --force build into an unrelated staging path
+    # must not silently replace the canonical book, bypassing the
+    # existing-artifact guard above.
     canonical_repo = (REPO_ROOT / "data/openings/curated_book.json").resolve()
-    try:
-        if exported.resolve() == canonical_repo or getattr(args, "force", False):
-            locations = [
-                REPO_ROOT / "data/openings/curated_book.json",
-                Path("data/openings/curated_book.json"),
-            ]
-            content = exported.read_text(encoding="utf-8")
-            for loc in locations:
-                try:
-                    if not loc.resolve().samefile(exported.resolve()):
-                        loc.parent.mkdir(parents=True, exist_ok=True)
-                        loc.write_text(content, encoding="utf-8")
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    if exported.resolve() == canonical_repo:
+        locations = [
+            REPO_ROOT / "data/openings/curated_book.json",
+            Path("data/openings/curated_book.json"),
+        ]
+        content = exported.read_text(encoding="utf-8")
+        for loc in locations:
+            try:
+                if not loc.resolve().samefile(exported.resolve()):
+                    loc.parent.mkdir(parents=True, exist_ok=True)
+                    loc.write_text(content, encoding="utf-8")
+            except OSError as e:
+                print_warning(f"Could not sync canonical book to {loc}: {e}")
+    elif getattr(args, "force", False):
+        print_info(
+            f"Canonical book untouched: --output pointed at '{exported}'. Pass "
+            "--output data/openings/curated_book.json to update the canonical book."
+        )
 
     return 0
 
