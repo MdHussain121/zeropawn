@@ -335,16 +335,23 @@ def main():
     )
 
     model = ChessNet(num_blocks=12, num_filters=128)
-    if os.path.exists(args.checkpoint):
-        try:
-            ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-            sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
-            model.load_state_dict(sd)
-            print(f"Loaded checkpoint from {args.checkpoint}")
-        except Exception as e:
-            print(
-                f"Warning: Failed loading checkpoint ({e}); using randomized weights for benchmark"
-            )
+    # S17-F05: fail closed on a missing/invalid checkpoint — benchmarking
+    # randomized weights while recording best_action/root_value/solve_rate as
+    # if meaningful silently corrupts tuning decisions (cf. bench_selfplay's
+    # _resolve_bench_checkpoint, audit S4-02).
+    if not os.path.exists(args.checkpoint):
+        raise SystemExit(
+            f"Checkpoint not found: {args.checkpoint} — refusing to benchmark randomized weights."
+        )
+    try:
+        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
+        model.load_state_dict(sd)
+        print(f"Loaded checkpoint from {args.checkpoint}")
+    except Exception as e:
+        raise SystemExit(
+            f"Failed loading checkpoint {args.checkpoint}: {e} — refusing to benchmark randomized weights."
+        )
     model.to(device)
     model.eval()
     if device.type == "cuda":
