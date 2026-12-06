@@ -105,25 +105,13 @@ def evaluate_heldout(
             "orientation and their masked-accuracy rows are not trustworthy."
         )
 
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    state_dict = checkpoint["model"] if "model" in checkpoint else checkpoint
+    # S18-F14: shared checkpoint loader (canonical unwrap + arch inference).
+    from python.model.checkpoint_loader import load_checkpoint_state
 
-    # Auto-detect architecture from checkpoint metadata or state_dict keys
-    num_blocks = checkpoint.get("num_blocks") if isinstance(checkpoint, dict) else None
-    if num_blocks is None:
-        block_indices = [
-            int(k.split(".")[1])
-            for k in state_dict.keys()
-            if k.startswith("blocks.") and k.endswith(".bn2.weight")
-        ]
-        num_blocks = max(block_indices) + 1 if block_indices else 12
-
-    num_filters = checkpoint.get("num_filters", 128) if isinstance(checkpoint, dict) else 128
-    in_channels = checkpoint.get("in_channels") if isinstance(checkpoint, dict) else None
-    if in_channels is None and isinstance(state_dict, dict) and "stem_conv.weight" in state_dict:
-        in_channels = int(state_dict["stem_conv.weight"].shape[1])
-    if in_channels is None:
-        in_channels = NUM_PLANES
+    state_dict, _ckpt, (num_blocks, num_filters, inferred_in_channels) = load_checkpoint_state(
+        checkpoint_path, weights_only=True
+    )
+    in_channels = inferred_in_channels if inferred_in_channels is not None else NUM_PLANES
     print(f"Model Architecture: {num_blocks} ResBlocks, {num_filters} filters, {in_channels} planes")
 
     model = ChessNet(

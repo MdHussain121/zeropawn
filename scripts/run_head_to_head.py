@@ -50,43 +50,13 @@ def score_excluding_capped(tally: dict[str, int]) -> float:
     return (int(tally.get("a_wins", 0)) + 0.5 * draws) / n_eff
 
 
-def _infer_arch(ck: dict[str, Any]) -> tuple[int, int]:
-    """Extract architecture (num_blocks, num_filters) from metadata or state dict (ZC-216)."""
-    blocks = ck.get("num_blocks") or ck.get("arch_blocks")
-    filters = ck.get("num_filters") or ck.get("arch_filters")
-
-    sd = ck.get("model") or ck.get("model_state_dict") or ck.get("state_dict") or ck
-    if not isinstance(sd, dict):
-        return (int(blocks or 12), int(filters or 128))
-
-    if filters is None:
-        stem = sd.get("stem_conv.weight")
-        if stem is not None and hasattr(stem, "shape") and len(stem.shape) > 0:
-            filters = int(stem.shape[0])
-        else:
-            filters = 128
-
-    if blocks is None:
-        block_ids = set()
-        for k in sd.keys():
-            if str(k).startswith("blocks."):
-                parts = str(k).split(".")
-                if len(parts) > 1 and parts[1].isdigit():
-                    block_ids.add(int(parts[1]))
-        blocks = len(block_ids) if block_ids else 12
-
-    return (int(blocks), int(filters))
-
-
 def load_model(ckpt: str, device: str):
-    from python.model.chess_net import ChessNet
+    """S18-F14: delegate to the shared checkpoint loader (canonical unwrap,
+    metadata-or-shape arch inference, strict load, weights_only unpickler).
+    The former local ``_infer_arch`` duplicate is retired with it."""
+    from python.model.checkpoint_loader import load_chessnet_checkpoint
 
-    ck = torch.load(ckpt, map_location="cpu", weights_only=True)
-    num_blocks, num_filters = _infer_arch(ck) if isinstance(ck, dict) else (12, 128)
-    sd = ck.get("model") or ck.get("model_state_dict") or ck.get("state_dict") or ck
-    model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).to(device)
-    model.load_state_dict(sd)
-    model.eval()
+    model, _info = load_chessnet_checkpoint(ckpt, device)
     return model
 
 

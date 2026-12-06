@@ -54,7 +54,6 @@ import python  # noqa: F401
 import zeropawn_cpp
 from python.cli.common import REPO_ROOT, get_default_checkpoint_path
 from python.eval.sprt import compute_sprt_llr, compute_sprt_llr_pentanomial
-from python.model.chess_net import ChessNet
 
 DEFAULT_OPENINGS_PATH = (REPO_ROOT / "data" / "openings" / "eval_openings_50.epd").resolve()
 
@@ -355,24 +354,11 @@ def check_ram_watchdog(max_sys_percent: float = 90.0, max_proc_mb: float = 4096.
 
 
 def _load_model(path: str, device: str) -> torch.nn.Module:
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    num_blocks = ckpt.get("num_blocks") or ckpt.get("arch_blocks") if isinstance(ckpt, dict) else None
-    num_filters = ckpt.get("num_filters") or ckpt.get("arch_filters") if isinstance(ckpt, dict) else None
-    sd = ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
-    if isinstance(sd, dict):
-        if num_filters is None:
-            stem = sd.get("stem_conv.weight")
-            if stem is not None and hasattr(stem, "shape") and len(stem.shape) > 0:
-                num_filters = int(stem.shape[0])
-        if num_blocks is None:
-            b_ids = {int(k.split(".")[1]) for k in sd if k.startswith("blocks.") and k.split(".")[1].isdigit()}
-            if b_ids:
-                num_blocks = len(b_ids)
-    num_blocks = int(num_blocks or 12)
-    num_filters = int(num_filters or 128)
-    model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).to(device)
-    model.load_state_dict(sd)
-    model.eval()
+    """S18-F14: delegate to the shared checkpoint loader (canonical unwrap,
+    metadata-or-shape arch inference, strict load, weights_only unpickler)."""
+    from python.model.checkpoint_loader import load_chessnet_checkpoint
+
+    model, _info = load_chessnet_checkpoint(path, device)
     return model
 
 

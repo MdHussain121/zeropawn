@@ -44,7 +44,6 @@ if os.path.isdir(_winlibs_bin):
         pass
 
 import zeropawn_cpp
-from python.model.chess_net import ChessNet
 
 
 TEST_POSITIONS = [
@@ -125,14 +124,10 @@ def evaluate_checkpoint(ckpt_path: str, device: str = "cuda"):
     print(f"EVALUATING VALUE SIGN TEST ON: {ckpt_path}")
     print(f"{'=' * 75}")
 
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
-    state_dict = ckpt.get("model", ckpt.get("state_dict", ckpt))
-    num_blocks = ckpt.get("num_blocks", 12)
-    num_filters = ckpt.get("num_filters", 128)
+    # S18-F14: shared checkpoint loader (arch inference + strict load).
+    from python.model.checkpoint_loader import load_chessnet_checkpoint
 
-    model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).to(device)
-    model.load_state_dict(state_dict)
-    model.eval()
+    model, _info = load_chessnet_checkpoint(ckpt_path, device)
 
     correct_sign = 0
     total = len(TEST_POSITIONS)

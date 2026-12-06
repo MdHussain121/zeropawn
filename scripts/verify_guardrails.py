@@ -395,19 +395,24 @@ def verify_output_differences(
     print("GUARDRAIL 1: Output Difference Verification (Dual Dataset Validation)")
     print("=" * 80)
 
+    # S18-F14: shared checkpoint loader replaces the hardcoded 12x128
+    # metadata-only load (canonical unwrap, arch inference, strict load,
+    # tensor-only weights_only unpickler — SA3-02).  One load feeds both the
+    # CPU baseline and the production-GPU models.
+    from python.model.checkpoint_loader import load_checkpoint_state
+
+    state_dict, _ckpt, (num_blocks, num_filters, _in_channels) = load_checkpoint_state(
+        checkpoint_path, weights_only=True
+    )
+
     # 1. Baseline CPU FP32 model
-    cpu_model = ChessNet(num_blocks=12, num_filters=128).to("cpu")
-    # SA3-02: the guardrail checkpoint is consumed as primitives + a state_dict
-    # only; force the tensor-only weights_only unpickler so a payload carrying
-    # arbitrary pickled objects fails closed instead of being deserialized.
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    state_dict = ckpt["model"] if "model" in ckpt else ckpt.get("model_state_dict", ckpt)
+    cpu_model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).to("cpu")
     cpu_model.load_state_dict(state_dict)
     cpu_model.eval()
 
     # 2. Production GPU bfloat16 model
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    gpu_model = ChessNet(num_blocks=12, num_filters=128).to(device)
+    gpu_model = ChessNet(num_blocks=num_blocks, num_filters=num_filters).to(device)
     gpu_model.load_state_dict(state_dict)
     gpu_model.to(memory_format=torch.channels_last)
     gpu_model.eval()

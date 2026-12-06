@@ -26,7 +26,6 @@ sys.path.insert(0, "build/cpp")
 sys.path.insert(0, ".")
 
 from python.common.hashio import git_commit, sha256_file
-from python.model.chess_net import ChessNet
 from python.eval.match_runner import MatchRunner, elo_interval, rescore_pgn
 
 
@@ -75,10 +74,11 @@ def main() -> int:
         pgn_path.unlink()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=True)
-    sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
-    model = ChessNet(num_blocks=12, num_filters=128).to(device)
-    model.load_state_dict(sd)
+    # S18-F14: shared checkpoint loader replaces the hardcoded 12x128
+    # metadata-only load (canonical unwrap, arch inference, strict load).
+    from python.model.checkpoint_loader import load_chessnet_checkpoint
+
+    model, _info = load_chessnet_checkpoint(args.ckpt, device)
     model.eval()
 
     import zeropawn_cpp

@@ -56,16 +56,15 @@ def evaluate_val_set(
         val_path / "outcomes.bin", dtype=np.uint8, mode="r", shape=(num_samples,)
     )
 
-    # Load model
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
-    state_dict = ckpt.get("model", ckpt.get("state_dict", ckpt))
-    num_blocks = ckpt.get("num_blocks", 12)
-    num_filters = ckpt.get("num_filters", 128)
-    in_channels = ckpt.get("in_channels") if isinstance(ckpt, dict) else None
-    if in_channels is None and isinstance(state_dict, dict) and "stem_conv.weight" in state_dict:
-        in_channels = int(state_dict["stem_conv.weight"].shape[1])
-    if in_channels is None:
-        in_channels = int(planes_shape[0])
+    # Load model — S18-F14: shared checkpoint loader (canonical unwrap +
+    # arch inference + strict load); the val split's plane depth remains the
+    # in_channels fallback when the checkpoint carries none.
+    from python.model.checkpoint_loader import load_checkpoint_state
+
+    state_dict, _ckpt, (num_blocks, num_filters, inferred_in_channels) = load_checkpoint_state(
+        ckpt_path, weights_only=True
+    )
+    in_channels = inferred_in_channels if inferred_in_channels is not None else int(planes_shape[0])
 
     model = ChessNet(in_channels=in_channels, num_blocks=num_blocks, num_filters=num_filters).to(
         device
