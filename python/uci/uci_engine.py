@@ -546,27 +546,34 @@ class UCIEngine:
         if self.device == "cuda":
             t = t.to(memory_format=torch.channels_last)
 
+        # Adoption ADP-12 (audit S13-F12): when the MLH term is enabled the
+        # evaluator pays for the aux head and hands the native search a third
+        # element. ``forward_with_aux`` already returns policy and value, so it
+        # is the ONLY forward pass in MLH mode — the previous code ran the full
+        # model twice per leaf. At MLHWeight=0 (the default) this is the
+        # historical single-pass 2-tuple.
+        _mlh_mode = float(getattr(self, "mlh_weight", 0.0)) > 0.0 and hasattr(
+            self.model, "forward_with_aux"
+        )
         with torch.no_grad():
             with self._lock:
                 if self.device == "cuda":
                     with torch.amp.autocast(self.device, dtype=torch.bfloat16):
-                        p_logits, v_wdl = self.model(t)
+                        if _mlh_mode:
+                            p_logits, v_wdl, moves_left_pred = self.model.forward_with_aux(t)
+                        else:
+                            p_logits, v_wdl = self.model(t)
                 else:
-                    p_logits, v_wdl = self.model(t)
+                    if _mlh_mode:
+                        p_logits, v_wdl, moves_left_pred = self.model.forward_with_aux(t)
+                    else:
+                        p_logits, v_wdl = self.model(t)
             p_probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy()
             v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
             scalar_val = float(v_probs[0] - v_probs[2])
 
-        # Adoption ADP-12: only when the MLH term is enabled does the evaluator
-        # pay for the aux head and hand the native search a third element. At
-        # MLHWeight=0 (the default) this is the historical 2-tuple.
-        if float(getattr(self, "mlh_weight", 0.0)) > 0.0 and hasattr(
-            self.model, "forward_with_aux"
-        ):
-            with torch.no_grad():
-                with self._lock:
-                    _p, _v, _ml = self.model.forward_with_aux(t)
-            moves_left = float(_ml.reshape(-1)[0].float().item())
+        if _mlh_mode:
+            moves_left = float(moves_left_pred.reshape(-1)[0].float().item())
             return (p_probs.astype(np.float32), scalar_val, moves_left)
 
         # Return a float32 ndarray (not a Python list): the native binding has
@@ -592,16 +599,37 @@ class UCIEngine:
         if self.device == "cuda":
             t = t.to(memory_format=torch.channels_last)
 
+        # Audit S13-F12 corollary: in MLH mode the batched callback must return
+        # the moves-left third element too. The native batch evaluator accepts
+        # (policy, value, moves_left) per element (bindings.cpp), so at
+        # BatchSize>1 the MLH selection term is no longer inert; forward_with_aux
+        # stays the single forward pass.
+        _mlh_mode = float(getattr(self, "mlh_weight", 0.0)) > 0.0 and hasattr(
+            self.model, "forward_with_aux"
+        )
         with torch.no_grad():
             with self._lock:
                 if self.device == "cuda":
                     with torch.amp.autocast(self.device, dtype=torch.bfloat16):
-                        p_logits, v_wdl = self.model(t)
+                        if _mlh_mode:
+                            p_logits, v_wdl, mlh_preds = self.model.forward_with_aux(t)
+                        else:
+                            p_logits, v_wdl = self.model(t)
                 else:
-                    p_logits, v_wdl = self.model(t)
+                    if _mlh_mode:
+                        p_logits, v_wdl, mlh_preds = self.model.forward_with_aux(t)
+                    else:
+                        p_logits, v_wdl = self.model(t)
             p_probs = torch.softmax(p_logits.float(), dim=-1).cpu().numpy()
             v_probs = torch.softmax(v_wdl.float(), dim=-1).cpu().numpy()
             scalar_vals = (v_probs[:, 0] - v_probs[:, 2]).astype(float)
+
+        if _mlh_mode:
+            mlh_vals = mlh_preds.reshape(-1).float().cpu().numpy()
+            return [
+                (p_probs[i], float(scalar_vals[i]), float(mlh_vals[i]))
+                for i in range(len(games))
+            ]
 
         # Array returns (not .tolist() lists): the binding fast-paths numpy
         # arrays; list serialization cost ~2.4x throughput at B=16 (audit H-4).
