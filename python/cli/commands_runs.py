@@ -234,6 +234,28 @@ def run_runs_recover(args: argparse.Namespace) -> int:
     # usable checkpoint, never merely the newest .pt by mtime (audit INF-03).
     from python.train.train_rl import inspect_rl_checkpoint, is_resumable_candidate
 
+    def _resumable(f):
+        info = inspect_rl_checkpoint(f)
+        return bool(info) and is_resumable_candidate(info)[0]
+
+    # S06-F06: the named run directory was resolved and validated but then
+    # ignored — every suggestion came from the shared checkpoints dir and could
+    # belong to a different run. Prefer checkpoints stored in the named run's
+    # own directory; the shared dir is only the fallback.
+    local_ckpts = [
+        f
+        for f in sorted(d.glob("*.pt"), key=lambda f: f.stat().st_mtime, reverse=True)
+        if _resumable(f)
+    ]
+    if local_ckpts:
+        cand = local_ckpts[0]
+        console.print(f"[bold green]Recovered run-local checkpoint:[/] [cyan]{cand}[/cyan]")
+        console.print(
+            "\n[bold yellow]To resume from this checkpoint, execute:[/bold yellow]\n"
+            f"  [bold cyan]chess train --resume {cand}[/bold cyan]\n"
+        )
+        return 0
+
     ckpt_dir = REPO_ROOT / "models" / "checkpoints_rl"
     latest_ckpt = ckpt_dir / "latest_checkpoint.pt"
     if latest_ckpt.is_file():
@@ -254,10 +276,6 @@ def run_runs_recover(args: argparse.Namespace) -> int:
         return 0
     else:
         # Check all checkpoints in ckpt_dir (validated, newest first)
-        def _resumable(f):
-            info = inspect_rl_checkpoint(f)
-            return bool(info) and is_resumable_candidate(info)[0]
-
         ckpts = [
             f
             for f in sorted(ckpt_dir.glob("*.pt"), key=lambda f: f.stat().st_mtime, reverse=True)
@@ -273,6 +291,6 @@ def run_runs_recover(args: argparse.Namespace) -> int:
             return 0
         else:
             console.print(
-                "[bold red]No resumable checkpoint found in models/checkpoints_rl.[/bold red]"
+                f"[bold red]No resumable checkpoint found in {d} or models/checkpoints_rl.[/bold red]"
             )
             return 1

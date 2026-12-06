@@ -264,12 +264,20 @@ def run_config_get(args: argparse.Namespace) -> int:
     table.add_row("Type", cf.type_name)
     table.add_row("Current Value", str(val))
     table.add_row("Default Value", str(cf.default))
-    table.add_row(
-        "Allowed Values",
-        f"[{cf.min_val}..{cf.max_val}]"
-        if cf.min_val is not None
-        else (str(cf.choices) if cf.choices else "any"),
-    )
+    # Bounds rendering mirrors run_config_list (audit 2026-11-28 w4a
+    # NEW-BUG-4; S06-F09): a min-only field is ">= min", a max-only field is
+    # "<= max" — neither collapses to the bare type or hides its bound.
+    if cf.min_val is not None and cf.max_val is not None:
+        allowed_str = f"[{cf.min_val}..{cf.max_val}]"
+    elif cf.min_val is not None:
+        allowed_str = f">= {cf.min_val}"
+    elif cf.max_val is not None:
+        allowed_str = f"<= {cf.max_val}"
+    elif cf.choices:
+        allowed_str = str(cf.choices)
+    else:
+        allowed_str = "any"
+    table.add_row("Allowed Values", allowed_str)
     table.add_row("Runtime Destination", cf.runtime_dest)
     table.add_row("Description", cf.description)
     table.add_row("Applicable Workflows", ", ".join(cf.applicable_workflows))

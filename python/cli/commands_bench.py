@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from python.cli.common import print_error
 from python.cli.models import get_default_model_path
@@ -164,7 +165,14 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Run batch scaling sweep with comma-separated batch sizes",
     )
     bench_parser.add_argument(
-        "--sims", type=int, default=400, help="Simulations per tested batch size (default: 400)"
+        "--sims",
+        type=int,
+        default=400,
+        help=(
+            "Simulations for the batch sweep (default: 400). On bare `bench` "
+            "(self-play default) this maps to --full-sims only when typed "
+            "explicitly; otherwise full-sims defaults to 50 like `bench selfplay`."
+        ),
     )
     bench_parser.add_argument("--checkpoint", type=str, default=None, help="Model checkpoint path")
     bench_parser.add_argument(
@@ -366,10 +374,21 @@ def run_verify(args: argparse.Namespace) -> int:
 
 
 def run_bench_default(args: argparse.Namespace) -> int:
-    """Default handler for `chess bench` (ZC-122)."""
-    explicit_output = (
-        getattr(args, "output", None) is not None
-        and getattr(args, "output") != "docs/perf/BATCH_SWEEP_EXTENDED.json"
+    """Default handler for `chess bench` (ZC-122).
+
+    Dispatch rule (S06-F05): --batch-sizes/--checkpoint, an explicitly typed
+    --output, or a non-default --sims route to the batch sweep; everything
+    else runs the SAME self-play benchmark as `chess bench selfplay` with the
+    same defaults (full_sims 50). --sims maps onto full_sims only when the
+    user actually typed it (argv check — the parser default cannot
+    distinguish typed 400 from untyped), so bare `bench` and `bench selfplay`
+    no longer differ by 8x in benchmark cost by default.
+    """
+    argv = sys.argv[1:] if hasattr(sys, "argv") else []
+    typed_sims = "--sims" in argv
+    typed_output = "--output" in argv or "-o" in argv
+    explicit_output = getattr(args, "output", None) is not None and (
+        getattr(args, "output") != "docs/perf/BATCH_SWEEP_EXTENDED.json" or typed_output
     )
     explicit_sims = getattr(args, "sims", None) is not None and getattr(args, "sims") != 400
     if (
@@ -379,17 +398,15 @@ def run_bench_default(args: argparse.Namespace) -> int:
         or explicit_sims
     ):
         return run_batch_sweep(args)
-    # Default to self-play benchmark with standard parameters if no subcommand
+    # Default to self-play benchmark with the SAME parameters as
+    # `chess bench selfplay` if no subcommand (S06-F05).
     setattr(args, "mode", "selfplay")
     setattr(args, "warmup_sec", 2.0)
     setattr(args, "counted_sec", 10.0)
     setattr(args, "trials", 1)
     setattr(args, "concurrency", 24)
-    setattr(
-        args,
-        "full_sims",
-        getattr(args, "sims", 50) if getattr(args, "sims", None) is not None else 50,
-    )
+    sims_val = getattr(args, "sims", None)
+    setattr(args, "full_sims", sims_val if typed_sims and sims_val is not None else 50)
     setattr(args, "fast_sims", 10)
     setattr(args, "checkpoint_path", getattr(args, "checkpoint", None))
     # The bare `zeropawn bench` default for --output is a .json FILE path; it

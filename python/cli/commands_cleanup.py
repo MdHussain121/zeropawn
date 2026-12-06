@@ -206,7 +206,9 @@ def run_dry_run(args: argparse.Namespace) -> int:
         "Physical Disk Space Reclaimed:", "0 B (Same-filesystem atomic move to quarantine)"
     )
 
-    console.print(Table(title="Workspace Space Analysis", box=box.ROUNDED))
+    # S06-F02: print the summary panel that was just built (it was previously
+    # discarded, and a brand-new empty table was printed instead).
+    console.print(summary_panel)
     console.print(
         "[bold yellow]NOTE:[/] This is a non-destructive dry-run. No real files have been moved or deleted.\n"
         "To execute quarantine for approved entries, run:\n"

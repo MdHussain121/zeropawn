@@ -22,6 +22,39 @@ _WIZARD_SESSION_STATE: Dict[str, Dict[str, Any]] = {}
 _WIZARD_SELECTED_MODELS: Dict[str, Optional[Path]] = {}
 
 
+def split_direct_command_tokens(op: OperationDef) -> Tuple[List[str], List[str]]:
+    """Split ``op.direct_command`` into (command_toks, fixed_flag_toks).
+
+    S06-F04: placeholders — and the value-carrying flags that precede them
+    (e.g. "--epochs <N>") — are skipped here, because the parameter loop
+    re-emits those flags with actual values. Keeping them (as the [V] preview
+    once did) leaves orphan flags that fail parser validation for a perfectly
+    valid configuration.
+    """
+    cmd_parts = op.direct_command.split()
+    if cmd_parts and cmd_parts[0] in ("chess", "zeropawn"):
+        cmd_parts = cmd_parts[1:]
+    arg_flags = {a.flag for a in op.arguments}
+    command_toks: List[str] = []
+    fixed_flag_toks: List[str] = []
+    i = 0
+    while i < len(cmd_parts):
+        part = cmd_parts[i]
+        if part.startswith(("<", "[")):
+            i += 1
+            continue
+        if part.startswith("-"):
+            nxt = cmd_parts[i + 1] if i + 1 < len(cmd_parts) else None
+            value_placeholder = nxt is not None and nxt.startswith(("<", "["))
+            if part not in arg_flags and not value_placeholder:
+                fixed_flag_toks.append(part)
+            i += 2 if value_placeholder else 1
+        else:
+            command_toks.append(part)
+            i += 1
+    return command_toks, fixed_flag_toks
+
+
 def build_preset_tokens(
     op: OperationDef,
     effective_params: Dict[str, Any],
@@ -44,27 +77,7 @@ def build_preset_tokens(
     # registry's direct_command.  Placeholders (and the value-carrying flags
     # that precede them, e.g. "--epochs <N>") are skipped: the parameter loop
     # below re-emits those flags with the actual values.
-    cmd_parts = op.direct_command.split()
-    if cmd_parts and cmd_parts[0] in ("chess", "zeropawn"):
-        cmd_parts = cmd_parts[1:]
-    arg_flags = {a.flag for a in op.arguments}
-    command_toks: List[str] = []
-    fixed_flag_toks: List[str] = []
-    i = 0
-    while i < len(cmd_parts):
-        part = cmd_parts[i]
-        if part.startswith(("<", "[")):
-            i += 1
-            continue
-        if part.startswith("-"):
-            nxt = cmd_parts[i + 1] if i + 1 < len(cmd_parts) else None
-            value_placeholder = nxt is not None and nxt.startswith(("<", "["))
-            if part not in arg_flags and not value_placeholder:
-                fixed_flag_toks.append(part)
-            i += 2 if value_placeholder else 1
-        else:
-            command_toks.append(part)
-            i += 1
+    command_toks, fixed_flag_toks = split_direct_command_tokens(op)
 
     # Changed parameters -> flags (same rule as the [V] preview, including
     # required arguments).
@@ -302,11 +315,11 @@ def run_configuration_wizard(
             # Preview and dry-run
             from python.cli.combinations import SafeParserValidator
 
-            cmd_tokens = [
-                tok
-                for tok in op.direct_command.split()
-                if tok not in ("zeropawn", "chess") and not tok.startswith("<")
-            ]
+            # S06-F04: skip value-carrying flags whose next token is a
+            # placeholder (the parameter loop re-emits them with values) —
+            # same splitting rule as build_preset_tokens.
+            _cmd_toks, _fixed_toks = split_direct_command_tokens(op)
+            cmd_tokens = _cmd_toks + _fixed_toks
             for a in op.arguments:
                 val = effective_params.get(a.name, a.default)
                 if val != a.default or a.required:

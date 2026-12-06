@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -90,22 +91,19 @@ def _stream_reader(
 
 
 def terminate_process_tree(proc: subprocess.Popen, timeout: float = 3.0) -> None:
-    """Terminate a process and its child processes safely on Windows and Unix."""
+    """Terminate a process and its child processes safely on Windows and Unix.
+
+    S06-F08: the tree is killed while the parent is still alive and
+    enumerable. The old terminate-parent-first path returned as soon as the
+    direct child died, orphaning every process the child had spawned.
+    """
     if proc.poll() is not None:
         return
 
-    try:
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    except Exception:
-        pass
-
-    # Escalated termination
     if sys.platform == "win32":
+        # Popen.terminate() is TerminateProcess on Windows (no graceful mode,
+        # parent only), so go straight to the tree kill while the tree can
+        # still be enumerated.
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -113,6 +111,32 @@ def terminate_process_tree(proc: subprocess.Popen, timeout: float = 3.0) -> None
                 stderr=subprocess.DEVNULL,
                 timeout=3.0,
             )
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+            return
+        except Exception:
+            pass
+    else:
+        # POSIX: the bridge starts the child in its own process group, so
+        # signalling the group reaches every descendant without ever
+        # signalling our own group. Fall back to terminate/kill on the direct
+        # child when the group is unavailable (foreign or already reaped).
+        try:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
         except Exception:
             pass
 
@@ -222,6 +246,10 @@ class SubprocessOutputBridge:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                # S06-F08: give the child its own process group on POSIX so
+                # terminate_process_tree can signal the whole tree with
+                # killpg without ever signalling our own group.
+                start_new_session=(sys.platform != "win32"),
             )
 
             stdout_thread = threading.Thread(

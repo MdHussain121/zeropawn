@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import logging
 import time
 from pathlib import Path
@@ -232,7 +233,9 @@ def run_search(args: argparse.Namespace) -> int:
             "throughput_sims_s": round(throughput, 1),
             "device": device,
         }
-        console.print(json.dumps(data, indent=2))
+        # S06-F10: machine-readable JSON must not pass through Rich, which
+        # soft-wraps at console width and breaks json.load/jq under pipes.
+        sys.stdout.write(json.dumps(data, indent=2) + "\n")
         return 0
 
     panel_text = (

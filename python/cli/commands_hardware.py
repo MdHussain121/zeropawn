@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import logging
 
 from rich import box
@@ -136,7 +137,9 @@ def run_hardware_info(args: argparse.Namespace) -> int:
             "bf16_supported": hw.bf16_supported,
             "fp16_supported": hw.fp16_supported,
         }
-        console.print(json.dumps(data, indent=2))
+        # S06-F10: machine-readable JSON must not pass through Rich, which
+        # soft-wraps at console width and breaks json.load/jq under pipes.
+        sys.stdout.write(json.dumps(data, indent=2) + "\n")
         return 0
 
     table = Table(
@@ -227,7 +230,9 @@ def run_hardware_profile(args: argparse.Namespace) -> int:
         data = profile.to_dict()
         if workload_filter != "all":
             data["workloads"] = {workload_filter: data["workloads"].get(workload_filter, {})}
-        console.print(json.dumps(data, indent=2))
+        # S06-F10: machine-readable JSON must not pass through Rich, which
+        # soft-wraps at console width and breaks json.load/jq under pipes.
+        sys.stdout.write(json.dumps(data, indent=2) + "\n")
         return 0
 
     # Table output

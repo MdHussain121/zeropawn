@@ -24,9 +24,15 @@ COLOR_BORDER = "bright_blue"
 
 
 def is_interactive() -> bool:
-    """Return True if stdout and stdin are interactive terminals."""
+    """Return True if stdout and stdin are interactive terminals.
+
+    NO_COLOR is deliberately NOT part of interactivity (S06-F03): it is a
+    color-policy request, not a "do not prompt me" request. Folding it in here
+    bypassed the destructive-quarantine confirmation for users with NO_COLOR=1
+    set in an interactive terminal.
+    """
     try:
-        return sys.stdout.isatty() and sys.stdin.isatty() and not os.environ.get("NO_COLOR")
+        return sys.stdout.isatty() and sys.stdin.isatty()
     except Exception:
         return False
 
