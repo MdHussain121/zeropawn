@@ -1349,19 +1349,36 @@ def run_data_check_leakage(args: argparse.Namespace) -> int:
         console.print(f"[bold red]Leakage check failed to complete: {e}[/bold red]")
         return 2
 
-    exit_code = 0
+    # S05-F01: severity-ordered exit code. The previous single-loop assignment
+    # let each result OVERWRITE the previous value, so a FAIL (leakage
+    # detected) followed by a BOUNDED/SKIPPED result was downgraded to 3/2 —
+    # and --allow-bounded then returned 0 despite detected leakage. A FAIL
+    # must never be maskable; --allow-bounded may only accept a pure-bounded
+    # scan (no FAIL, no SKIPPED).
+    saw_fail = False
+    saw_skipped = False
+    saw_bounded = False
     for r in results:
         if r.status == CheckStatus.FAIL:
             console.print(f"[bold red]FAIL[/bold red] {r.name}: {r.detail}")
-            exit_code = 1
+            saw_fail = True
         elif r.status == CheckStatus.BOUNDED:
             console.print(f"[yellow]BOUNDED[/yellow] {r.name}: {r.detail} (coverage: {r.coverage})")
-            exit_code = 3
+            saw_bounded = True
         elif r.status == CheckStatus.SKIPPED:
             console.print(f"[yellow]SKIPPED[/yellow] {r.name}: {r.detail}")
-            exit_code = 2
+            saw_skipped = True
         else:
             console.print(f"[bold green]PASS[/bold green] {r.name}: {r.detail} ({r.coverage})")
+
+    if saw_fail:
+        exit_code = 1
+    elif saw_skipped:
+        exit_code = 2
+    elif saw_bounded:
+        exit_code = 3
+    else:
+        exit_code = 0
 
     if exit_code == 0:
         console.print(
