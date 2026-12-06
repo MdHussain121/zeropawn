@@ -391,8 +391,16 @@ def sanitize_theme(theme: Optional[str]) -> Optional[str]:
 
 
 def resolve_device(requested: Optional[str] = None) -> str:
-    """Central device probe: honour valid request, else cuda-if-available."""
-    if requested:
+    """Central device probe: honour valid request, else cuda-if-available.
+
+    ``"auto"`` (and an empty string) is the documented registry default for
+    ``system.device`` / ``system.train_device`` / ``system.infer_device``
+    (the choices list includes it) and is propagated verbatim onto
+    ``args.device`` by the config engine, so it must mean "probe" here
+    rather than raise (S03-F01). ``"gpu"`` stays accepted and normalizes to
+    ``"cuda"``.
+    """
+    if requested is not None:
         r = requested.strip().lower()
         if r in ("cuda", "gpu"):
             try:
@@ -405,7 +413,8 @@ def resolve_device(requested: Optional[str] = None) -> str:
             return "cpu"
         if r == "cpu":
             return "cpu"
-        raise ValueError(f"Invalid --device {requested!r}: use 'cuda' or 'cpu'.")
+        if r not in ("", "auto"):
+            raise ValueError(f"Invalid --device {requested!r}: use 'auto', 'cuda' or 'cpu'.")
     try:
         import torch
 
