@@ -46,6 +46,50 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _get_recorded_mcts_baseline(ckpt_path: str) -> Optional[float]:
+    """Look up the MCTS solve-rate baseline recorded for this checkpoint (S05-F11).
+
+    Reads the same store as ``get_baseline_for_model`` but only its unambiguous
+    precedence tiers (full/short SHA-256 match, then exact filename with SHA
+    verification). Returns None when no confident match exists so the MCTS row
+    omits the delta instead of comparing against the *policy* baseline.
+    """
+    from python.eval.baselines import load_baselines
+
+    try:
+        baselines = load_baselines()
+        if not baselines:
+            return None
+        p = Path(ckpt_path)
+        actual_sha = ""
+        if p.is_file():
+            from python.common.hashio import sha256_file
+
+            try:
+                actual_sha = sha256_file(p)
+            except Exception:
+                actual_sha = ""
+        keys = ([actual_sha, actual_sha[:8]] if actual_sha else []) + [p.name]
+        for key in keys:
+            entry = baselines.get(key)
+            if not isinstance(entry, dict):
+                continue
+            mcts_rate = entry.get("mcts_rate")
+            if mcts_rate is None:
+                continue
+            if key == p.name and actual_sha and entry.get("sha256") != actual_sha:
+                # Filename match contradicted by the recorded hash: reject, the
+                # same way get_baseline_for_model rejects it for policy rates.
+                continue
+            try:
+                return float(mcts_rate)
+            except (TypeError, ValueError):
+                continue
+        return None
+    except Exception:
+        return None
+
+
 def _validate_puzzle_numerics(args: argparse.Namespace) -> Optional[str]:
     if getattr(args, "mcts_sims", None) is not None and args.mcts_sims < 1:
         return "--mcts-sims must be >= 1."
@@ -73,6 +117,14 @@ def _validate_puzzle_numerics(args: argparse.Namespace) -> Optional[str]:
         return "--min-rating must be <= --max-rating."
     if getattr(args, "start_index", None) is not None and args.start_index < 0:
         return "--start-index must be >= 0."
+    # Learn-mode numerics (S05-F12); eval/solve modes do not define these flags.
+    if getattr(args, "count", None) is not None and args.count < 1:
+        return "--count must be >= 1."
+    if getattr(args, "lr", None) is not None and args.lr <= 0:
+        return "--lr must be > 0."
+    anchor_ratio = getattr(args, "anchor_ratio", None)
+    if anchor_ratio is not None and not (0.0 <= anchor_ratio <= 1.0):
+        return "--anchor-ratio must be in 0..1."
     return None
 
 
@@ -404,6 +456,15 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
         CurriculumTier,
     )
     from rich.table import Table
+
+    # S05-F12: learn mode previously skipped numeric validation entirely, so
+    # e.g. --count -5 produced a 1-puzzle session reported as success, and
+    # --batch-size 0 / negative --lr / out-of-range --anchor-ratio flowed into
+    # MistakeLearner unchecked.
+    err = _validate_puzzle_numerics(args)
+    if err:
+        print_error(f"Invalid arguments: {err}")
+        return 1
 
     device = resolve_device(args.device)
     try:
@@ -952,14 +1013,19 @@ def run_eval_puzzles(args: argparse.Namespace) -> int:
         ),
     ]
     if args.mcts_puzzles > 0:
-        if model_baseline is not None:
-            diff_mcts = mcts_rate - model_baseline
+        # S05-F11: compare like with like. The recorded *policy* baseline must
+        # not be subtracted from the MCTS solve rate (MCTS search scores higher
+        # than raw policy by construction). Use the recorded MCTS baseline when
+        # one exists; otherwise omit the delta.
+        mcts_baseline = _get_recorded_mcts_baseline(ckpt_path)
+        if mcts_baseline is not None:
+            diff_mcts = mcts_rate - mcts_baseline
             sign_mcts = "+" if diff_mcts >= 0 else ""
             vs_mcts_str = (
-                f"; vs_baseline {sign_mcts}{diff_mcts:.2f}% (D, baseline {model_baseline:.1f}%)"
+                f"; vs_baseline {sign_mcts}{diff_mcts:.2f}% (D, baseline {mcts_baseline:.1f}%)"
             )
         else:
-            vs_mcts_str = "; vs_baseline N/A (no baseline recorded)"
+            vs_mcts_str = "; vs_baseline N/A (no MCTS baseline recorded)"
         rows.append(
             (
                 f"mcts_{args.mcts_sims}sims",
