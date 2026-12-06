@@ -449,7 +449,10 @@ class StockfishPlayer:
     """Wrapper around Stockfish engine subprocess communicating via UCI."""
 
     def __init__(
-        self, stockfish_path: Optional[Union[str, Path]] = None, nodes: int = 1000
+        self,
+        stockfish_path: Optional[Union[str, Path]] = None,
+        nodes: int = 1000,
+        handshake_timeout: float = 30.0,
     ) -> None:
         if stockfish_path is None:
             from python.data.stockfish_eval import get_default_stockfish_path
@@ -466,20 +469,54 @@ class StockfishPlayer:
                 f"Stockfish binary on Windows must end with .exe: {self.stockfish_path}"
             )
         self.nodes = nodes
+        self.handshake_timeout = float(handshake_timeout)
+        self.elo: Optional[int] = None
         self.proc: Optional[subprocess.Popen] = None
         self._line_queue: queue.Queue[Optional[str]] = queue.Queue()
         self._reader_thread: Optional[threading.Thread] = None
         self._start_process()
 
     def _reader_worker(self) -> None:
-        if not self.proc or not self.proc.stdout:
+        # S13-F02: bind the queue AND the process this thread was created for.
+        # _start_process reassigns both when get_move restarts a wedged engine;
+        # if the old thread dereferenced the attributes at put-time, its EOF
+        # sentinel could poison the NEW generation's queue, the next readline
+        # would spuriously raise "closed stdout unexpectedly", and the whole
+        # match would abort.
+        proc = self.proc
+        q = self._line_queue
+        if not proc or not proc.stdout:
             return
         try:
-            for line in iter(self.proc.stdout.readline, ""):
-                self._line_queue.put(line.strip())
+            for line in iter(proc.stdout.readline, ""):
+                q.put(line.strip())
         except (OSError, ValueError):
             pass
-        self._line_queue.put(None)
+        q.put(None)
+
+    def _await_uci_token(self, token: str, timeout: Optional[float] = None) -> None:
+        """Wait until the engine sends ``token`` (S13-F18).
+
+        The handshake loops used to break on the FIRST timed-out read, so a
+        slow-starting engine (e.g. a large NNUE load) was treated as ready
+        before ``uciok``/``readyok`` and its first ``go`` wedged until the
+        30 s get_move timeout — triggering the expensive restart path and a
+        forfeit. A timed-out read now keeps waiting until the deadline; engine
+        death still raises via :meth:`readline`, and deadline exhaustion
+        raises loudly instead of pretending the engine is ready.
+        """
+        effective = self.handshake_timeout if timeout is None else float(timeout)
+        deadline = time.monotonic() + effective
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise RuntimeError(
+                    f"Stockfish handshake timed out after {effective:.0f}s waiting for {token!r}"
+                )
+            line = self.readline(timeout=min(remaining, 1.0))
+            if line == token:
+                return
+            # Blank (timed-out) or intermediate line: keep waiting.
 
     def _start_process(self) -> None:
         if self.proc is not None:
@@ -499,24 +536,20 @@ class StockfishPlayer:
         self._reader_thread.start()
 
         self.send("uci")
-        while True:
-            line = self.readline(timeout=10.0)
-            if line == "uciok" or not line:
-                break
+        self._await_uci_token("uciok")
         self.send("isready")
-        while True:
-            line = self.readline(timeout=10.0)
-            if line == "readyok" or not line:
-                break
+        self._await_uci_token("readyok")
+        # S13-F01: a restarted process must re-apply the configured UCI
+        # options; otherwise the fresh engine plays at FULL strength while
+        # its results are still attributed to the limited-Elo opponent.
+        if self.elo is not None:
+            self.set_elo(self.elo)
 
     def reset_game(self) -> None:
         """Reset internal engine state between games."""
         self.send("ucinewgame")
         self.send("isready")
-        while True:
-            line = self.readline(timeout=10.0)
-            if line == "readyok" or not line:
-                break
+        self._await_uci_token("readyok")
 
     def set_elo(self, elo: int) -> None:
         """Enable UCI_LimitStrength at the given UCI_Elo (e.g. 1320/1500/1700).
@@ -528,10 +561,7 @@ class StockfishPlayer:
         self.send("setoption name UCI_LimitStrength value true")
         self.send(f"setoption name UCI_Elo value {elo}")
         self.send("isready")
-        while True:
-            line = self.readline(timeout=10.0)
-            if line == "readyok" or not line:
-                break
+        self._await_uci_token("readyok")
         self.elo = elo
 
     def send(self, cmd: str) -> None:
@@ -586,7 +616,17 @@ class StockfishPlayer:
                 # so the next game has a working opponent instead of an
                 # instantly-failing one (ZC-137).
                 logger.warning("Stockfish produced no reply; restarting subprocess")
-                self._start_process()
+                try:
+                    self._start_process()
+                except RuntimeError:
+                    # S13-F18: the restarted engine failed its (now bounded)
+                    # handshake. A dead process must surface its death
+                    # (unchanged contract); a live-but-unready engine forfeits
+                    # THIS game via the empty move instead of wedging every
+                    # subsequent move for the full get_move timeout.
+                    if self.proc is None or self.proc.poll() is not None:
+                        raise
+                    logger.error("Stockfish restart handshake failed; forfeiting this game")
                 return ""
             if line.startswith("bestmove"):
                 parts = line.split()
