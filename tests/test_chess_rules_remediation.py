@@ -490,7 +490,8 @@ class BookProbe:
 
 class TestCRUciBookPly:
     def _engine(self):
-        return UCIEngine(use_book=True)
+        # S20-F04: explicit model-less CPU engine (hermetic).
+        return UCIEngine(checkpoint_path="", device="cpu", use_book=True)
 
     def test_startpos_ply_accounting(self):
         engine = self._engine()

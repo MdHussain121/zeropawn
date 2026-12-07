@@ -9,7 +9,9 @@ from python.cli.common import REPO_ROOT
 
 def test_uci_subprocess_protocol_isolation():
     """Verify that launching 'chess uci' in a subprocess yields clean UCI protocol lines without ANSI escapes."""
-    cmd = [sys.executable, str(REPO_ROOT / "cli.py"), "uci"]
+    # S20-F04: explicit model-less CPU run — never resolve the registry
+    # default (SHA-256 + torch.load) or cuda-if-available in a subprocess.
+    cmd = [sys.executable, str(REPO_ROOT / "cli.py"), "uci", "--checkpoint", "", "--device", "cpu"]
 
     proc = subprocess.Popen(
         cmd,
