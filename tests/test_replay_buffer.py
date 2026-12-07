@@ -93,8 +93,9 @@ def test_replay_buffer_ring_overwrite(tmp_path):
 
 def test_human_data_taper_schedule(tmp_path, synthetic_human_dir):
     """Verify linear taper schedule from 25% down to 5% over taper_steps."""
-    default_p = Path("data/dataset_scaled/train")
-    human_dir = default_p if (default_p / "metadata.json").is_file() else synthetic_human_dir
+    # Hermetic (S19-F07): always use the synthetic fixture, never a
+    # repo-local production dataset whose presence changes behavior.
+    human_dir = synthetic_human_dir
     buf = ReplayBuffer(
         buffer_dir=tmp_path / "test_taper",
         capacity=1000,
@@ -114,8 +115,8 @@ def test_human_data_taper_schedule(tmp_path, synthetic_human_dir):
 
 def test_sampling_and_mix_ratio_logging(tmp_path, synthetic_human_dir):
     """Verify uniform batch sampling and actual human mix ratio logging."""
-    default_p = Path("data/dataset_scaled/train")
-    human_dir = default_p if (default_p / "metadata.json").is_file() else synthetic_human_dir
+    # Hermetic (S19-F07): always use the synthetic fixture.
+    human_dir = synthetic_human_dir
     buf = ReplayBuffer(
         buffer_dir=tmp_path / "test_sample",
         capacity=1000,
@@ -306,8 +307,8 @@ def test_gpu_resident_human_cache_sampling(tmp_path, synthetic_human_dir):
     import torch
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    default_p = Path("data/dataset_scaled/train")
-    human_dir = default_p if (default_p / "metadata.json").is_file() else synthetic_human_dir
+    # Hermetic (S19-F07): always use the synthetic fixture.
+    human_dir = synthetic_human_dir
     buf = ReplayBuffer(
         buffer_dir=tmp_path / "test_gpu_human",
         capacity=500,

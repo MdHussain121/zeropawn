@@ -4,8 +4,6 @@ import numpy as np
 import pytest
 import torch
 
-from pathlib import Path
-
 from python.constants import PLANES_SHAPE
 from python.model.chess_net import ChessNet
 from python.selfplay.inference_server import InferenceServer
@@ -21,19 +19,17 @@ from python.selfplay.worker import (
 
 @pytest.fixture
 def test_inference_client(tmp_path):
-    default_p = Path("models/checkpoints_scaled/best_model.pt")
-    if default_p.is_file():
-        ckpt_path = str(default_p)
-    else:
-        dummy_p = tmp_path / "dummy_worker_model.pt"
-        if not dummy_p.exists():
-            model = ChessNet(num_blocks=12, num_filters=128)
-            torch.save(
-                {"model": model.state_dict(), "num_blocks": 12, "num_filters": 128, "step": 1},
-                dummy_p,
-            )
-        ckpt_path = str(dummy_p)
-    server = InferenceServer(checkpoint_path=ckpt_path)
+    # Hermetic (S19-F07): always use the synthetic tmp-path checkpoint —
+    # never a repo-local production artifact, whose presence would silently
+    # change runtime and behavior of these tests.
+    dummy_p = tmp_path / "dummy_worker_model.pt"
+    if not dummy_p.exists():
+        model = ChessNet(num_blocks=12, num_filters=128)
+        torch.save(
+            {"model": model.state_dict(), "num_blocks": 12, "num_filters": 128, "step": 1},
+            dummy_p,
+        )
+    server = InferenceServer(checkpoint_path=str(dummy_p))
     return DirectInferenceClient(server)
 
 

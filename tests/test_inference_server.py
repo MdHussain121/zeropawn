@@ -2,7 +2,6 @@
 
 import os
 import queue
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -18,13 +17,12 @@ from python.selfplay.ipc import SharedMemoryPool, WorkerSlotAllocator
 from python.selfplay.client import DirectInferenceClient, ShmInferenceClient
 
 
-def _get_test_ckpt(tmp_path: Path | None = None) -> str:
-    default_p = Path("models/checkpoints_scaled/best_model.pt")
-    if default_p.is_file():
-        return str(default_p)
-    tmp_dir = Path(tempfile.gettempdir()) / "zeropawn_test" if tmp_path is None else tmp_path
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    dummy_p = tmp_dir / "dummy_test_best_model.pt"
+def _get_test_ckpt(tmp_path: Path) -> str:
+    """Hermetic (S19-F07): always build the synthetic tmp-path checkpoint —
+    never probe for repo-local production artifacts, whose presence would
+    silently change runtime (full 12x128 server) and behavior."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    dummy_p = tmp_path / "dummy_test_best_model.pt"
     if not dummy_p.exists():
         model = ChessNet(num_blocks=12, num_filters=128)
         torch.save(
