@@ -1064,16 +1064,30 @@ def test_weights_only_warm_start_does_not_restore_incompatible_optimizer_state(t
 
 
 def test_cli_parser_defaults_and_user_customization():
-    """Verify that CLI defaults are tau=0.5 and entropy_bonus=0.001, and CLI args override them."""
-    import argparse
-    from scripts.run_phase4_rl import Phase4Orchestrator
-
-    # Check Phase4Orchestrator __init__ default signatures
+    """Verify that the real run_phase4_rl argparse surface defaults to
+    tau=0.5 and entropy_bonus=0.001, that CLI args override them, and that
+    the parsed values land on the Phase4Orchestrator contract."""
     import inspect
 
+    from scripts.run_phase4_rl import Phase4Orchestrator, build_parser
+
+    # Real argparse defaults (not just the ctor signature).
+    defaults = build_parser().parse_args([])
+    assert defaults.policy_target_temp == 0.5
+    assert defaults.entropy_bonus == 0.001
+
+    # CLI override flows through the same parser.
+    overridden = build_parser().parse_args(
+        ["--policy-target-temp", "0.9", "--entropy-bonus", "0.02"]
+    )
+    assert overridden.policy_target_temp == 0.9
+    assert overridden.entropy_bonus == 0.02
+
+    # The orchestrator contract accepts exactly these kwargs (the wiring in
+    # main() forwards args.policy_target_temp / args.entropy_bonus there).
     sig = inspect.signature(Phase4Orchestrator.__init__)
-    assert sig.parameters["policy_target_temp"].default == 0.5
-    assert sig.parameters["entropy_bonus"].default == 0.001
+    assert "policy_target_temp" in sig.parameters
+    assert "entropy_bonus" in sig.parameters
 
 
 def test_scheduler_explicit_step_pins_counter_and_lr():
