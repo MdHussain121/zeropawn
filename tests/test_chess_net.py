@@ -1,3 +1,5 @@
+import os
+
 import pytest
 import torch
 from python.constants import NUM_PLANES
@@ -37,6 +39,14 @@ def test_chess_net_output_shapes():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(
+    os.environ.get("ZEROPAWN_VRAM_TEST") != "1",
+    reason=(
+        "GPU VRAM benchmark is opt-in (set ZEROPAWN_VRAM_TEST=1): it allocates "
+        "multi-GB transiently on cuda:0 and its peak-memory bound is unreliable "
+        "on a device shared with a training run (S20-F05)"
+    ),
+)
 def test_chess_net_peak_vram_batch_256_bfloat16():
     device = torch.device("cuda")
     torch.cuda.empty_cache()
