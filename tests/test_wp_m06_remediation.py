@@ -324,37 +324,42 @@ def test_zc198_pipelined_evaluate_planes_batch_resets_stale_arrival_time() -> No
             assert aggregator.first_arrival_time is None
             assert len(aggregator.pending) == 0
 
-        # Test that when a batch flushes leaving items in pending,
-        # first_arrival_time is reset to the arrival timestamp of the remaining items
-        # (NOT the old stale arrival time).
+        # Partial flush through the real path: a follow-up submission that
+        # does NOT fill a batch must leave the remaining items pending with
+        # first_arrival_time set to THEIR arrival timestamp (not None, not a
+        # stale timestamp from the flushed batch). The call blocks until the
+        # items are delivered, so drive it from a background thread.
+        followup_before = time.perf_counter()
+        followup = np.zeros((2, NUM_PLANES * 64), dtype=np.float32)
+        followup_thread = threading.Thread(
+            target=aggregator.evaluate_planes_batch, args=(followup,), daemon=True
+        )
+        followup_thread.start()
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with aggregator.lock:
+                if len(aggregator.pending) == 2:
+                    break
+            time.sleep(0.02)
+
         with aggregator.lock:
-            t0 = 100.0
-            t1 = 150.0
-            # 4 items with t0
-            for _ in range(4):
-                aggregator.pending.append(
-                    (np.zeros(PLANES_SHAPE), [None, None, None], threading.Event(), t0)
-                )
-            # 2 deferred items with t1
-            for _ in range(2):
-                aggregator.pending.append(
-                    (np.zeros(PLANES_SHAPE), [None, None, None], threading.Event(), t1)
-                )
-            aggregator.first_arrival_time = t0
+            assert len(aggregator.pending) == 2
+            deferred_arrival = aggregator.pending[0][3]
+            assert followup_before <= deferred_arrival
+            assert aggregator.first_arrival_time == deferred_arrival, (
+                "first_arrival_time must be the remaining items' own arrival "
+                "time after the partial submission"
+            )
 
-            # Dispatch first batch of 4
-            _batch = aggregator.pending[: aggregator.max_batch_size]
-            aggregator.pending = aggregator.pending[aggregator.max_batch_size :]
-            if not aggregator.pending:
-                aggregator.first_arrival_time = None
-            else:
-                aggregator.first_arrival_time = (
-                    aggregator.pending[0][3] if len(aggregator.pending[0]) > 3 else time.perf_counter()
-                )
-
-            # Verified: first_arrival_time is reset from stale t0 to t1!
-            assert aggregator.first_arrival_time == t1
-            assert aggregator.first_arrival_time != t0
+        # Drain: completing the batch resets the tracker to None again.
+        remainder = np.zeros((2, NUM_PLANES * 64), dtype=np.float32)
+        aggregator.evaluate_planes_batch(remainder)
+        followup_thread.join(timeout=10.0)
+        assert not followup_thread.is_alive()
+        with aggregator.lock:
+            assert aggregator.first_arrival_time is None
+            assert len(aggregator.pending) == 0
 
     finally:
         aggregator.stop()
@@ -365,12 +370,31 @@ def test_zc198_pipelined_evaluate_planes_batch_resets_stale_arrival_time() -> No
 # ===========================================================================
 
 
-def test_zc199_metrics_tracker_csv_lock(tmp_path: Path) -> None:
-    """ZC-199: Acquire file lock during telemetry CSV header creation."""
+def test_zc199_metrics_tracker_csv_lock(tmp_path: Path, monkeypatch) -> None:
+    """ZC-199: telemetry CSV header creation runs under the cross-process
+    artifact lock (creation AND reopen/upgrade paths)."""
+    import contextlib
+
+    import python.common.artifacts as artifacts_mod
+
     csv_file = tmp_path / "telemetry.csv"
 
-    # Initialize tracker with csv path
+    acquired: list = []
+    real_lock = artifacts_mod.artifact_lock
+
+    @contextlib.contextmanager
+    def _spy_lock(target, *, timeout=0.0, owner="", poll_interval=0.05):
+        acquired.append((str(target), owner))
+        with real_lock(target, timeout=timeout, owner=owner, poll_interval=poll_interval):
+            yield
+
+    monkeypatch.setattr(artifacts_mod, "artifact_lock", _spy_lock)
+
+    # Initialize tracker: header creation must hold the artifact lock.
     tracker = MetricsTracker(csv_path=csv_file)
+    assert acquired, "_init_csv must acquire the artifact file lock (ZC-199)"
+    assert acquired[0][1] == "telemetry-csv-init"
+    assert acquired[0][0] == str(csv_file)
 
     # Verify CSV file was created with header
     assert csv_file.exists()
@@ -381,10 +405,11 @@ def test_zc199_metrics_tracker_csv_lock(tmp_path: Path) -> None:
         assert "step" in header
         assert "games_per_hour" in header
 
-    # Test lock during initialization with existing file (upgrade / reopen path)
+    # Reopen / upgrade path must re-acquire the lock.
     tracker._init_csv()
+    assert len(acquired) == 2, "the upgrade path must also run under the file lock"
 
-    # Verify rows written under lock
+    # Rows still write correctly.
     tracker.log_step(step=10, buffer_size=100)
     assert tracker.rows_written == 1
 
@@ -398,45 +423,87 @@ def test_zc199_metrics_tracker_csv_lock(tmp_path: Path) -> None:
 # ===========================================================================
 
 
+class _GatedInferenceClient:
+    """Inference client whose evaluate_leaves blocks on a gate event, so a
+    dispatched batch can be held in-flight while the test observes the
+    deferred item's bookkeeping."""
+
+    def __init__(self) -> None:
+        self.gate = threading.Event()
+        self.model_version = 1
+        self.in_flight = 0
+
+    def evaluate_leaves(self, states: np.ndarray) -> Tuple[np.ndarray, np.ndarray, int]:
+        self.in_flight += 1
+        try:
+            self.gate.wait(timeout=10.0)
+        finally:
+            self.in_flight -= 1
+        n = states.shape[0]
+        policy_logits = np.zeros((n, NUM_ACTIONS), dtype=np.float32)
+        policy_logits[:, 0] = 1.0
+        value_logits = np.zeros((n, 3), dtype=np.float32)
+        value_logits[:, 0] = 2.0
+        return policy_logits, value_logits, self.model_version
+
+
 def test_zc200_deferred_requests_preserve_arrival_time() -> None:
-    """ZC-200: Preserve original arrival timestamp for deferred requests preventing starvation."""
-    client = MockInferenceClient()
-    aggregator = WorkerBatchAggregator(client=client, max_batch_size=4, pipelined=True)
+    """ZC-200: through the real pipelined evaluate_planes_batch path, when a
+    submission dispatches a full batch while a later row waits in pending,
+    the aggregator's first_arrival_time is the REMAINING row's own arrival
+    timestamp — not a fresh perf_counter() and not the flushed batch's."""
+    client = _GatedInferenceClient()
+    aggregator = WorkerBatchAggregator(
+        client=client, max_batch_size=4, max_wait_ms=5_000.0, pipelined=True
+    )
+    aggregator.start_pipelined_workers()
 
     try:
-        t_arr_1 = 1000.0
-        t_arr_2 = 1005.0
+        # 5 rows in ONE real call: the first 4 form a dispatched batch, the
+        # 5th stays pending with its own arrival time. The call blocks until
+        # all 5 results arrive, so drive it from a background thread.
+        batch = np.zeros((5, NUM_PLANES * 64), dtype=np.float32)
+        worker_thread = threading.Thread(
+            target=aggregator.evaluate_planes_batch, args=(batch,), daemon=True
+        )
+        worker_thread.start()
 
-        # Manually insert items to test arrival time preservation under lock
+        # Wait until the full batch left pending and reached the gated client.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with aggregator.lock:
+                pending_empty = len(aggregator.pending) == 1
+            if pending_empty and client.in_flight >= 1:
+                break
+            time.sleep(0.02)
+
         with aggregator.lock:
-            # 4 items that will form the first batch
-            for i in range(4):
-                evt = threading.Event()
-                box = [None, None, None]
-                aggregator.pending.append((np.zeros(PLANES_SHAPE), box, evt, t_arr_1))
-
-            # 1 deferred item that arrives later
-            deferred_evt = threading.Event()
-            deferred_box = [None, None, None]
-            aggregator.pending.append((np.zeros(PLANES_SHAPE), deferred_box, deferred_evt, t_arr_2))
-
-            aggregator.first_arrival_time = t_arr_1
-
-            # Dispatch first batch of 4
-            batch = aggregator.pending[: aggregator.max_batch_size]
-            aggregator.pending = aggregator.pending[aggregator.max_batch_size :]
-
-            # Check that first_arrival_time is now t_arr_2 (preserved arrival time of deferred item)
-            # NOT reset to time.perf_counter(), and NOT left as t_arr_1
-            assert bool(aggregator.pending)
-            aggregator.first_arrival_time = (
-                aggregator.pending[0][3] if len(aggregator.pending[0]) > 3 else time.perf_counter()
+            assert len(aggregator.pending) == 1
+            deferred_arrival = aggregator.pending[0][3]
+            # ZC-200 contract: the tracker holds the DEFERRED row's own
+            # arrival time (the capacity flush reassigned it there), never a
+            # fresh perf_counter() taken at dispatch.
+            assert aggregator.first_arrival_time == deferred_arrival, (
+                "first_arrival_time must equal the remaining item's own "
+                "arrival time; resetting it at dispatch is the ZC-200 "
+                "starvation bug"
             )
 
-            assert aggregator.first_arrival_time == t_arr_2
-            assert aggregator.first_arrival_time != t_arr_1
+        # Complete the deferred row by filling its batch from the main
+        # thread: the capacity flush dispatches all 4 and the background
+        # caller finishes.
+        client.gate.set()
+        remainder = np.zeros((3, NUM_PLANES * 64), dtype=np.float32)
+        aggregator.evaluate_planes_batch(remainder)
+        worker_thread.join(timeout=10.0)
+        assert not worker_thread.is_alive()
+
+        with aggregator.lock:
+            assert len(aggregator.pending) == 0
+            assert aggregator.first_arrival_time is None
 
     finally:
+        client.gate.set()
         aggregator.stop()
 
 
