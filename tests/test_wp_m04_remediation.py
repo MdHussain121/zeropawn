@@ -200,61 +200,54 @@ def test_zc189_tablebase_adjudicator_relative_path_idempotence():
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_zc190_tb_feasibility_probe_network_error_not_decisive():
-    """ZC-190: Network probe failures in feasibility checks are inconclusive, not decisive wins."""
-    # Simulate games where a drawn game reaches <= 5 pieces, but probe fails (cat is None)
-    games = [
-        {"game_id": 1, "result": "1/2-1/2", "length_plies": 60},
-        {"game_id": 2, "result": "1-0", "length_plies": 40},
-    ]
-    reaches_le5 = [
-        {
-            "game_id": 1,
-            "ply": 50,
-            "fen": "8/8/8/8/8/5K2/4R3/7k w - - 0 1",
-            "stm": "white",
-            "orig_result": "1/2-1/2",
-            "total_plies": 60,
-            "cat": None,  # Network failure
-        }
-    ]
+def test_zc190_tb_feasibility_probe_network_error_not_decisive(
+    tmp_path, monkeypatch, capsys
+):
+    """ZC-190: the real analyze_dataset counts failed Syzygy network probes as
+    inconclusive — a drawn game whose probe fails must stay a draw, never
+    become a decisive win."""
+    import json
 
-    orig_draws = sum(1 for g in games if g["result"] in ("1/2-1/2", "draw"))
-    assert orig_draws == 1
+    import scripts.tb_feasibility as tbf
 
-    unreached_draws = orig_draws - sum(
-        1 for it in reaches_le5 if it["orig_result"] in ("1/2-1/2", "draw")
-    )
-    assert unreached_draws == 0
+    # A legal 57-ply startpos line that captures down to 5 pieces with no
+    # castling rights (generated once with seeded play, verified below).
+    capture_line = (
+        "d2d3 b7b5 a2a4 b5a4 a1a4 h7h6 a4a7 a8a7 c1h6 g7h6 g1f3 a7b7 b1a3 b7b2 "
+        "c2c3 b2e2 f1e2 f7f5 a3b5 f8g7 b5c7 d8c7 e1d2 g7c3 d2c2 c7h2 h1h2 c3d4 "
+        "f3d4 b8c6 d4c6 d7c6 h2h6 g8h6 d1e1 c8b7 e1g1 e8d8 g1c1 b7a6 c1h6 h8h6 "
+        "e2f3 a6d3 c2d3 h6h8 f3c6 h8h7 d3c2 e7e5 g2g3 h7h3 c6b7 h3g3 f2g3 f5f4 "
+        "g3f4"
+    ).split()
+    board = chess.Board()
+    for uci in capture_line:
+        board.push_uci(uci)
+    assert len(board.piece_map()) <= 5
+    assert not board.castling_rights
 
-    adjudicated_draws = sum(
-        1 for it in reaches_le5 if it.get("cat") in ("draw", "cursed-win", "blessed-loss")
-    )
-    assert adjudicated_draws == 0
-
-    # Inconclusive probe handling:
-    inconclusive_draws = sum(
-        1 for it in reaches_le5 if it.get("cat") is None and it["orig_result"] in ("1/2-1/2", "draw")
-    )
-    inconclusive_decisive = sum(
-        1 for it in reaches_le5 if it.get("cat") is None and it["orig_result"] not in ("1/2-1/2", "draw")
+    games_file = tmp_path / "games.jsonl"
+    games_file.write_text(
+        json.dumps({"game_id": 1, "result": "1/2-1/2", "length_plies": 57, "moves": capture_line})
+        + "\n"
+        + json.dumps({"game_id": 2, "result": "1-0", "length_plies": 57, "moves": list(capture_line)})
+        + "\n",
+        encoding="utf-8",
     )
 
-    new_draws = unreached_draws + adjudicated_draws + inconclusive_draws
-    orig_decisive = len(games) - orig_draws
-    unreached_decisive = orig_decisive - sum(
-        1 for it in reaches_le5 if it["orig_result"] not in ("1/2-1/2", "draw")
-    )
-    adjudicated_decisive = sum(
-        1 for it in reaches_le5 if it.get("cat") in ("win", "loss")
-    )
-    new_decisive = unreached_decisive + adjudicated_decisive + inconclusive_decisive
+    # The Syzygy HTTP API is the true boundary: every probe fails (cat=None).
+    monkeypatch.setattr(tbf, "probe_syzygy_wdl", lambda fen: None)
 
-    # Critical assertions:
-    # Game 1 had a network failure; it must NOT be turned into a decisive win!
-    assert new_decisive == 1  # Only game 2 is decisive
-    assert new_draws == 1     # Game 1 remains a draw (inconclusive)
-    assert new_draws + new_decisive == len(games)
+    tbf.analyze_dataset(str(games_file), "zc190-fixture")
+
+    out = capsys.readouterr().out
+    # Both probes failed and were counted as network failures (inconclusive).
+    assert "network_failures: 2 (unresolved API probes, inconclusive) (M)" in out
+    # The drawn game stays a draw: new draw rate 1/2, decisive rate 1/2.
+    # (Row-exact: "draw_rate_orig" legitimately shows the same 1/2 tally.)
+    # The pre-TB-06 defect mapped a failed probe for White to a decisive
+    # 1-0, which would print draw_rate_new 0/2 and decisive_new 2/2.
+    assert "draw_rate_new   : 1/2 (50.0%) (M)" in out
+    assert "decisive_new    : 1/2 (50.0%) (M)" in out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
