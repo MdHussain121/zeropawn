@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from python.constants import PLANES_SHAPE
+from python.data.build_dataset import OUTCOME_UNAVAILABLE
 from python.data.dataset import BinaryChessDataset
 
 
@@ -104,11 +105,15 @@ def test_tactical_value_masking_and_master_semantics():
         for i in range(0, min(len(ds), step * 500), step):
             raw_outcome = int(ds.outcomes[i])
             sample = ds[i]
-            if raw_outcome == 255:
-                # Tactical puzzle position
+            if raw_outcome == OUTCOME_UNAVAILABLE:
+                # Tactical puzzle position. ZC-167 contract: the 255 sentinel
+                # is preserved in the decoded outcome (mapping it to -1 made
+                # unavailable rows look like corrupt labels); masking is
+                # carried by the all-zero value target instead.
                 found_masked = True
-                assert sample["outcome"].item() == -1, (
-                    f"Masked outcome must decode to -1, got {sample['outcome'].item()}"
+                assert sample["outcome"].item() == OUTCOME_UNAVAILABLE, (
+                    "Masked outcome must preserve the OUTCOME_UNAVAILABLE (255) "
+                    f"sentinel, got {sample['outcome'].item()}"
                 )
                 assert torch.allclose(sample["value_target"], torch.zeros(3)), (
                     "Tactical value target must be [0, 0, 0]"
