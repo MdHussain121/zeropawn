@@ -53,6 +53,7 @@ import numpy as np
 import psutil
 import torch
 
+from python.model.checkpoint_loader import load_chessnet_checkpoint
 from python.model.chess_net import ChessNet
 from python.selfplay.client import DirectInferenceClient
 from python.selfplay.inference_server import InferenceServer
@@ -424,9 +425,10 @@ class BenchmarkRunner:
             if server is not None:
                 trainer_model.load_state_dict(server.model.state_dict())
             elif self.checkpoint_path is not None and Path(self.checkpoint_path).exists():
-                ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=True)
-                sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
-                trainer_model.load_state_dict(sd)
+                # S18-F14: shared checkpoint loader (canonical unwrap + arch
+                # inference + strict load + weights_only unpickler) replaces
+                # the local duplicate.
+                trainer_model, _ = load_chessnet_checkpoint(self.checkpoint_path, self.device)
 
             trainer = RLTrainer(
                 model=trainer_model,

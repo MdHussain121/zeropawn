@@ -31,6 +31,7 @@ if str(_repo_root) not in sys.path:
 import python  # ensures DLL loading
 import zeropawn_cpp
 from python.hardware.detector import detect_hardware
+from python.model.checkpoint_loader import load_chessnet_checkpoint
 from python.model.chess_net import ChessNet
 from python.eval.puzzles import PuzzleEvaluator, load_puzzles
 from python.selfplay.client import DirectInferenceClient
@@ -286,9 +287,10 @@ def main():
             f"Checkpoint not found: {args.checkpoint} — refusing to benchmark randomized weights."
         )
     try:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-        sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
-        model.load_state_dict(sd)
+        # S18-F14: shared checkpoint loader (canonical unwrap + arch
+        # inference + strict load + weights_only unpickler) replaces
+        # the local duplicate.
+        model, _ = load_chessnet_checkpoint(args.checkpoint, "cpu")
         print(f"Loaded checkpoint from: {args.checkpoint}")
     except Exception as e:
         raise SystemExit(
