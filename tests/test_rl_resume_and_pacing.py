@@ -56,11 +56,38 @@ def test_pacing_target_step_floor_and_scaling():
 def test_warm_start_pacing_gate_is_open_immediately(tmp_path):
     """The Oct 26 failure: an inherited supervised step (6000) was compared
     against run-local buffer production, holding the gate closed ~100 minutes.
-    With warm starts resetting the RL counter to 0, the gate must open on the
-    first loop iteration (0 <= floor)."""
-    target = pacing_target_step(0, 256, 16)
-    run_local_step = 0  # warm start: trainer.step_num reset to 0
-    assert run_local_step <= target
+    Drive the REAL warm-start path (load_checkpoint on a supervised AdamW
+    checkpoint with reset_step=True): the RL counter must reset to 0 so the
+    pacing gate — exactly as the orchestrator computes it on the first check
+    (run-local step vs pacing_target_step(run-local buffer production)) — is
+    open on the first loop iteration, while the inherited counter alone would
+    keep it closed."""
+    trainer = _make_trainer(tmp_path, "warm")
+    # Simulate a supervised AdamW checkpoint at step 6000 (the finetune shape).
+    sup_ckpt = {
+        "model": trainer.model.state_dict(),
+        "optimizer": _opt_state({"exp_avg": 1, "exp_avg_sq": 1}),
+        "_optimizer_type": "AdamW",
+        "step": 6000,
+    }
+    p = tmp_path / "supervised_latest.pt"
+    torch.save(sup_ckpt, p)
+    trainer.load_checkpoint(p, reset_step=True)
+
+    # The gate as Phase4Orchestrator._pacing_targets computes it on a fresh
+    # (non-reset-buffer) run: paced_steps = trainer.step_num - 0.
+    paced_steps = int(trainer.step_num)
+    target = pacing_target_step(
+        int(trainer.replay_buffer.total_added), trainer.batch_size, 16
+    )
+    assert trainer.step_num == 0, "warm start must reset the RL step counter"
+    assert paced_steps <= target, (
+        "warm start must open the pacing gate on the first loop iteration "
+        f"(run-local step {paced_steps} > target {target})"
+    )
+    # The Oct 26 defect shape: comparing the inherited supervised step (6000)
+    # against the fresh-run floor target would keep the gate closed.
+    assert 6000 > target
 
 
 # ---------------------------------------------------------------------------
