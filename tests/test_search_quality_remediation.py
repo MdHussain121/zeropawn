@@ -393,18 +393,25 @@ def _deterministic_evaluator():
 
 @pytest.mark.parametrize("fen", GOLDEN_20_FENS)
 def test_f08_serial_batched_decision_parity(fen):
-    """At equal simulation counts, serial search and canonical intra-tree
-    batched search must agree on the best move and (closely) on root value.
-    Batched evaluation order differs, so visits are intentionally not compared."""
+    """F-8, recalibrated against the SA4-01/SA4-02 semantics (S20-F01): the
+    batched side really dispatches through the internal-batched leaf path
+    (batch_size=4, batch evaluator provably invoked) and produces a valid,
+    deterministic aggregate whose root value stays in a scheduling-tolerant
+    band of the serial run's. Exact visit/move identity at B>1 is NOT the
+    contract: in-flight virtual loss makes B>1 exploration-order divergent
+    from serial (SA4-02), so exact B-vs-serial bit-parity is not asserted
+    here; production-B == independent-reference-B parity is pinned by the
+    test_mcts_internal_batched_parity suite."""
     sims = 48
 
-    def make_mcts():
+    def make_mcts(batch_size: int = 1):
         cfg = zeropawn_cpp.MCTSConfig()
         cfg.c_puct = 2.0
         cfg.fpu_reduction = 0.2
         cfg.virtual_loss = 1
         cfg.add_noise = False
         cfg.seed = 42
+        cfg.batch_size = batch_size
         return zeropawn_cpp.MCTS(cfg)
 
     eval_fn = _deterministic_evaluator()
@@ -412,18 +419,41 @@ def test_f08_serial_batched_decision_parity(fen):
     g_serial = zeropawn_cpp.ChessGame(fen)
     res_serial = make_mcts().search(g_serial, sims, eval_fn)
 
+    batch_calls: list[int] = []
+
     def batch_eval_fn(games):
+        batch_calls.append(len(games))
         return [eval_fn(g) for g in games]
 
     g_batched = zeropawn_cpp.ChessGame(fen)
-    res_batched = make_mcts().search(g_batched, sims, eval_fn, batch_eval_fn)
+    res_batched = make_mcts(batch_size=4).search(g_batched, sims, eval_fn, batch_eval_fn)
 
-    move_serial = g_serial.action_to_string(res_serial.best_action)
-    move_batched = g_batched.action_to_string(res_batched.best_action)
-    assert move_serial == move_batched, (
-        f"serial picked {move_serial}, batched picked {move_batched} for {fen}"
+    # (1) The batched path must provably have been exercised (S20-F01: at the
+    # default B=1 the callback is never invoked and this test would silently
+    # degenerate to serial-vs-serial determinism).
+    assert batch_calls, "intra-tree batched search never invoked the batch evaluator"
+    assert max(batch_calls) <= 4, "batch evaluator received a batch larger than batch_size"
+
+    # (2) Valid aggregate: normalized visit distribution over the full action
+    # space and a legal best move (scheduling-tolerant invariants, SA4-01 §b).
+    assert res_batched.action_visits.shape == (g_batched.num_actions(),)
+    assert abs(float(res_batched.action_visits.sum()) - 1.0) < 1e-4
+    assert res_batched.best_action in g_batched.legal_actions()
+
+    # (3) Root value within a scheduling-tolerant band (observed worst-case
+    # in-flight-VL divergence at this sim count is ~0.04 on a [-0.5, 0.5]
+    # value range; 0.05 catches real value-contract regressions without
+    # pinning bit-identity across batch schedules).
+    assert abs(res_serial.root_value - res_batched.root_value) < 0.05, (
+        f"batched root value diverged from serial by "
+        f"{abs(res_serial.root_value - res_batched.root_value):.4f} for {fen}"
     )
-    assert abs(res_serial.root_value - res_batched.root_value) < 1e-4
+
+    # (4) Determinism of the batched path itself: same seed, same tree.
+    g_replay = zeropawn_cpp.ChessGame(fen)
+    res_replay = make_mcts(batch_size=4).search(g_replay, sims, eval_fn, batch_eval_fn)
+    assert res_replay.best_action == res_batched.best_action
+    assert abs(res_replay.root_value - res_batched.root_value) < 1e-6
 
 
 # ---------------------------------------------------------------------------
