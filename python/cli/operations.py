@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -2190,9 +2191,11 @@ def enrich_operations_registry_from_parser() -> None:
                 OPERATIONS_CATALOG[new_op.id] = new_op
 
         _IS_ENRICHED = True
-    except Exception:
+    except Exception as e:
         # Fallback to static registry if parser cannot be built during early bootstrap
-        pass
+        logging.getLogger(__name__).debug(
+            "operation registry enrichment skipped: %s", e, exc_info=True
+        )
 
 
 def get_operation_by_id(op_id: str) -> Optional[OperationDef]:

@@ -69,7 +69,6 @@ def get_default_config_file() -> Path:
 # (configs/config.json is not shipped today, so this is byte-identical for
 # every current context — but installed wheels now resolve consistently with
 # the registry and presets instead of pointing at site-packages).
-DEFAULT_CONFIG_FILE = get_default_config_file()
 
 
 def emit_config_warning(message: str) -> None:
@@ -998,14 +997,10 @@ CONFIG_REGISTRY: Dict[str, ConfigField] = {
 
 # Lookup map from alias to ConfigField (detect collisions at import time)
 ALIAS_MAP: Dict[str, ConfigField] = {}
-_duplicate_aliases: set[str] = set()
 for cf in CONFIG_REGISTRY.values():
     if cf.alias in ALIAS_MAP:
-        existing = ALIAS_MAP[cf.alias].key
-        if existing != cf.key:
-            _duplicate_aliases.add(cf.alias)
-            # Skip the duplicate alias to prevent collision; keep first entry.
-            continue
+        # Skip the duplicate alias to prevent collision; keep first entry.
+        continue
     ALIAS_MAP[cf.alias] = cf
 
 # Map simulations and sims to eval.mcts_sims for short alias and env compatibility (ZC-120)
@@ -1061,11 +1056,6 @@ class ResolvedConfiguration:
         if key_or_alias in ALIAS_MAP:
             return self.records.get(ALIAS_MAP[key_or_alias].key)
         return None
-
-    def is_explicitly_supplied(self, key_or_alias: str) -> bool:
-        """Return True if canonical key or alias was explicitly supplied via CLI."""
-        rec = self.get_record(key_or_alias)
-        return rec is not None and rec.source == "cli"
 
     def as_dict(self) -> Dict[str, Any]:
         """Flattened dict of canonical keys and their effective values."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -499,6 +500,7 @@ def execute_operation_from_interactive(
         console.print("\n[bold yellow]Operation cancelled by user.[/bold yellow]")
         return 130
     except Exception as e:
+        logging.getLogger(__name__).exception("interactive operation failed: %s", e)
         console.print(f"\n[bold red]Execution error: {e}[/bold red]")
         return 1
     finally:
@@ -1113,6 +1115,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print_warning("\nOperation interrupted by user.")
         return 130
     except Exception as e:
+        logging.getLogger(__name__).exception(
+            "command failed: %s", getattr(args, "command", "?")
+        )
         print_error(f"Command execution error: {e}")
         return 1
 
