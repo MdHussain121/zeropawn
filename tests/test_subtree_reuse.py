@@ -24,6 +24,11 @@ import zeropawn_cpp
 from python.model.chess_net import ChessNet
 from python.uci.uci_engine import UCIEngine
 
+# S20-F03: baseline fixtures are resolved repo-root-anchored (never CWD-relative).
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DUMMY_BASELINE_PATH = REPO_ROOT / "scratch" / "baseline_20pos_dummy.json"
+NN_BASELINE_PATH = REPO_ROOT / "scratch" / "baseline_20pos_nn.json"
+
 
 def dummy_eval(g):
     n = g.num_actions()
@@ -56,7 +61,7 @@ BASELINE_20_FENS = [
 
 def _load_or_generate_dummy_baseline() -> list[dict]:
     """Load baseline fixture or generate deterministically inline if absent (ZC-248)."""
-    baseline_path = Path("scratch/baseline_20pos_dummy.json")
+    baseline_path = DUMMY_BASELINE_PATH
     if baseline_path.exists():
         with open(baseline_path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -84,7 +89,18 @@ def _load_or_generate_dummy_baseline() -> list[dict]:
 
 
 def test_disabled_mode_parity_20_positions():
-    """Verify that with reuse_tree=False, search matches pre-change baseline bit-for-bit (ZC-248)."""
+    """Bit-for-bit parity of reuse_tree=False search against the PRE-CHANGE
+    baseline (ZC-248) — only when the baseline fixture actually exists
+    (S20-F03: silently self-generating the baseline inline made this a
+    tautology, since the generator runs the very search under test).
+    Determinism of the current binary is pinned separately by
+    test_disabled_mode_inline_determinism, which always runs."""
+    if not DUMMY_BASELINE_PATH.exists():
+        pytest.skip(
+            "pre-change baseline fixture scratch/baseline_20pos_dummy.json is absent; "
+            "inline self-generation would only pin determinism (see "
+            "test_disabled_mode_inline_determinism)"
+        )
     baseline = _load_or_generate_dummy_baseline()
 
     for b in baseline:
@@ -114,26 +130,7 @@ def test_disabled_mode_parity_20_positions():
             )
 
 
-def test_disabled_mode_nn_parity_20_positions():
-    """Verify that with reuse_tree=False and NN eval, results match pre-change baseline bit-for-bit."""
-    baseline_path = Path("scratch/baseline_20pos_nn.json")
-    ckpt_path = Path("models/checkpoints_finetune/best_model.pt")
-
-    if baseline_path.exists() and ckpt_path.exists():
-        with open(baseline_path, "r", encoding="utf-8") as f:
-            baseline = json.load(f)
-
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-        sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
-        model = ChessNet(num_blocks=12, num_filters=128)
-        model.load_state_dict(sd)
-        model.eval()
-    else:
-        # ZC-248: Hermetic synthetic baseline when scratch files are not present
-        torch.manual_seed(42)
-        model = ChessNet(num_blocks=2, num_filters=32)
-        model.eval()
-
+def _nn_eval_factory(model):
     def nn_eval(g):
         chess_g = zeropawn_cpp.ChessGame(g.get_fen())
         planes = zeropawn_cpp.encode_state(chess_g)
@@ -145,26 +142,35 @@ def test_disabled_mode_nn_parity_20_positions():
             scalar_val = float(v_probs[0] - v_probs[2])
         return (p_probs, scalar_val)
 
-    if baseline_path.exists() and ckpt_path.exists():
-        test_items = baseline
-    else:
-        # Generate baseline deterministically inline for the 20 positions
-        test_items = []
-        for i, fen in enumerate(BASELINE_20_FENS):
-            cfg = zeropawn_cpp.MCTSConfig()
-            cfg.seed = 2000 + i
-            mcts = zeropawn_cpp.MCTS(cfg)
-            game = zeropawn_cpp.ChessGame(fen)
-            res = mcts.search(game, 50, nn_eval)
-            visits = [float(x) for x in res.action_visits]
-            nonzero = {str(a): visits[a] for a in range(len(visits)) if visits[a] > 0}
-            test_items.append({
-                "index": i,
-                "fen": fen,
-                "best_action": res.best_action,
-                "root_value": res.root_value,
-                "nonzero_visits": nonzero,
-            })
+    return nn_eval
+
+
+def test_disabled_mode_nn_parity_20_positions():
+    """Bit-for-bit parity of reuse_tree=False NN search against the
+    PRE-CHANGE baseline (ZC-248) — only when both the baseline fixture and
+    the exact checkpoint it was produced with exist (S20-F03: silently
+    substituting a synthetic model + self-generated baseline made this a
+    tautology). Determinism with the hermetic synthetic model is pinned by
+    test_disabled_mode_nn_inline_determinism, which always runs."""
+    ckpt_path = REPO_ROOT / "models" / "checkpoints_finetune" / "best_model.pt"
+    if not (NN_BASELINE_PATH.exists() and ckpt_path.exists()):
+        pytest.skip(
+            "pre-change NN baseline fixture (scratch/baseline_20pos_nn.json + "
+            "models/checkpoints_finetune/best_model.pt) absent; inline "
+            "self-generation would only pin determinism (see "
+            "test_disabled_mode_nn_inline_determinism)"
+        )
+
+    with open(NN_BASELINE_PATH, "r", encoding="utf-8") as f:
+        baseline = json.load(f)
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
+    model = ChessNet(num_blocks=12, num_filters=128)
+    model.load_state_dict(sd)
+    model.eval()
+    nn_eval = _nn_eval_factory(model)
+    test_items = baseline
 
     for b in test_items:
         i = b["index"]
@@ -186,6 +192,70 @@ def test_disabled_mode_nn_parity_20_positions():
             assert abs(v - b["nonzero_visits"][a]) < 1e-6, (
                 f"NN visit mismatch for action {a} at pos {i}"
             )
+
+
+# ── 1b. Always-run determinism pins (honest fallback for S20-F03) ──
+
+
+def test_disabled_mode_inline_determinism():
+    """Determinism of reuse_tree=False search with the current binary: two
+    fully independent MCTS instances (fresh trees, same per-position seed)
+    must agree bit-for-bit on all 20 baseline positions. This is what the
+    self-generating fallback of the old ZC-248 test actually verified; it now
+    runs unconditionally and under its own honest name (S20-F03)."""
+    for i, fen in enumerate(BASELINE_20_FENS):
+        results = []
+        for _ in range(2):
+            cfg = zeropawn_cpp.MCTSConfig()
+            assert cfg.reuse_tree is False, "Default reuse_tree must be False"
+            cfg.seed = 1000 + i
+            mcts = zeropawn_cpp.MCTS(cfg)
+            game = zeropawn_cpp.ChessGame(fen)
+            res = mcts.search(game, 100, dummy_eval)
+            # Real disabled-mode invariants (independent of any baseline).
+            assert res.retained_visits == 0, (
+                f"Disabled mode must report 0 retained visits at pos {i}"
+            )
+            assert res.new_simulations == 100, (
+                f"Disabled mode must execute 100 new simulations at pos {i}"
+            )
+            results.append(res)
+        r1, r2 = results
+        assert r1.best_action == r2.best_action, f"best_action nondeterminism at pos {i}"
+        assert abs(r1.root_value - r2.root_value) < 1e-6, f"root_value drift at pos {i}"
+        v1 = [float(x) for x in r1.action_visits]
+        v2 = [float(x) for x in r2.action_visits]
+        assert v1 == v2, f"visit distribution drift at pos {i}"
+
+
+def test_disabled_mode_nn_inline_determinism():
+    """Determinism of reuse_tree=False NN search with the hermetic synthetic
+    model (torch.manual_seed(42), 2 blocks x 32 filters): two fully
+    independent MCTS instances must agree bit-for-bit on all 20 positions.
+    Always runs; the pre-change-parity claim lives in
+    test_disabled_mode_nn_parity_20_positions behind an honest skip (S20-F03)."""
+    torch.manual_seed(42)
+    model = ChessNet(num_blocks=2, num_filters=32)
+    model.eval()
+    nn_eval = _nn_eval_factory(model)
+
+    for i, fen in enumerate(BASELINE_20_FENS):
+        results = []
+        for _ in range(2):
+            cfg = zeropawn_cpp.MCTSConfig()
+            cfg.seed = 2000 + i
+            mcts = zeropawn_cpp.MCTS(cfg)
+            game = zeropawn_cpp.ChessGame(fen)
+            res = mcts.search(game, 50, nn_eval)
+            assert res.retained_visits == 0
+            assert res.new_simulations == 50
+            results.append(res)
+        r1, r2 = results
+        assert r1.best_action == r2.best_action, f"NN best_action nondeterminism at pos {i}"
+        assert abs(r1.root_value - r2.root_value) < 1e-6, f"NN root_value drift at pos {i}"
+        v1 = [float(x) for x in r1.action_visits]
+        v2 = [float(x) for x in r2.action_visits]
+        assert v1 == v2, f"NN visit distribution drift at pos {i}"
 
 
 # ── 2. Retained-Root and Simulation-Budget Contract ────────────────
@@ -356,7 +426,8 @@ def test_memory_safety_reconciliation():
 
 def test_uci_reuse_tree_option_and_replay():
     """Verify UCI engine ReuseTree option, ucinewgame, and position continuation."""
-    engine = UCIEngine(use_book=False, reuse_tree=True)
+    # S20-F04: explicit model-less CPU engine (hermetic).
+    engine = UCIEngine(checkpoint_path="", device="cpu", use_book=False, reuse_tree=True)
     assert engine.reuse_tree is True
     assert engine.mcts_config.reuse_tree is True
 
@@ -643,7 +714,8 @@ def test_batched_search_exception_safety():
 
 def test_uci_batch_size_option():
     """Verify UCIEngine supports BatchSize option via UCI protocol and constructor."""
-    engine = UCIEngine(reuse_tree=True, batch_size=4)
+    # S20-F04: explicit model-less CPU engine (hermetic).
+    engine = UCIEngine(checkpoint_path="", device="cpu", reuse_tree=True, batch_size=4)
     assert engine.batch_size == 4
     assert engine.mcts_config.batch_size == 4
 
