@@ -125,32 +125,58 @@ def test_zc278_estimate_sample_bytes_custom_dimensions():
     assert sample_bytes == 1062
 
 
-def test_zc278_vram_clamping_uses_updated_sample_size(tmp_path: Path):
-    """Verify ReplayBuffer.enable_gpu_cache uses the full sample_bytes for budgeting."""
+def test_zc278_vram_clamping_uses_updated_sample_size(tmp_path: Path, monkeypatch):
+    """ZC-278: ReplayBuffer.enable_gpu_cache clamps the requested GPU-cache
+    capacity using the FULL per-sample byte size (versions/game_ids/is_endgame
+    included) — verified against the cache object production actually builds."""
+    import python.selfplay.replay_buffer as replay_buffer_module
+
     buf = ReplayBuffer(buffer_dir=tmp_path / "buf_zc278", capacity=50_000, create_new=True)
+    real_estimate = GpuResidentReplayCache.estimate_sample_bytes
+    sample_bytes = real_estimate(buf.in_channels, buf.height, buf.width, buf.num_actions)
+    # The audited byte count is 13 bytes larger than the legacy size that
+    # ignored versions (4) + game_ids (8) + is_endgame (1).
+    assert sample_bytes - 13 == sample_bytes - (4 + 8 + 1) and sample_bytes > 0
 
-    # Simulate free VRAM: 2.0 GB headroom + exactly 5,000 samples
-    expected_sample_bytes = (NUM_PLANES * 8 * 8 * 4) + (NUM_ACTIONS * 4) + 8 + 1 + 4 + 8 + 1
-    sample_bytes = GpuResidentReplayCache.estimate_sample_bytes(
-        buf.in_channels, buf.height, buf.width, buf.num_actions
-    )
-    assert sample_bytes == expected_sample_bytes
-    mock_free_vram = int(2.0 * 1024**3) + (sample_bytes * 5000)
-    mock_total_vram = int(16.0 * 1024**3)
+    # Free VRAM = 2.0 GB headroom + exactly 5,000 full-size samples.
+    free_vram = int(2.0 * 1024**3) + sample_bytes * 5000
+    total_vram = int(16.0 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (free_vram, total_vram))
 
-    with patch("torch.cuda.is_available", return_value=True), \
-         patch("torch.cuda.mem_get_info", return_value=(mock_free_vram, mock_total_vram)):
+    class _NoAllocGpuCache(GpuResidentReplayCache):
+        """Subclass that skips the real VRAM tensor preallocation but records
+        exactly what enable_gpu_cache asked production to build."""
 
-        # Request 20,000 capacity; budget only allows 5,000
-        # If legacy 23561 were used: safe_budget // 23561 = (23574 * 5000) // 23561 = 5002
-        # With the fix: safe_budget // 23574 = 5000
-        safe_budget = mock_free_vram - int(2.0 * 1024**3)
-        expected_cap = int(safe_budget // sample_bytes)
-        assert expected_cap == 5000
+        def __init__(
+            self,
+            capacity,
+            in_channels=NUM_PLANES,
+            height=8,
+            width=8,
+            num_actions=NUM_ACTIONS,
+            device=None,
+            generator=None,
+        ):
+            self.capacity = capacity
+            self.device = torch.device(device) if device is not None else torch.device("cpu")
+            self.size = 0
+            self.total_added = 0
+            self._write_head = 0
 
-        # Verify calculation logic matches enable_gpu_cache behavior
-        max_safe_cap = int(safe_budget // sample_bytes)
-        assert max_safe_cap == 5000
+    monkeypatch.setattr(replay_buffer_module, "GpuResidentReplayCache", _NoAllocGpuCache)
+
+    # Request 20,000; the VRAM budget only fits 5,000 full-size samples.
+    # (With the legacy 13-bytes-smaller size the clamp would yield 5002.)
+    cache = buf.enable_gpu_cache(capacity=20_000, device="cuda")
+    assert cache is buf.gpu_cache
+    assert cache.capacity == 5000
+    assert cache.device.type == "cuda"
+
+    # A request inside the safe budget must NOT be clamped.
+    buf2 = ReplayBuffer(buffer_dir=tmp_path / "buf_zc278b", capacity=50_000, create_new=True)
+    cache2 = buf2.enable_gpu_cache(capacity=3_000, device="cuda")
+    assert cache2.capacity == 3_000
 
 
 # ---------------------------------------------------------------------------
