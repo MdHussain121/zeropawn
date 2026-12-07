@@ -1268,6 +1268,24 @@ class Phase4Orchestrator:
         if buffer is not None and hasattr(buffer, "buffer_id"):
             live_buffer_id = buffer.buffer_id
         allow_mismatch = bool(getattr(self, "allow_buffer_mismatch", False))
+
+        cur_blocks = getattr(self.server.model, "num_blocks", 12) if hasattr(self, "server") else 12
+        cur_filters = getattr(self.server.model, "num_filters", 128) if hasattr(self, "server") else 128
+        exp_arch = (cur_blocks, cur_filters)
+
+        # S16-F13: inspect every *.pt exactly ONCE. inspect_rl_checkpoint is a
+        # full deserialization pass per file; the old code ran it twice (a
+        # hardcoded (12, 128) pass for terminal-run-id collection — which
+        # could even miss run_ids recorded under a different architecture —
+        # plus the exp_arch eligibility pass). Store each file's info and
+        # derive the terminal run_ids from the stored infos.
+        infos: Dict[str, Optional[Dict[str, Any]]] = {}
+        for f in files:
+            try:
+                infos[str(f)] = inspect_rl_checkpoint(f, expected_arch=exp_arch)
+            except Exception:
+                infos[str(f)] = None
+
         # ZC-055: a run that ended failed/safety-stopped/cancelled must never be
         # resumed from one of its earlier periodic checkpoints. Collect the
         # terminal run_ids once, from the checkpoints and the run summary.
@@ -1280,10 +1298,7 @@ class Phase4Orchestrator:
             "safety_stop",
         }
         for f in files:
-            try:
-                info0 = inspect_rl_checkpoint(f, expected_arch=(12, 128))
-            except Exception:
-                continue
+            info0 = infos.get(str(f))
             if info0 is None:
                 continue
             if str(info0.get("run_state", "")).lower() in terminal_states:
@@ -1305,10 +1320,6 @@ class Phase4Orchestrator:
                 "[RESUME] terminal run_ids excluded from resume: %s", sorted(failed_run_ids)
             )
 
-        cur_blocks = getattr(self.server.model, "num_blocks", 12) if hasattr(self, "server") else 12
-        cur_filters = getattr(self.server.model, "num_filters", 128) if hasattr(self, "server") else 128
-        exp_arch = (cur_blocks, cur_filters)
-
         for f in files:
             if not f.is_file():
                 continue
@@ -1316,7 +1327,8 @@ class Phase4Orchestrator:
             if verdict is not None:
                 rejected.append(f"{f.name}: quarantined ({verdict})")
                 continue
-            info = inspect_rl_checkpoint(f, expected_arch=exp_arch)
+            # S16-F13: reuse the info stored by the single inspection pass.
+            info = infos.get(str(f))
             if info is None:
                 rejected.append(f"{f.name}: unreadable or invalid")
                 continue

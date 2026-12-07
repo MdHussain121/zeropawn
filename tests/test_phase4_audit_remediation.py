@@ -254,3 +254,69 @@ def test_zc144_run_manifest_is_written_atomically(tmp_path):
     data = json.loads(orch.run_summary_path.read_text(encoding="utf-8"))
     assert data["status"] == "SUCCESS"
     assert not (tmp_path / "run_summary.json.tmp").exists()
+
+
+# ---------------------------------------------------------------------------
+# S16-F13 — the resume scan torch.loads each *.pt exactly once
+# ---------------------------------------------------------------------------
+
+
+def test_s16_f13_resume_scan_inspects_each_checkpoint_once(tmp_path, monkeypatch):
+    """S16-F13: one inspection pass, expected-arch throughout.
+
+    The old _select_resume_checkpoint ran inspect_rl_checkpoint twice per
+    file — a hardcoded (12, 128) pass collecting terminal run_ids and an
+    exp_arch pass for eligibility — doubling the deserialization work per
+    resume scan and letting the hardcoded pass miss run_ids recorded under a
+    non-reference architecture. The scan must inspect each file once, store
+    the info, derive the terminal run_ids from it, and consult the
+    orchestrator's expected architecture throughout.
+    """
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    for name in ("final.pt", "v10.pt", "other_run.pt"):
+        (ckpt_dir / name).write_bytes(b"x")
+
+    infos = {
+        "final.pt": {"run_id": "run-A", "run_state": "failed", "step": 12_000, "mtime": 1.0},
+        "v10.pt": {"run_id": "run-A", "run_state": "running", "step": 10_000, "mtime": 1.0},
+        "other_run.pt": {"run_id": "run-B", "run_state": "running", "step": 500, "mtime": 1.0},
+    }
+    calls = []
+
+    def fake_inspect(path, expected_arch=None):
+        calls.append((Path(path).name, expected_arch))
+        info = dict(infos.get(Path(path).name, {}))
+        if info:
+            info["path"] = str(path)
+            info["optimizer_class"] = "SGD"
+        return info
+
+    monkeypatch.setattr("python.train.train_rl.inspect_rl_checkpoint", fake_inspect)
+    monkeypatch.setattr("python.train.train_rl.is_resumable_candidate", lambda info: (True, ""))
+    monkeypatch.setattr("scripts.run_phase4_rl.quarantine_verdict", lambda f, q: None)
+
+    orch = _bare_orchestrator()
+    orch.checkpoint_dir = ckpt_dir
+    orch.run_summary_path = tmp_path / "run_summary.json"
+    orch.buffer = None
+    orch.allow_buffer_mismatch = False
+    # Non-reference architecture: run-id collection must consult exp_arch,
+    # not the hardcoded 12x128 the first pass used to use.
+    orch.server = SimpleNamespace(model=SimpleNamespace(num_blocks=4, num_filters=64))
+
+    chosen = orch._select_resume_checkpoint()
+    assert chosen is not None
+    assert Path(chosen).name == "other_run.pt", (
+        "checkpoints of the failed run must not be resumable"
+    )
+
+    per_file = {}
+    for name, arch in calls:
+        per_file.setdefault(name, []).append(arch)
+    assert all(len(archs) == 1 for archs in per_file.values()), (
+        f"each checkpoint must be inspected exactly once, got {per_file}"
+    )
+    assert all(arch == (4, 64) for archs in per_file.values() for arch in archs), (
+        f"every inspection must use the orchestrator's expected arch, got {per_file}"
+    )
