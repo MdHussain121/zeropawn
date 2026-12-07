@@ -76,11 +76,12 @@ PARITY CONTRACT — why it is mathematically valid
         receive uniform priors in production (known finding SA4-04); the
         tests keep cache pressure far below the 100000-entry default cap so
         that window is never hit.
-      * The reference re-calls ``eval_fn`` on terminal/stalemate candidates
-        (the returned value is discarded by ``_build_node``); production
-        never calls the evaluator on terminal leaves. That production-side
-        contract — terminal leaves are resolved by game rules, not the
-        network — is asserted directly.
+      * Neither production NOR the reference calls the evaluator on
+        terminal/stalemate leaves (post ZC-144/ZC-249: the reference
+        ``_make_node`` early-returns on terminal states and the batched path
+        constructs terminal nodes without invoking ``eval_fn``). Terminal
+        leaves are resolved by game rules, not the network, on both sides —
+        asserted directly by the terminal tests below.
 """
 
 from __future__ import annotations
@@ -405,9 +406,8 @@ def test_sa401_no_batch_callback_fallback_parity():
 def test_sa401_terminal_root_checkmate_and_stalemate(fen, expected_value):
     """Terminal roots (checkmate: value -1; stalemate: value 0) return the
     rule value with zero simulations and no best move — identical to the
-    reference early return and without ever invoking the PRODUCTION evaluator
-    (the reference calls eval_fn on the terminal root and discards the result;
-    that asymmetry is documented in the module docstring, section (c))."""
+    reference early return, with neither implementation invoking its
+    evaluator on the terminal root (post ZC-144/ZC-249; S20-F06)."""
     game = zeropawn_cpp.ChessGame()
     game.set_fen(fen)
     assert game.is_terminal()
@@ -428,6 +428,7 @@ def test_sa401_terminal_root_checkmate_and_stalemate(fen, expected_value):
         game.clone(), 20, make_logged_eval(ref_eval_calls), _ref_cfg(), 4
     )
     assert prod_eval_calls == [], "production must not evaluate a terminal root"
+    assert ref_eval_calls == [], "reference must not evaluate a terminal root either (ZC-144)"
     assert prod.best_action == -1 == ref[0]
     assert prod.new_simulations == 0
     assert abs(prod.root_value - expected_value) < 1e-9
@@ -477,6 +478,9 @@ def test_sa401_in_tree_checkmate_resolved_by_rules():
     _assert_parity(prod, ref, 24, 4, game.legal_actions(), game.num_actions())
     assert scalar_terminal_calls == [], "production scalar evaluator saw a terminal position"
     assert not any(batch_terminal_calls), "production batch evaluator saw a terminal position"
+    assert ref_scalar_terminal_calls == [], (
+        "reference must also resolve in-tree terminals by rules, not eval_fn (ZC-144)"
+    )
     assert prod.best_action == mate_action, "mating move must dominate the root"
     assert prod.root_value > 0.0, "search must see the forced mate value"
 
