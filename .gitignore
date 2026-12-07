@@ -99,6 +99,7 @@ desktop.ini
 stdout*.txt
 stderr*.txt
 tests_output*.txt
+/full_test_log.txt
 quarantine/
 
 # ── Agent Tooling Artifacts (not project code) ───────────────────────────────
