@@ -106,8 +106,16 @@ def test_real_optimizer_update_changes_parameters_and_counters(toy_world):
     momentum_buffers = [s for s in trainer.optimizer.state.values() if "momentum_buffer" in s]
     assert momentum_buffers, "SGD momentum state must exist after a real update"
 
-    lr_after_one_step = trainer.scheduler.get_lr(1)
-    assert trainer.scheduler.get_lr(1) == pytest.approx(lr_after_one_step)
+    # LR is a pure function of the 1-based step: train_step must sync the
+    # optimizer's param_groups from the scheduler for the executed step.
+    # get_lr(1) sits inside the linear warmup (well below base_lr), so a
+    # train_step that stops assigning pg["lr"] leaves the constructed
+    # base_lr in place and this assert fails.
+    lr_after_one_step = trainer.optimizer.param_groups[0]["lr"]
+    assert lr_after_one_step == pytest.approx(trainer.scheduler.get_lr(1)), (
+        "optimizer LR must equal the scheduler's LR for the executed step "
+        f"(got optimizer={lr_after_one_step!r}, scheduler={trainer.scheduler.get_lr(1)!r})"
+    )
 
 
 def test_checkpoint_round_trip_preserves_full_training_state(toy_world):
