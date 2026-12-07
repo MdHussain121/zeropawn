@@ -372,50 +372,118 @@ def test_slq11_resume_restores_checkpoint_geometry(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_slq16_nonfinite_batch_clears_gradients():
-    model = _tiny_model()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    good = {
-        "planes": torch.randn(2, NUM_PLANES, 8, 8),
-        "move": torch.tensor([10, 20]),
-        "value_target": torch.eye(3)[[0, 1]],
-        "ply": torch.tensor([10, 11]),
-        "legal_mask": torch.ones(2, 4672, dtype=torch.bool),
-    }
-    # First micro-batch backprops finite gradients into the model.
-    train_step(
-        model,
-        good,
-        optimizer,
-        "cpu",
-        use_autocast=False,
-        accum_steps=2,
-        step_optimizer=False,
-        zero_grad=True,
+def test_slq16_nonfinite_batch_clears_gradients(tmp_path):
+    """SLQ-16, driven end to end through the REAL trainer: a non-finite
+    micro-batch mid-window must leave no residual gradients behind. The
+    clearing is done by the production window handler (train_supervised's
+    ``_step_window`` skip branch calls ``optimizer.zero_grad(set_to_none=True)``);
+    the test only spies on the real ``train_step`` boundary to observe the
+    gradient state entering each call. The defect shape (handler stops
+    clearing on skip) makes the first post-skip train_step see stale
+    gradients and fails this test."""
+    from types import SimpleNamespace
+
+    import python.train.train_supervised as tsl
+    from python.train.train_supervised import train_supervised
+
+    rng = np.random.default_rng(0)
+
+    def rows(n, outcomes, nan_row=None):
+        out = []
+        for i in range(n):
+            planes = rng.random(PLANES_SHAPE, dtype=np.float32)
+            if nan_row is not None and i == nan_row:
+                planes[0, 0, 0] = float("nan")
+            out.append(
+                SimpleNamespace(
+                    planes=planes,
+                    move_idx=int(rng.integers(0, 4672)),
+                    outcome=outcomes[i % 3],
+                    game_id=500 + i,
+                    ply=10,
+                    pos_hash=0,
+                    legal_mask=np.packbits(np.ones(4672, dtype=bool)),
+                    stm=i % 2,
+                    plies_left=-1,  # Adoption ADP-13: MLH target (-1 = not computed)
+                )
+            )
+        return out
+
+    ds_dir = tmp_path / "ds"
+    # 8 rows, micro-batch 2, window 2 micro-batches: the NaN row (index 3)
+    # lands in the SECOND micro-batch of window 0, after the first
+    # micro-batch has already accumulated real gradients.
+    save_dataset_split(ds_dir / "train", rows(8, [0, 1, 2], nan_row=3), "train")
+    save_dataset_split(ds_dir / "val", rows(4, [0, 1, 2, 0]), "val")
+
+    events: list[dict] = []
+    real_train_step = tsl.train_step
+
+    def spy_train_step(**kwargs):
+        model = kwargs["model"]
+        residual = sum(
+            float(p.grad.abs().sum())
+            for p in model.parameters()
+            if p.grad is not None
+        )
+        result = real_train_step(**kwargs)
+        events.append(
+            {"residual_grad_on_entry": residual, "skip": bool(result[6])}
+        )
+        return result
+
+    tsl.train_step = spy_train_step
+    try:
+        metrics = train_supervised(
+            train_dir=ds_dir / "train",
+            val_dir=ds_dir / "val",
+            batch_size=4,
+            micro_batch_size=2,
+            gradient_accumulation_steps=2,
+            base_lr=0.001,
+            warmup_steps=1,
+            epochs=1,
+            max_steps=20,
+            checkpoint_dir=tmp_path / "ckpts",
+            num_blocks=2,
+            num_filters=32,
+            num_workers=0,
+            gpu_resident=False,
+            # The synthetic row carries a NaN plane, which the plane scan
+            # rejects; the fail-closed gate would (correctly) refuse it. This
+            # test exercises the loop's skip path, so it opts out explicitly.
+            allow_uncertified_data=True,
+            verify_identity="stat",
+            # Deterministic batch order (SA5-03): with this seed the NaN row
+            # lands in a mid-window micro-batch, not the epoch's last one.
+            seed=7,
+        )
+    finally:
+        tsl.train_step = real_train_step
+
+    assert isinstance(metrics, dict) and metrics
+    skip_idx = [i for i, e in enumerate(events) if e["skip"]]
+    assert skip_idx, "the NaN micro-batch must report skip=True through train_step"
+    first_skip = skip_idx[0]
+    # Precondition: the skipped micro-batch is mid-window, i.e. real gradients
+    # had accumulated from earlier micro-batches of the same window.
+    assert first_skip > 0, "NaN row must not land in the very first micro-batch"
+    assert events[first_skip]["residual_grad_on_entry"] > 0, (
+        "the window must have partially accumulated gradients before the skip"
     )
-    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
-    # A non-finite batch then skips: the skip semantics abort the window and
-    # clear the partially accumulated gradients.
-    bad = dict(good)
-    bad_planes = good["planes"].clone()
-    bad_planes[0, 0, 0, 0] = float("nan")
-    bad["planes"] = bad_planes
-    result = train_step(
-        model,
-        bad,
-        optimizer,
-        "cpu",
-        use_autocast=False,
-        accum_steps=2,
-        step_optimizer=False,
-        zero_grad=False,
+    # SLQ-16 contract: the window handler cleared those gradients — the next
+    # train_step (the following window's first micro-batch) must start from a
+    # clean gradient state, WITHOUT the test calling zero_grad itself.
+    assert first_skip + 1 < len(events), "the run must continue past the skipped window"
+    assert events[first_skip + 1]["residual_grad_on_entry"] == 0, (
+        "a skipped window must not leave residual gradients for the next "
+        "window (SLQ-16): the handler must zero them on skip"
     )
-    skip_flag = result[6]
-    if skip_flag:
-        # The trainer's window handler reacts to skip by zeroing gradients.
-        optimizer.zero_grad(set_to_none=True)
-    assert all(p.grad is None or p.grad.abs().sum() == 0 for p in model.parameters()), (
-        "a skipped window must not leave residual gradients (SLQ-16)"
+    # The skip is also visible in the durable telemetry.
+    telemetry_lines = (tmp_path / "ckpts" / "telemetry.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in telemetry_lines]
+    assert any(
+        r.get("event") == "train_step" and r.get("window_skipped") for r in records
     )
 
 
