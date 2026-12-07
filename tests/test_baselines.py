@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import torch
 import pytest
 
 from python.eval.baselines import (
@@ -209,16 +210,26 @@ def test_eval_puzzles_now_none_baseline_formatting(tmp_path, monkeypatch, capsys
     mock_evaluator.evaluate_mcts.return_value = {"solved": 6, "total": 10, "solve_rate": 0.6}
     monkeypatch.setattr("scripts.eval_puzzles_now.PuzzleEvaluator", lambda **kwargs: mock_evaluator)
     monkeypatch.setattr("scripts.eval_puzzles_now.load_puzzles", lambda p: [MagicMock()] * 10)
+    # S18-F14: eval_puzzles_now now loads weights through the shared
+    # python.model.checkpoint_loader.load_chessnet_checkpoint, which fails
+    # closed on an empty state dict (the S18-F02 contract) and passes
+    # strict=strict to load_state_dict. The old inline loader accepted an
+    # empty "model" dict only because load_state_dict was stubbed out below;
+    # a real load would have raised missing-key errors. The stub payload is
+    # therefore given a non-empty state dict; the none-baseline formatting
+    # behavior under test is unchanged.
     monkeypatch.setattr(
         "torch.load",
         lambda p, map_location=None, **kwargs: {
             "step": 1000,
             "num_blocks": 2,
             "num_filters": 32,
-            "model": {},
+            "model": {"stem_conv.weight": torch.zeros(32, 12, 3, 3)},
         },
     )
-    monkeypatch.setattr("python.model.chess_net.ChessNet.load_state_dict", lambda self, sd: None)
+    monkeypatch.setattr(
+        "python.model.chess_net.ChessNet.load_state_dict", lambda self, sd, **kwargs: None
+    )
     monkeypatch.setattr("python.model.chess_net.ChessNet.to", lambda self, dev: self)
 
     dummy_ckpt = tmp_path / "best_model.pt"
