@@ -8,6 +8,7 @@ import chess
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 
 import python
 import zeropawn_cpp
@@ -144,3 +145,75 @@ def test_checkpoint_isolation_rule(tmp_path: Path):
     # 2. Original baseline must remain completely unmodified
     assert fake_baseline.stat().st_mtime == baseline_mtime_before
     assert fake_baseline.read_bytes() == baseline_bytes_before
+
+
+class _StubPolicyNet(torch.nn.Module):
+    """Returns fixed logits and a zero WDL vector regardless of input."""
+
+    def __init__(self, logits: torch.Tensor) -> None:
+        super().__init__()
+        self._logits = logits
+
+    def forward(self, planes: torch.Tensor):
+        batch = planes.size(0)
+        return self._logits[:batch], torch.zeros(batch, 3)
+
+
+def test_evaluate_opening_policy_uses_masked_objective():
+    """S10-F03: validation must report the SAME objective as training.
+
+    Evaluation used plain full-vocabulary CE and ranked accuracy over all
+    4672 actions, so an ILLEGAL action outranking the target inflated
+    val_policy_loss and counted as a top-1/top-3 miss even though inference
+    masks legality. Evaluation must use the legal-masked CE
+    (label_smoothing=0, matching train_opening_step's objective) and rank
+    accuracy over legal actions only.
+    """
+    device = torch.device("cpu")
+    # 10-action vocabulary. Row 0: legal {1,2,3}, target 3, ILLEGAL action 9
+    # holds the top logit. Row 1: legal {5,6,7}, target 7, ILLEGAL action 0
+    # holds the top logit. In both rows the target is the best LEGAL action.
+    logits = torch.full((2, 10), -1.0)
+    logits[0, 9] = 5.0  # illegal distractor (row 0)
+    logits[0, 3] = 4.0  # target (row 0)
+    logits[1, 0] = 5.0  # illegal distractor (row 1)
+    logits[1, 7] = 4.0  # target (row 1)
+    model = _StubPolicyNet(logits)
+
+    legal_mask = torch.zeros(2, 10, dtype=torch.bool)
+    legal_mask[0, [1, 2, 3]] = True
+    legal_mask[1, [5, 6, 7]] = True
+    batch = {
+        "planes": torch.randn(2, NUM_PLANES, 8, 8),
+        "move": torch.tensor([3, 7]),
+        "legal_mask": legal_mask,
+        "outcome": torch.tensor([0, 2]),
+        "value_target": torch.tensor([[0.3, 0.4, 0.3], [0.1, 0.1, 0.8]]),
+        "ply": torch.tensor([2, 4]),
+    }
+
+    res = evaluate_opening_policy(model, [batch], device=device)
+
+    # Accuracy must rank over legal actions only: the illegal distractors
+    # (logit 5.0) must not steal the top-1/top-3 slots from the legal targets.
+    assert res["val_top1"] == pytest.approx(100.0)
+    assert res["val_top3"] == pytest.approx(100.0)
+
+    # Loss must be the training objective with smoothing off: evaluation now
+    # routes through the SAME legal_masked_policy_loss used by
+    # train_opening_step (label_smoothing=0.0), whose natural term is the CE
+    # of the target over the full vocabulary — the mask shapes the smoothing
+    # distribution only (SL-01), and evaluation additionally ranks accuracy
+    # over legal actions. Pin the exact value and the raised data-integrity
+    # gate for an illegal label.
+    expected = -F.log_softmax(logits, dim=-1).gather(
+        1, batch["move"].unsqueeze(1)
+    ).squeeze(1).mean()
+    assert res["val_policy_loss"] == pytest.approx(float(expected), rel=1e-5)
+
+    # Data-integrity gate: an illegal target label must raise, exactly as the
+    # training loss does (the old evaluation silently scored it).
+    bad_batch = dict(batch)
+    bad_batch["move"] = torch.tensor([9, 7])  # 9 is illegal in row 0
+    with pytest.raises(ValueError, match="Illegal training label"):
+        evaluate_opening_policy(model, [bad_batch], device=device)

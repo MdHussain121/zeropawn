@@ -192,17 +192,39 @@ def evaluate_opening_policy(
                 else nullcontext()
             )
 
+            legal_mask = batch.get("legal_mask")
+            if legal_mask is not None:
+                legal_mask = legal_mask.to(device, non_blocking=True)
+
             with autocast_context:
                 policy_logits, _ = model(planes)
+                policy_logits = policy_logits.float()
+                # S10-F03: rank accuracy over LEGAL actions only — inference
+                # masks legality, so an illegal action outranking the target
+                # must not count as a miss.
+                if legal_mask is not None:
+                    accuracy_logits = policy_logits.masked_fill(
+                        ~legal_mask.bool(), float("-inf")
+                    )
+                else:
+                    accuracy_logits = policy_logits
                 if "policy_target" in batch and batch["policy_target"] is not None:
                     policy_target = batch["policy_target"].to(device, non_blocking=True).float()
-                    log_policy = F.log_softmax(policy_logits.float(), dim=-1)
+                    log_policy = F.log_softmax(policy_logits, dim=-1)
                     p_loss = -(policy_target * log_policy).sum(dim=-1).sum()
+                elif legal_mask is not None:
+                    # S10-F03: report the training objective — the SAME
+                    # legal-masked CE (label smoothing off for validation) —
+                    # so val_policy_loss is comparable to the train loss
+                    # instead of a systematically inflated full-vocabulary CE.
+                    p_loss = legal_masked_policy_loss(
+                        policy_logits, moves, legal_mask, label_smoothing=0.0
+                    ) * batch_sz
                 else:
                     p_loss = F.cross_entropy(policy_logits, moves, reduction="sum")
 
             sum_policy_loss += float(p_loss.item())
-            top1, top3 = compute_accuracy_topk(policy_logits, moves, topk=(1, 3))
+            top1, top3 = compute_accuracy_topk(accuracy_logits, moves, topk=(1, 3))
             # Accumulate float correct counts directly (fix truncation bias) rather
             # than reconstructing from float percentages then truncating.
             # compute_accuracy_topk returns percentages; we reverse-compute counts.
