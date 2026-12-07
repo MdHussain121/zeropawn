@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -70,16 +71,26 @@ def test_zc265_train_connect4_epochs_execution(tmp_path):
 
 
 def test_zc265_train_connect4_cli_arguments():
-    """ZC-265: CLI parser for train_connect4 accepts --epochs and other parameters."""
+    """ZC-265: the real unified CLI registers ``train connect4 --epochs`` (int)
+    and wires run_train_connect4 as the dispatch target."""
     import argparse
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--games", "--num-games", dest="num_games", type=int, default=120)
+    from python.cli import commands_train
 
-    args = parser.parse_args(["--epochs", "7", "--games", "50"])
+    root = argparse.ArgumentParser(prog="zeropawn")
+    subparsers = root.add_subparsers(dest="command")
+    commands_train.register_parser(subparsers)
+
+    args = root.parse_args(["train", "connect4", "--epochs", "7", "--num-games", "50"])
     assert args.epochs == 7
+    assert isinstance(args.epochs, int)
     assert args.num_games == 50
+    assert args.func is commands_train.run_train_connect4
+
+    # The default is a positive int so the trainer's epochs >= 1 gate holds.
+    default_args = root.parse_args(["train", "connect4"])
+    assert isinstance(default_args.epochs, int)
+    assert default_args.epochs >= 1
 
 
 # ==============================================================================
@@ -129,60 +140,146 @@ def test_zc282_classify_optimizer_state_truly_empty():
 # ==============================================================================
 
 
-def test_zc283_best_eval_hash_verification(tmp_path):
-    """ZC-283: Hash verification on load and before using _best_eval_comp_score."""
-    ckpt_dir = tmp_path / "checkpoints"
+def _load_phase4_module():
+    """Import the real scripts/run_phase4_rl.py module."""
+    import importlib
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    return importlib.import_module("run_phase4_rl")
+
+
+def _build_stubbed_orchestrator(tmp_path, monkeypatch, **orch_kwargs):
+    """Construct the REAL Phase4Orchestrator with only the heavy process
+    boundaries (GPU inference, native self-play, RL training loop) stubbed."""
+    p4 = _load_phase4_module()
+
+    class _StubBuffer:
+        def __init__(self, *a, **k):
+            self.meta = {}
+
+    class _StubServer:
+        def __init__(self, *a, **k):
+            self.direct_client = None
+            self.model = ChessNet(in_channels=32, num_filters=32, num_blocks=2)
+
+        def close(self):
+            pass
+
+    class _StubClient:
+        def __init__(self, *a, **k):
+            self.inherited_step_num = 0
+
+        def load_checkpoint(self, *a, **k):
+            return None
+
+    class _StubTrainer:
+        def __init__(self, *a, **k):
+            self.inherited_step_num = 0
+            self.direct_server = None
+            self.run_metadata = {}
+
+        def load_checkpoint(self, *a, **k):
+            raise AssertionError("stub must not resume")
+
+    class _StubWorker:
+        def __init__(self, *a, **k):
+            self.games = []
+
+    class _StubMetrics:
+        def __init__(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(p4, "ReplayBuffer", _StubBuffer)
+    monkeypatch.setattr(p4, "InferenceServer", _StubServer)
+    if hasattr(p4, "DirectInferenceClient"):
+        monkeypatch.setattr(p4, "DirectInferenceClient", _StubClient)
+    monkeypatch.setattr(p4, "RLTrainer", _StubTrainer)
+    if hasattr(p4, "SelfPlayWorker"):
+        monkeypatch.setattr(p4, "SelfPlayWorker", _StubWorker)
+    if hasattr(p4, "MetricsTracker"):
+        monkeypatch.setattr(p4, "MetricsTracker", _StubMetrics)
+    if hasattr(p4, "load_puzzles"):
+        monkeypatch.setattr(p4, "load_puzzles", lambda path: [])
+
+    (tmp_path / "puzzles.csv").write_text("", encoding="utf-8")
+    (tmp_path / "openings.epd").write_text(
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\n", encoding="utf-8"
+    )
+    (tmp_path / "stockfish.exe").write_bytes(b"")
+    (tmp_path / "human").mkdir(exist_ok=True)
+
+    defaults = dict(
+        base_checkpoint=None,  # random init: no model loading
+        checkpoint_dir=str(tmp_path / "ckpts"),
+        log_dir=str(tmp_path / "logs"),
+        puzzle_csv_path=str(tmp_path / "puzzles.csv"),
+        openings_path=str(tmp_path / "openings.epd"),
+        stockfish_path=str(tmp_path / "stockfish.exe"),
+        is_verify_mode=True,
+        require_certified_eval=False,
+        skip_baseline_eval=True,
+        human_data_dir=str(tmp_path / "human"),
+        device="cpu",
+        train_device="cpu",
+        infer_device="cpu",
+    )
+    defaults.update(orch_kwargs)
+    return p4.Phase4Orchestrator(**defaults)
+
+
+def test_zc283_best_eval_hash_verification(tmp_path, monkeypatch):
+    """ZC-283: the REAL orchestrator constructor only trusts a persisted
+    best_eval score when the checkpoint it describes still matches its
+    recorded sha256; a tampered best_eval.pt is discarded."""
+    ckpt_dir = tmp_path / "ckpts"
     ckpt_dir.mkdir(parents=True)
     best_eval_file = ckpt_dir / "best_eval.pt"
-    best_eval_state_file = ckpt_dir / "best_eval.json"
+    state_file = ckpt_dir / "best_eval.json"
 
-    # Write dummy checkpoint
+    # 1. Matching artifact: the score is loaded.
     best_eval_file.write_bytes(b"dummy checkpoint content v1")
-    sha1 = compute_sha256(best_eval_file)
-
-    # Write state file with matching sha256
-    best_eval_state_file.write_text(
-        json.dumps({
-            "comp_score": 0.75,
-            "step": 1000,
-            "checkpoint_sha256": sha1,
-        }),
+    state_file.write_text(
+        json.dumps({"comp_score": 0.75, "step": 1000, "checkpoint_sha256": compute_sha256(best_eval_file)}),
         encoding="utf-8",
     )
+    orch = _build_stubbed_orchestrator(tmp_path, monkeypatch, checkpoint_dir=str(ckpt_dir))
+    assert orch._best_eval_comp_score == 0.75
+    assert orch._best_eval_sha256 == compute_sha256(best_eval_file)
 
-    # Mock minimal Phase4Orchestrator context to test __init__ loading logic
-    from scripts.run_phase4_rl import Phase4Orchestrator
+    # 2. Tampered checkpoint on disk: the score must be rejected (ZC-283).
+    ckpt_dir2 = tmp_path / "ckpts_tampered"
+    ckpt_dir2.mkdir(parents=True)
+    (ckpt_dir2 / "best_eval.pt").write_bytes(b"tampered checkpoint content v2")
+    (ckpt_dir2 / "best_eval.json").write_text(
+        json.dumps(
+            {
+                "comp_score": 0.99,
+                "step": 2000,
+                "checkpoint_sha256": compute_sha256(best_eval_file),  # sha of the ORIGINAL
+            }
+        ),
+        encoding="utf-8",
+    )
+    orch2 = _build_stubbed_orchestrator(tmp_path, monkeypatch, checkpoint_dir=str(ckpt_dir2))
+    assert orch2._best_eval_comp_score is None, (
+        "a best_eval.json whose recorded sha does not match best_eval.pt on disk "
+        "must never be trusted (ZC-283)"
+    )
+    assert orch2._best_eval_sha256 is None
 
-    with patch.object(Phase4Orchestrator, "__init__", lambda self: None):
-        orch = Phase4Orchestrator()
-        orch.checkpoint_dir = ckpt_dir
-        orch._best_eval_state_path = best_eval_state_file
-        orch._best_eval_comp_score = None
-        orch._best_eval_sha256 = None
-
-        # Verify load matching logic
-        previous = json.loads(orch._best_eval_state_path.read_text(encoding="utf-8"))
-        saved_sha = previous.get("checkpoint_sha256")
-        actual_sha = compute_sha256(orch.checkpoint_dir / "best_eval.pt")
-        assert saved_sha == actual_sha
-        orch._best_eval_comp_score = float(previous["comp_score"])
-        orch._best_eval_sha256 = actual_sha
-        assert orch._best_eval_comp_score == 0.75
-        assert orch._best_eval_sha256 == sha1
-
-        # Simulate tampering on disk
-        best_eval_file.write_bytes(b"tampered checkpoint content v2")
-        tampered_sha = compute_sha256(orch.checkpoint_dir / "best_eval.pt")
-        assert tampered_sha != orch._best_eval_sha256
-
-        # Check hash verification before evaluation: should detect mismatch and invalidate score
-        current_disk_sha = compute_sha256(best_eval_file)
-        if current_disk_sha != orch._best_eval_sha256:
-            orch._best_eval_comp_score = None
-            orch._best_eval_sha256 = None
-
-        assert orch._best_eval_comp_score is None
-        assert orch._best_eval_sha256 is None
+    # 3. State file without its checkpoint: nothing to verify, no score.
+    ckpt_dir3 = tmp_path / "ckpts_missing"
+    ckpt_dir3.mkdir(parents=True)
+    (ckpt_dir3 / "best_eval.json").write_text(
+        json.dumps({"comp_score": 0.5, "step": 5, "checkpoint_sha256": "f" * 64}),
+        encoding="utf-8",
+    )
+    orch3 = _build_stubbed_orchestrator(tmp_path, monkeypatch, checkpoint_dir=str(ckpt_dir3))
+    assert orch3._best_eval_comp_score is None
+    assert orch3._best_eval_sha256 is None
 
 
 # ==============================================================================
@@ -205,27 +302,6 @@ def test_zc284_validate_arch_relaxed_vs_strict():
 
     # Relaxed (resume_weights_only): does NOT raise RuntimeError
     _validate_arch(mismatched_checkpoint, model_12_128, num_blocks=12, num_filters=128, path="ckpt.pt", relaxed=True)
-
-
-def test_zc284_partial_weight_loading_for_transfer_learning():
-    """ZC-284: Partial weight loading loads compatible keys and skips mismatched ones."""
-    source_model = ChessNet(19, 64, 2)
-    target_model = ChessNet(19, 64, 4)
-
-    src_state = source_model.state_dict()
-    tgt_state = target_model.state_dict()
-
-    compatible_state = {}
-    for k, v in src_state.items():
-        if k in tgt_state and hasattr(v, "shape") and v.shape == tgt_state[k].shape:
-            compatible_state[k] = v
-
-    # Target has more blocks, so some keys from source match (stem, blocks 0 and 1, etc.)
-    assert len(compatible_state) > 0
-    assert len(compatible_state) < len(tgt_state)
-
-    # Loading with strict=False should succeed cleanly
-    target_model.load_state_dict(compatible_state, strict=False)
 
 
 # ==============================================================================
@@ -310,21 +386,181 @@ def test_zc286_validate_checkpoint_schema_supervised_provenance(tmp_path):
 # ==============================================================================
 
 
-def test_zc296_cudnn_deterministic_when_seed_provided():
-    """ZC-296: When seed is provided, deterministic mode is True and benchmark is False."""
-    seed = 42
-    if seed is not None:
-        torch.backends.cudnn.deterministic = True
+def _train_supervised_tiny(
+    tmp_path,
+    monkeypatch,
+    seed=None,
+    capture_loads=None,
+    **overrides,
+):
+    """Run the real ``train_supervised`` on a tiny synthetic split on CPU.
+
+    ``capture_loads`` (a list) records ``(state_dict, strict)`` for every
+    ``load_state_dict`` call the trainer makes on the model it builds.
+    """
+    import numpy as np
+
+    from python.constants import PLANES_SHAPE
+    from python.data.build_dataset import save_dataset_split
+    from python.train import train_supervised as train_supervised_module
+    from python.train.train_supervised import train_supervised
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "models").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("python.common.artifacts.repo_root", lambda: fake_repo)
+
+    def make_rows(n):
+        return [
+            SimpleNamespace(
+                planes=np.zeros(PLANES_SHAPE, dtype=np.float32),
+                move_idx=0,
+                outcome=0,
+                game_id=i,
+                ply=1,
+                pos_hash=0,
+                legal_mask=np.packbits(np.ones(4672, dtype=bool)),
+                stm=0,
+                plies_left=-1,
+            )
+            for i in range(n)
+        ]
+
+    ds_dir = tmp_path / "synth"
+    save_dataset_split(ds_dir / "train", make_rows(4), "train")
+    save_dataset_split(ds_dir / "val", make_rows(4), "val")
+
+    real_chnet = train_supervised_module.ChessNet
+
+    class _ChessNetSpy(real_chnet):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if capture_loads is not None:
+                orig_load = self.load_state_dict
+
+                def _recording_load(state_dict, strict=True, **kwargs):
+                    capture_loads.append((dict(state_dict), strict))
+                    return orig_load(state_dict, strict=strict, **kwargs)
+
+                self.load_state_dict = _recording_load
+
+    monkeypatch.setattr(train_supervised_module, "ChessNet", _ChessNetSpy)
+
+    kwargs = dict(
+        train_dir=ds_dir / "train",
+        val_dir=ds_dir / "val",
+        batch_size=4,
+        micro_batch_size=2,
+        gradient_accumulation_steps=2,
+        base_lr=0.001,
+        warmup_steps=1,
+        epochs=1,
+        max_steps=1,
+        checkpoint_dir=fake_repo / "models" / "ckpt_l04",
+        log_dir=tmp_path / "runs_l04",
+        num_blocks=2,
+        num_filters=32,
+        num_workers=0,
+        gpu_resident=False,
+        allow_uncertified_data=True,
+        verify_identity="stat",
+        device="cpu",
+        seed=seed,
+    )
+    kwargs.update(overrides)
+    return train_supervised(**kwargs)
+
+
+def test_zc296_cudnn_deterministic_when_seed_provided(tmp_path, monkeypatch):
+    """ZC-296: the real train_supervised entry point enables cuDNN deterministic
+    mode and disables benchmark when a seed is provided."""
+    prev_deterministic = torch.backends.cudnn.deterministic
+    prev_benchmark = torch.backends.cudnn.benchmark
+    try:
+        torch.backends.cudnn.deterministic = False
         torch.backends.cudnn.benchmark = False
-    else:
-        torch.backends.cudnn.benchmark = True
+        _train_supervised_tiny(tmp_path, monkeypatch, seed=42)
+        assert torch.backends.cudnn.deterministic is True, (
+            "train_supervised(seed=...) must set cudnn.deterministic (ZC-296)"
+        )
+        assert torch.backends.cudnn.benchmark is False, (
+            "train_supervised(seed=...) must disable cudnn.benchmark (ZC-296)"
+        )
+    finally:
+        torch.backends.cudnn.deterministic = prev_deterministic
+        torch.backends.cudnn.benchmark = prev_benchmark
 
-    assert torch.backends.cudnn.deterministic is True
-    assert torch.backends.cudnn.benchmark is False
 
-    # Reset
-    torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = False
+# ==============================================================================
+# ZC-284: --resume-weights-only relaxed architecture matching
+# ==============================================================================
+
+
+def test_zc284_partial_weight_loading_for_transfer_learning(tmp_path, monkeypatch):
+    """ZC-284: the production relaxed-resume path (train_supervised with
+    resume_weights_only=True) loads exactly the shape-compatible subset of a
+    foreign-architecture checkpoint with strict=False, skipping BatchNorm
+    bookkeeping (ZC-072) and blocks the target does not have."""
+    from python.model.chess_net import ChessNet
+
+    num_blocks_source = 4
+    source = ChessNet(in_channels=32, num_filters=32, num_blocks=num_blocks_source)
+    # Distinctive marker so a real transfer is provable by value, not shape.
+    with torch.no_grad():
+        source.stem_conv.weight.fill_(7.25)
+
+    src_ckpt_path = tmp_path / "foreign_4blocks.pt"
+    torch.save(
+        {
+            "checkpoint_type": "supervised",
+            "checkpoint_format": 1,
+            "model": source.state_dict(),
+            "optimizer": {"state": {}, "param_groups": [{"lr": 0.001, "params": [0]}]},
+            "scheduler": {"current_step": 0},
+            "num_blocks": num_blocks_source,
+            "num_filters": 32,
+            "step": 500,
+            "epoch": 3,
+            "run_metadata": build_run_metadata(run_type="supervised"),
+            "provenance": build_provenance(run_id="src-4blocks", run_type="supervised"),
+        },
+        src_ckpt_path,
+    )
+    src_state = source.state_dict()
+
+    loads: list = []
+    _train_supervised_tiny(
+        tmp_path,
+        monkeypatch,
+        seed=7,
+        capture_loads=loads,
+        num_blocks=2,
+        num_filters=32,
+        resume_path=str(src_ckpt_path),
+        resume_weights_only=True,
+    )
+
+    # The trainer must have relaxed-loaded into the 2-block target model.
+    target = ChessNet(in_channels=32, num_filters=32, num_blocks=2)
+    relaxed = [(sd, strict) for sd, strict in loads if strict is False and sd]
+    assert relaxed, "resume_weights_only must load weights with strict=False (ZC-284)"
+    loaded_state = relaxed[-1][0]
+    assert "stem_conv.weight" in loaded_state, (
+        "the relaxed load must carry the shape-compatible stem weights"
+    )
+
+    # Only keys that exist in the target with equal shapes may be loaded...
+    tgt_state = target.state_dict()
+    for key, value in loaded_state.items():
+        assert key in src_state, f"{key} was not in the source checkpoint"
+        assert key in tgt_state, f"{key} does not exist in the 2-block target"
+        assert value.shape == tgt_state[key].shape, f"{key} shape mismatch loaded anyway"
+    # ...BatchNorm bookkeeping is never copied across networks (ZC-072)...
+    assert not any("num_batches_tracked" in k for k in loaded_state)
+    # ...and source blocks the target lacks are dropped, not force-loaded.
+    assert not any(k.startswith("blocks.2.") or k.startswith("blocks.3.") for k in loaded_state)
+    # The transfer is real: the loaded stem weight carries the checkpoint's value.
+    assert torch.all(loaded_state["stem_conv.weight"] == src_state["stem_conv.weight"])
+    assert loaded_state["stem_conv.weight"].shape == tgt_state["stem_conv.weight"].shape
 
 
 # ==============================================================================
