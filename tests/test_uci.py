@@ -8,7 +8,9 @@ from python.uci.uci_engine import UCIEngine
 
 def test_uci_protocol_handshake():
     """Verify standard UCI handshake (uci -> uciok, isready -> readyok)."""
-    engine = UCIEngine()
+    # S20-F04: explicit model-less CPU engine — never resolve the
+    # registry-designated default or cuda-if-available.
+    engine = UCIEngine(checkpoint_path="", device="cpu")
 
     # Capture stdout
     stdout_buf = io.StringIO()
@@ -72,7 +74,7 @@ def test_uci_protocol_handshake():
 
 def test_uci_position_and_go():
     """Verify setting positions and searching with nodes limit."""
-    engine = UCIEngine()
+    engine = UCIEngine(checkpoint_path="", device="cpu")  # S20-F04: hermetic
 
     stdout_buf = io.StringIO()
     old_stdout = sys.stdout
@@ -107,7 +109,7 @@ def test_uci_position_and_go():
 
 def test_uci_batched_search_options():
     """Verify SearchMode and BatchSize options and batched search execution."""
-    engine = UCIEngine()
+    engine = UCIEngine(checkpoint_path="", device="cpu")  # S20-F04: hermetic
 
     stdout_buf = io.StringIO()
     old_stdout = sys.stdout
@@ -142,7 +144,7 @@ def test_uci_batched_search_options():
 
 def test_uci_auto_batch_size():
     """Verify UCIEngine supports batch_size='auto' and setoption BatchSize value auto."""
-    engine = UCIEngine(batch_size="auto")
+    engine = UCIEngine(batch_size="auto", checkpoint_path="", device="cpu")  # S20-F04: hermetic
     assert engine.batch_size in (4, 16, 24, 32, 64)
 
     assert engine.handle_line("setoption name BatchSize value 32") is True
@@ -196,22 +198,46 @@ def test_eval_callback_returns_contiguous_f32(tmp_path):
 
 
 def test_eval_callback_preserves_repetition_plane(tmp_path):
-    """N-07 correctness: encoding the live game keeps the repetition plane.
+    """N-07 correctness: encoding the live game keeps the repetition flag on
+    plane 30 (cpp/src/encoder.cpp "Plane 30: Repetition flag").
 
     The removed ChessGame(get_fen()) round-trip reconstructed the position
-    without move history, so any once-repeated position encoded with plane 18
-    all zeros — subtly different network inputs than every other path.
+    without move history, so any once-repeated position encoded with the
+    repetition plane all zeros — subtly different network inputs than every
+    other path. A non-repetition control position with history proves the
+    flag is actually repetition-driven, not just history-driven (S20-F02:
+    the old assertion read plane 18, inside the t=-1 history block, which is
+    1.0 after ANY first move and therefore passed vacuously).
     """
     import numpy as np
 
     engine = _dummy_engine(tmp_path)
-    game = engine.zeropawn_cpp.ChessGame()
-    for target_uci in ("g1f3", "g8f6", "f3g1", "f6g8"):
-        uci_list = [game.action_to_string(a) for a in game.legal_actions()]
-        game.apply_action(game.legal_actions()[uci_list.index(target_uci)])
 
+    def play(ucis):
+        game = engine.zeropawn_cpp.ChessGame()
+        for target_uci in ucis:
+            uci_list = [game.action_to_string(a) for a in game.legal_actions()]
+            game.apply_action(game.legal_actions()[uci_list.index(target_uci)])
+        return game
+
+    # Knight shuffle out-and-back twice: the startpos position recurs, so the
+    # repetition flag must be set on plane 30 of the live encoding.
+    game = play(("g1f3", "g8f6", "f3g1", "f6g8"))
     live_planes = engine.zeropawn_cpp.encode_state(game)
-    assert float(live_planes[18].max()) > 0.0, "repetition plane must survive live encoding"
+    assert float(live_planes[30].max()) > 0.0, (
+        "repetition flag (plane 30) must survive live encoding of a repeated position"
+    )
+
+    # Control: same history depth, no repetition — plane 30 must stay zero
+    # while the t=-1 history block (plane 18) is populated.
+    control = play(("e2e4", "e7e5", "g1f3"))
+    control_planes = engine.zeropawn_cpp.encode_state(control)
+    assert float(control_planes[30].max()) == 0.0, (
+        "non-repetition position with history must not set the repetition plane"
+    )
+    assert float(control_planes[18].max()) > 0.0, (
+        "control must carry t=-1 history (proves the plane-30 check is repetition-driven)"
+    )
 
     # The engine callback must agree with the direct live encoding.
     policy, value = engine._eval_callback(game)
