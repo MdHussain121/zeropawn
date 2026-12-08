@@ -281,21 +281,40 @@ def test_zc300_performance_hardware_remediation_no_inspect_getsource():
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_zc301_build_wheel_no_duplicate_native_extension():
-    """Verify build_wheel.py defaults avoid duplicate packaging of native extension."""
-    from scripts.build_wheel import inject_root_extension, main
+def test_zc301_build_wheel_no_duplicate_native_extension(tmp_path, monkeypatch):
+    """ZC-301: the REAL build_wheel.main() packages the native extension in the
+    canonical location only — inject_root_extension is NOT called by default and
+    IS called exactly when --inject-root is passed. Only the packaging side
+    effects (native/data staging, wheel assembly, injection) are spied; the real
+    argparse parser and the wiring decision in scripts/build_wheel.py run."""
+    import scripts.build_wheel as bw
 
-    # Verify parser defaults --inject-root to False
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--inject-root", action="store_true", default=False)
-    args = parser.parse_args([])
-    assert args.inject_root is False
+    built: list[Path] = []
+    injected: list[Path] = []
+    staged: list[str] = []
+    wheel_path = tmp_path / "fake_wheel.whl"
+    wheel_path.write_bytes(b"wheel-bytes")  # main() prints sha256(wheel) afterwards
 
-    # Verify inject_root_extension docstring notes deprecation and ZC-301 fix
-    doc = inspect.getdoc(inject_root_extension)
+    real_inject = bw.inject_root_extension  # read docstring before spying
+    monkeypatch.setattr(bw, "stage_native", lambda: staged.append("native"))
+    monkeypatch.setattr(bw, "stage_data", lambda: staged.append("data"))
+    monkeypatch.setattr(bw, "build_wheel", lambda out_dir: built.append(Path(out_dir)) or wheel_path)
+    monkeypatch.setattr(bw, "inject_root_extension", lambda wheel: injected.append(Path(wheel)))
+
+    # Default invocation: no duplicate injection of the native extension.
+    assert bw.main([]) == 0
+    assert staged == ["native", "data"]
+    assert len(built) == 1
+    assert injected == []
+
+    # Explicit opt-in still wires the (deprecated) injection.
+    assert bw.main(["--inject-root"]) == 0
+    assert injected == [wheel_path]
+
+    # Secondary docs pin: the injection helper documents the deprecation.
+    doc = inspect.getdoc(real_inject)
     assert doc is not None
     assert "ZC-301" in doc
-    assert "disabled by default" in doc
 
 
 # ─────────────────────────────────────────────────────────────────────────────
