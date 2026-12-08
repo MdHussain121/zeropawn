@@ -140,33 +140,88 @@ def test_zc215_match_runner_opponent_book_lookup_configuration():
     assert runner_custom.opponent_use_book is False
 
 
-def test_zc215_match_runner_plays_opponent_book_move():
-    """ZC-215: When opening_book returns a move on opponent's turn, it is played without calling stockfish."""
-    require_opening_suite()
+def test_zc215_match_runner_plays_opponent_book_move(tmp_path: Path):
+    """ZC-215: in a REAL _play_game_impl the opponent's turn consults the opening
+    book BEFORE Stockfish: the scripted book reply is played and the Stockfish
+    worker is never asked for that ply. Only the two true boundaries are stubbed:
+    the opening book (external data artifact) and the Stockfish worker
+    (external subprocess); the game-play plumbing runs for real."""
+    import random as _random
+
+    import zeropawn_cpp
+
     from python.eval.match_runner import MatchRunner
 
-    model = ChessNet(num_blocks=2, num_filters=32)
+    openings_file = tmp_path / "openings.txt"
+    openings_file.write_text(chess.STARTING_FEN + "\n", encoding="utf-8")
+
+    model = ChessNet(num_blocks=1, num_filters=16)
     runner = MatchRunner(
         model=model,
         stockfish_path="tools/stockfish.exe",
+        openings_path=openings_file,
+        mcts_sims=1,
         use_book=True,
         opponent_use_book=True,
         book_path=None,
     )
+    assert runner.opponent_use_book is True
 
-    # Mock opening book
-    mock_book = MagicMock()
-    mock_book.get_move.return_value = chess.Move.from_uci("e7e5")
-    runner.opening_book = mock_book
-    runner.use_book = True
-    runner.opponent_use_book = True
+    class _ScriptedBook:
+        """External-data boundary: fullmove 1 White -> e2e4 (engine), fullmove 1
+        Black -> e7e5 (opponent reply); anything else is out of book. Note the
+        production lookup hands the book a board parsed from a FEN, which
+        carries no move history — key on turn + fullmove number."""
 
-    # When opponent is Black, fen is start after 1. e4
-    # The opponent's turn should query mock_book and receive e7e5
-    board = chess.Board()
-    board.push_uci("e2e4")
-    move = runner.opening_book.get_move(board, rng=None)
-    assert move == chess.Move.from_uci("e7e5")
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get_move(self, board, rng=None):
+            self.calls.append(board.fen())
+            if board.turn == chess.WHITE and board.fullmove_number == 1:
+                return chess.Move.from_uci("e2e4")
+            if board.turn == chess.BLACK and board.fullmove_number == 1:
+                return chess.Move.from_uci("e7e5")
+            return None
+
+    book = _ScriptedBook()
+    runner.opening_book = book
+
+    class _WorkerCtx:
+        """Thread-context boundary: real native MCTS; Stockfish replaced by a spy."""
+
+        def __init__(self) -> None:
+            cfg = zeropawn_cpp.MCTSConfig()
+            cfg.add_noise = False
+            cfg.virtual_loss = 1
+            cfg.fpu_reduction = 0.2
+            cfg.seed = 42
+            cfg.batch_size = 1
+            self.mcts = zeropawn_cpp.MCTS(cfg)
+            self.stockfish = MagicMock()
+            self.stockfish.get_move.return_value = "g8f6"
+            self.rng = _random.Random(42)
+
+    ctx = _WorkerCtx()
+    moves_log: list[str] = []
+    info_log: dict = {}
+
+    runner._play_game_worker(
+        chess.STARTING_FEN,
+        engine_is_white=True,
+        ctx=ctx,
+        max_plies=4,
+        game_seed=42,
+        move_log=moves_log,
+        info_log=info_log,
+    )
+
+    # Plies 1-2 came from the book (engine AND opponent turn); only ply 4,
+    # where the book had nothing, fell through to Stockfish.
+    assert moves_log[:2] == ["e2e4", "e7e5"]
+    assert info_log["book_moves_count"] == 2
+    assert len(book.calls) >= 2
+    assert ctx.stockfish.get_move.call_count == 1
 
 
 # ===========================================================================
@@ -363,39 +418,34 @@ def test_zc219_atomic_state_save_and_corrupt_state_handling(tmp_path: Path):
 
 
 def test_zc220_eval_puzzles_now_architecture_inference(tmp_path: Path):
-    """ZC-220: eval_puzzles_now correctly infers non-default architecture from raw state dict."""
+    """ZC-220: the checkpoint loader eval_puzzles_now actually calls
+    (python.model.checkpoint_loader.load_chessnet_checkpoint, the shared
+    S18-F14 loader) infers the 4x48 architecture from a raw state dict and
+    loads it strictly. A regression to hardcoded 12x128 would build the wrong
+    net and fail the strict load with a shape mismatch."""
+    from python.model.checkpoint_loader import load_chessnet_checkpoint
+
     model_scaled = ChessNet(num_blocks=4, num_filters=48)
     raw_sd = model_scaled.state_dict()
 
-    # Emulate the inference logic from eval_puzzles_now
-    ckpt = raw_sd
-    num_blocks = ckpt.get("num_blocks") or ckpt.get("arch_blocks") if isinstance(ckpt, dict) else None
-    num_filters = ckpt.get("num_filters") or ckpt.get("arch_filters") if isinstance(ckpt, dict) else None
-    state_dict = ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
+    # Raw state-dict checkpoint (no metadata): arch must come from the tensors.
+    ckpt_path = tmp_path / "raw_state.pt"
+    torch.save(raw_sd, ckpt_path)
 
-    if isinstance(state_dict, dict):
-        if num_filters is None:
-            stem = state_dict.get("stem_conv.weight")
-            if stem is not None and hasattr(stem, "shape") and len(stem.shape) > 0:
-                num_filters = int(stem.shape[0])
-        if num_blocks is None:
-            block_ids = set()
-            for key in state_dict:
-                if str(key).startswith("blocks."):
-                    parts = str(key).split(".")
-                    if len(parts) > 1 and parts[1].isdigit():
-                        block_ids.add(int(parts[1]))
-            if block_ids:
-                num_blocks = len(block_ids)
+    net, info = load_chessnet_checkpoint(ckpt_path, "cpu")
+    assert info["num_blocks"] == 4
+    assert info["num_filters"] == 48
+    assert net.num_blocks == 4
+    assert net.num_filters == 48
+    # Strict reload: the inferred architecture matches the stored tensors.
+    net.load_state_dict(raw_sd, strict=True)
 
-    num_blocks = int(num_blocks or 12)
-    num_filters = int(num_filters or 128)
-
-    assert num_blocks == 4
-    assert num_filters == 48
-
-    model_inferred = ChessNet(num_blocks=num_blocks, num_filters=num_filters)
-    # Should load cleanly without shape mismatch
-    model_inferred.load_state_dict(state_dict)
-    assert model_inferred.num_blocks == 4
-    assert model_inferred.num_filters == 48
+    # Canonical unwrap: a {"model": sd, "step": N} payload resolves the same
+    # architecture and carries the step scalar for reporting.
+    wrapped_path = tmp_path / "wrapped.pt"
+    torch.save({"model": raw_sd, "step": 7}, wrapped_path)
+    wrapped_net, wrapped_info = load_chessnet_checkpoint(wrapped_path, "cpu")
+    assert (wrapped_info["num_blocks"], wrapped_info["num_filters"]) == (4, 48)
+    assert wrapped_info["step"] == 7
+    assert wrapped_net.num_blocks == 4
+    assert wrapped_net.num_filters == 48
