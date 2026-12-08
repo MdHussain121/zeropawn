@@ -329,9 +329,47 @@ def test_zc256_benchmark_batch_sizes_has_warmup_period():
         assert math.isclose(res["avg_batch_size"], 64.0, abs_tol=0.1)
 
 
-def test_zc256_benchmark_batch_sizes_cli_warmup_arg():
-    """Verify benchmark_batch_sizes CLI accepts --warmup flag."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--warmup", type=float, default=30.0)
-    args = parser.parse_args(["--warmup", "45.0"])
-    assert args.warmup == 45.0
+def test_zc256_benchmark_batch_sizes_cli_warmup_arg(tmp_path, monkeypatch):
+    """ZC-256: the REAL benchmark_batch_sizes.main() wires the --warmup CLI flag
+    into every benchmark_single_config call, with default 30.0s. Only the heavy
+    simulation boundary is stubbed; argparse parsing and the argument plumbing
+    in scripts/benchmark_batch_sizes.py run for real."""
+    import sys
+
+    import scripts.benchmark_batch_sizes as bench
+
+    calls: list[dict] = []
+
+    def _fake_benchmark_single_config(**kwargs):
+        calls.append(kwargs)
+        return {
+            "max_batch_size": kwargs["batch_size"],
+            "sims_per_sec": 100.0,
+            "avg_batch_size": float(kwargs["batch_size"]),
+            "batch_fill_rate": 1.0,
+            "avg_gpu_util": 50.0,
+        }
+
+    monkeypatch.setattr(bench, "benchmark_single_config", _fake_benchmark_single_config)
+    monkeypatch.setattr(
+        bench,
+        "run_context",
+        lambda *a, **k: {"start": "t", "command": "c", "workdir": "w", "commit": "x"},
+    )
+    # setup_logging writes logs/ relative to the process CWD — keep it in tmp.
+    monkeypatch.chdir(tmp_path)
+
+    # Explicit --warmup reaches the benchmark calls.
+    monkeypatch.setattr(sys, "argv", ["benchmark_batch_sizes.py", "--warmup", "45.0"])
+    bench.main()
+    assert [c["batch_size"] for c in calls] == [128, 256, 512]
+    assert all(c["warmup_sec"] == 45.0 for c in calls)
+
+    # Without the flag the script's own default (30.0) flows through.
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["benchmark_batch_sizes.py"])
+    bench.main()
+    assert [c["batch_size"] for c in calls] == [128, 256, 512]
+    assert all(c["warmup_sec"] == 30.0 for c in calls)
+    assert all(c["duration_sec"] == 300.0 for c in calls)
+    assert all(c["timeout_ms"] == 3.0 for c in calls)
