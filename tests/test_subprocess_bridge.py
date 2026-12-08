@@ -101,8 +101,12 @@ def test_subprocess_bridge_cancellation():
     worker = threading.Thread(target=bridge.run)
     worker.start()
 
-    time.sleep(0.5)
-    assert bridge._proc is not None
+    # Poll for the spawn with a deadline: a fixed sleep flakes when the machine
+    # is loaded and subprocess startup exceeds the wait (audit S23-F06).
+    deadline = time.monotonic() + 15.0
+    while bridge._proc is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert bridge._proc is not None, "bridge subprocess did not spawn within 15s"
     assert bridge._proc.poll() is None
 
     # Cancel process

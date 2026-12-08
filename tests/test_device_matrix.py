@@ -87,7 +87,11 @@ print("MODE_A_SUCCESS")
         env=env,
         capture_output=True,
         text=True,
-        timeout=25.0,
+        # 120s (was 25s): this subprocess imports torch, builds ChessNet, runs an
+        # InferenceServer.predict_batch and one RLTrainer.train_step backward —
+        # torch import alone is 5-15s on Windows, so 25s flaked under CPU load
+        # (audit S23-F07). Still bounded; returncode is the real assertion.
+        timeout=120.0,
     )
 
     assert proc.returncode == 0, (
