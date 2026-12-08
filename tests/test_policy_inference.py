@@ -105,3 +105,78 @@ def test_prior_near_threshold_behavior():
     full_policy[1] = 0.5e-8
     priors_above = mcts_cpp_prior_normalization(full_policy, legal_actions)
     assert np.allclose(priors_above, [0.75, 0.25])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Differential pin of the SHIPPED C++ MCTS::set_priors (audit S23-F03): the
+# Python transcription above can silently drift from cpp/src/mcts.cpp, so the
+# fallback semantics are pinned through zeropawn_cpp itself. If the C++ fallback
+# (1e-8 threshold, 1/k uniform) ever changes, the extreme-policy runs below stop
+# matching the uniform-evaluator runs and these tests fail.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _uniform_cpp_evaluator(game):
+    n = game.num_actions()
+    return [1.0 / n] * n, 0.0
+
+
+def _run_search(evaluator, seed: int = 4242, sims: int = 120):
+    import zeropawn_cpp
+
+    game = zeropawn_cpp.ChessGame()
+    cfg = zeropawn_cpp.MCTSConfig()
+    cfg.seed = seed
+    cfg.add_noise = False  # priors must be observable, not dirichlet-mixed
+    mcts = zeropawn_cpp.MCTS(cfg)
+    res = mcts.search(game, sims, evaluator)
+    return res
+
+
+def test_cpp_set_priors_all_mass_on_illegal_action_falls_back_to_uniform():
+    """SHIPPED C++ differential: a policy that puts ALL probability mass on an
+    ILLEGAL action must make MCTS behave exactly as if the evaluator returned
+    the uniform prior (1/k fallback in set_priors)."""
+    def all_mass_on_illegal(game):
+        n = game.num_actions()
+        policy = [0.0] * n
+        # Zero everywhere, then dump 1.0 on the LAST action slot; from the
+        # start position that slot is outside the 20 legal actions.
+        policy[n - 1] = 1.0
+        return policy, 0.0
+
+    res_extreme = _run_search(all_mass_on_illegal)
+    res_uniform = _run_search(_uniform_cpp_evaluator)
+
+    assert res_extreme.best_action == res_uniform.best_action, (
+        "all-mass-on-illegal policy must degenerate to the uniform fallback"
+    )
+    np.testing.assert_allclose(
+        res_extreme.action_visits, res_uniform.action_visits, rtol=1e-6, atol=1e-6
+    )
+
+
+def test_cpp_set_priors_subthreshold_legal_mass_falls_back_to_uniform():
+    """SHIPPED C++ differential: legal probabilities summing below the 1e-8
+    threshold must use the 1/k uniform fallback, matching a plain uniform
+    evaluator run identically. The two sub-threshold masses are UNEQUAL on
+    purpose: if the C++ (wrongly) normalized instead of falling back, the
+    resulting skewed priors (0.75/0.25) would produce a different search tree
+    and this test would fail — equal masses could not discriminate."""
+    def subthreshold_policy(game):
+        n = game.num_actions()
+        policy = [0.0] * n
+        # Two REAL startpos legal indices (query from the shipped game object):
+        # 3e-10 + 1e-10 = 4e-10 < 1e-8 -> fallback territory.
+        legal = game.legal_actions()
+        policy[legal[0]] = 3e-10
+        policy[legal[1]] = 1e-10
+        return policy, 0.0
+
+    res_sub = _run_search(subthreshold_policy)
+    res_uniform = _run_search(_uniform_cpp_evaluator)
+
+    assert res_sub.best_action == res_uniform.best_action
+    np.testing.assert_allclose(
+        res_sub.action_visits, res_uniform.action_visits, rtol=1e-6, atol=1e-6
+    )
