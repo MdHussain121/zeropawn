@@ -26,7 +26,6 @@ import json
 import logging
 import os
 import shutil
-import signal
 import sys
 import threading
 import time
@@ -65,7 +64,7 @@ from python.selfplay.inference_server import InferenceServer
 from python.selfplay.client import DirectInferenceClient
 from python.selfplay.worker import SavedPosition, GameSummary, SelfPlayWorker
 from python.selfplay.replay_buffer import ReplayBuffer
-from python.selfplay.metrics import MetricsTracker, query_gpu_metrics, query_process_memory
+from python.selfplay.metrics import MetricsTracker, query_gpu_metrics
 from python.train.train_rl import RLTrainer
 from python.eval.puzzles import PuzzleEvaluator, load_puzzles, select_puzzle_subset
 from python.eval.match_runner import MatchRunner, eval_config_hash
@@ -121,7 +120,7 @@ class SafetyTriggerException(Exception):
 
 
 
-from python.selfplay.pacing_regulator import PacingRegulator, pacing_target_step
+from python.selfplay.pacing_regulator import pacing_target_step
 
 
 def puzzle_decline_trips(history: list[float], band: float = 0.015) -> bool:
@@ -1072,7 +1071,6 @@ class Phase4Orchestrator:
         if not best_eval_path.is_file():
             if active_checkpoint and Path(active_checkpoint).is_file():
                 try:
-                    import shutil
                     from python.model.checkpoint_registry import compute_sha256
 
                     self._atomic_copy_artifact(
@@ -1084,7 +1082,6 @@ class Phase4Orchestrator:
                     logger.warning("[BOOTSTRAP] Failed to copy warm-start baseline: %s", exc)
             elif not is_resuming:
                 try:
-                    import shutil
                     from python.model.checkpoint_registry import compute_sha256
 
                     step0_ckpt = self.checkpoint_dir / "phase4_ckpt_v0_step0.pt"
@@ -2552,7 +2549,6 @@ class Phase4Orchestrator:
         telemetry = self.metrics_tracker.compute_metrics()
         draw_rate = telemetry.get("draw_rate", 0.0)
         false_resign_rate = telemetry.get("false_resign_rate", 0.0)
-        policy_entropy = train_metrics.get("policy_entropy", 0.0)
 
         # Check 1: Draw rate > 70%
         if self.metrics_tracker.total_games >= 20 and draw_rate > 0.70:
@@ -2799,19 +2795,8 @@ class Phase4Orchestrator:
             gpu_util, vram_used_mb, _vram_total = query_gpu_metrics()
         except Exception:
             gpu_util, vram_used_mb = 0.0, 0.0
-        try:
-            rss_mb, _sys_pct = query_process_memory()
-            free_ram_gb = psutil.virtual_memory().available / (1024.0**3)
-        except Exception:
-            rss_mb, free_ram_gb = 0.0, 0.0
         games_hr = (games / max(1e-5, elapsed)) * 3600.0
         pos_hr = (self.buffer.total_added / max(1e-5, elapsed)) * 3600.0
-        fills = list(self.metrics_tracker.recent_batch_fills)
-        batch_avg = (sum(fills) / len(fills) * 128.0) if fills else 0.0
-        try:
-            lag_min = (now - Path(self._active_checkpoint_path).stat().st_mtime) / 60.0
-        except OSError:
-            lag_min = 0.0
         next_eval_in = max(0.0, self.last_eval_time + self.eval_interval_sec - now)
         curr_buf_len = len(self.buffer)
         curr_model_v = getattr(self.server, "model_version", None)

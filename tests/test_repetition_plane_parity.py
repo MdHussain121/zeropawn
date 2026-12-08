@@ -14,7 +14,6 @@ does not exist must not be fabricated.
 import threading
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 import zeropawn_cpp
@@ -52,11 +51,6 @@ def tiny_model():
     from python.model.chess_net import ChessNet
 
     return ChessNet(num_filters=8, num_blocks=1)
-
-
-def uniform_eval_from_planes(planes, game):
-    n = game.num_actions()
-    return (np.full(n, 1.0 / n, dtype=np.float32), 0.0)
 
 
 # ==============================================================================
