@@ -874,7 +874,7 @@ def run_supervised_training(args: argparse.Namespace) -> int:
     )
 
     # 1. Resolve train_dir
-    train_dir_input = getattr(args, "train_dir", None) or getattr(args, "data_dir", None)
+    train_dir_input = getattr(args, "train_dir", None)
     if train_dir_input:
         try:
             train_dir = safe_resolve(train_dir_input)
@@ -957,14 +957,6 @@ def run_supervised_training(args: argparse.Namespace) -> int:
             dest_flag = "--" + dest.replace("_", "-")
             for token in raw_argv:
                 if token == dest_flag or token.startswith(dest_flag + "="):
-                    return True
-                if dest == "batch_size" and (token == "-b" or token.startswith("-b=")):
-                    return True
-                if dest == "lr" and (token == "--lr" or token.startswith("--lr=")):
-                    return True
-                if dest == "warmup_steps" and (
-                    token == "--warmup-steps" or token.startswith("--warmup-steps=")
-                ):
                     return True
                 if dest == "no_gpu_resident" and token == "--no-gpu-resident":
                     return True
@@ -1261,8 +1253,6 @@ def run_supervised_training(args: argparse.Namespace) -> int:
     mlh_weight_input = getattr(args, "mlh_weight", None)
     mlh_max_effect_input = getattr(args, "mlh_max_effect", None)
     tactics_ratio = getattr(args, "tactics_ratio", None)
-    if tactics_ratio is None:
-        tactics_ratio = getattr(args, "source_ratio", None)
     if tactics_ratio is not None and not (0.0 <= tactics_ratio <= 1.0):
         return _fail(
             f"--tactics-ratio must be between 0.0 and 1.0, got {tactics_ratio}",

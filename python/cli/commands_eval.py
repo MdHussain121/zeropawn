@@ -39,7 +39,7 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
 
     # 2. All Baseline
     p_abl = sub.add_parser(
-        "all-baseline", help="Run full sequential chain across all Stockfish Elo levels."
+        "all-baseline", help="Run the sequential baseline chain (3 Stockfish Elo levels x 2 checkpoints)."
     )
     p_abl.set_defaults(func=run_all_baseline)
 
@@ -131,7 +131,7 @@ def run_all_baseline(args: argparse.Namespace) -> int:
         script_rel_path="scripts/run_all_baseline.py",
         args=[],
         op_name="eval all-baseline",
-        description="Sequential chain across 6 Stockfish Elo levels",
+        description="Sequential chain: 3 Stockfish Elo levels x 2 checkpoints (6 matches)",
     )
 
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -70,8 +69,6 @@ def scan_checkpoints() -> list[dict]:
 def merge_datasets(
     selection: list[dict],
     merge_dir: Path,
-    *,
-    force: bool = False,
 ) -> tuple[Path, Path]:
     """Concatenate bins of the selected datasets into merge_dir (train/val)."""
     from python.data.dataset_contract import SCHEMA_VERSION
@@ -89,12 +86,9 @@ def merge_datasets(
         if not merge_dir.is_dir():
             raise FileExistsError(f"merge aborted: {merge_dir} exists and is not a directory")
         if any(merge_dir.iterdir()):
-            if not force:
-                raise FileExistsError(
-                    f"merge aborted: output directory {merge_dir} already exists and is non-empty; "
-                    "pass --force/--yes to overwrite."
-                )
-            shutil.rmtree(merge_dir)
+            raise FileExistsError(
+                f"merge aborted: output directory {merge_dir} already exists and is non-empty"
+            )
 
     # Gate 1 (CB-4): Validate all input datasets and check cross-split game_id disjointness
     # before writing any merged output bytes.
