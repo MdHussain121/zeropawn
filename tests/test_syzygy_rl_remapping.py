@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 
+from python.constants import PLANES_SHAPE
 from python.data.dataset_contract import remap_syzygy_outcomes
 
 
@@ -50,18 +51,53 @@ def test_remap_syzygy_outcomes_scalar():
         remap_syzygy_outcomes(99)
 
 
-def test_rl_wdl_loss_safety_gate():
-    """Verify that unremapped Syzygy labels raise ValueError in the RL loss calculation."""
-    # Simulate the check in train_rl.py
-    outcomes = torch.tensor([0, 1, 2, 3, 4], dtype=torch.long)
-    invalid_outcomes = (outcomes != 255) & ((outcomes < 0) | (outcomes > 2))
-    assert invalid_outcomes.any()
+def _make_batch(outcomes: list[int], batch_size: int = 5) -> dict:
+    """Build a minimal explicit batch_dict for RLTrainer.train_step (CPU)."""
+    return {
+        "planes": torch.rand(batch_size, *PLANES_SHAPE, dtype=torch.float32),
+        "visits": torch.rand(batch_size, 4672, dtype=torch.float32),
+        "outcomes": torch.tensor(outcomes, dtype=torch.long),
+        "is_full_search": torch.ones(batch_size, dtype=torch.bool),
+    }
 
-    # Once remapped:
-    remapped = remap_syzygy_outcomes(outcomes)
-    invalid_remapped = (remapped != 255) & ((remapped < 0) | (remapped > 2))
-    assert not invalid_remapped.any()
+
+def test_rl_wdl_loss_safety_gate(tmp_path):
+    """Drive the REAL DI-06 gate inside train_rl's WDL loss (audit S21-F04):
+    raw 5-class Syzygy labels must raise ValueError from the actual train_step
+    path, while properly remapped labels train cleanly."""
+    from python.model.chess_net import ChessNet
+    from python.train.train_rl import RLTrainer
+
+    model = ChessNet(num_blocks=2, num_filters=32)
+    trainer = RLTrainer(
+        model=model,
+        replay_buffer=None,
+        batch_size=5,
+        push_freq=1,
+        checkpoint_dir=tmp_path / "checkpoints",
+        sync_weights_path=tmp_path / "sync_weights.pt",
+    )
+
+    # Raw 5-class labels: the production gate must reject them by name.
+    raw_batch = _make_batch([0, 1, 2, 3, 4])
+    with pytest.raises(ValueError, match="Syzygy 5-class outcomes must be remapped"):
+        trainer.train_step(batch_dict=raw_batch)
+    # The gate fires before any optimizer movement.
+    assert trainer.step_num == 0, "train_step must fail closed before stepping"
+
+    # Control: the remapped labels pass the gate and train cleanly.
+    remapped = remap_syzygy_outcomes(torch.tensor([0, 1, 2, 3, 4], dtype=torch.long))
     assert torch.equal(remapped, torch.tensor([0, 1, 1, 1, 2], dtype=torch.long))
+    good_batch = _make_batch(remapped.tolist())
+    metrics = trainer.train_step(batch_dict=good_batch)
+    assert trainer.step_num == 1
+    assert metrics["step"] == 1
+    assert np.isfinite(metrics["wdl_loss"])
+
+    # All-255 (masked) batches are legal too: wdl_loss is a clean zero.
+    masked_batch = _make_batch([255] * 5)
+    metrics = trainer.train_step(batch_dict=masked_batch)
+    assert metrics["wdl_loss"] == 0.0
 
 
 def test_remap_matches_supervised_onehot_targets():
