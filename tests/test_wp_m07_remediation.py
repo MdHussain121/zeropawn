@@ -158,9 +158,52 @@ def test_zc202_trainer_consecutive_failures_tracked(tmp_path):
     assert trainer.step_num == 1
 
 
-def test_zc202_orchestrator_preserves_failures_on_non_finite_skip(tmp_path):
-    """ZC-202: Orchestrator preserves and increments _consecutive_train_failures on skipped_batch."""
-    require_puzzle_csv()
+class _NoopWorkerStub:
+    """Boundary stand-in for SelfPlayWorker: run() must not launch game threads here.
+
+    Carries only the counters/telemetry attributes the orchestrator reads for
+    banner/status lines; no game-playing behavior."""
+
+    aborted_games = 0
+    invalid_games = 0
+    resign_threshold = 0.0
+    consecutive_resign_moves = 0
+    min_resign_ply = 0
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+
+def _orch_run_harness(orch, monkeypatch) -> None:
+    """Stub the true process boundaries (self-play worker threads, memory watchdog)
+    so ``orch.run()`` executes its real loop hermetically. Trainer and replay
+    buffer stay real; only threads that would play games are stubbed."""
+    monkeypatch.setattr(orch, "worker", _NoopWorkerStub(), raising=False)
+    monkeypatch.setattr(orch, "_run_watchdog", lambda: None, raising=False)
+
+
+def _stub_puzzle_load(monkeypatch) -> None:
+    """The ctor eagerly loads the (gitignored, external) certified puzzle CSV for
+    the 6-hour eval cycles. These tests never evaluate, so hand back an empty
+    set instead of requiring the external artifact."""
+    monkeypatch.setattr(
+        "scripts.run_phase4_rl.load_puzzles", lambda path: [], raising=False
+    )
+
+
+def test_zc202_orchestrator_preserves_failures_on_non_finite_skip(tmp_path, monkeypatch):
+    """ZC-202: the REAL run() loop preserves and increments the consecutive-failure
+    streak across skipped_batch steps and aborts the run once the streak reaches
+    the configured max. Only the trainer boundary is stubbed (train_step returns
+    non-finite-skip metrics); the skip accounting in scripts/run_phase4_rl.py
+    executes for real."""
+    # All inputs are fabricated here (synthetic eval-history rows, dummy buffer
+    # positions) and every eval cycle is skipped, so no certified puzzle set
+    # is required — this test runs everywhere.
+    _stub_puzzle_load(monkeypatch)
     log_dir = tmp_path / "runs"
     ckpt_dir = tmp_path / "ckpts"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -178,45 +221,33 @@ def test_zc202_orchestrator_preserves_failures_on_non_finite_skip(tmp_path):
         infer_device="cpu",
         allow_uncertified_data=True,
         allow_uncertified_eval=True,
+        skip_baseline_eval=True,
+        min_buffer_fill=4,
     )
+    orch._max_consecutive_train_failures = 3
+    orch.max_duration_sec = 60.0  # safety net only; the streak abort must fire first
+    orch.buffer.add_positions(_create_dummy_positions(4, full_prob=1.0))
+    _orch_run_harness(orch, monkeypatch)
 
-    # Mock trainer to return skipped_batch
-    mock_metrics = {
+    skip_metrics = {
         "step": 0,
         "skipped_batch": True,
         "skip_reason": "non-finite loss",
         "consecutive_failures": 1,
     }
-    orch.trainer.train_step = MagicMock(return_value=mock_metrics)
+    orch.trainer.train_step = MagicMock(return_value=skip_metrics)
 
-    # Initial failure counter is 0
-    orch._consecutive_train_failures = 0
-    orch._max_consecutive_train_failures = 3
+    rc = orch.run()
 
-    # In the orchestrator loop logic:
-    # If skipped_batch is returned, counter should increment, NOT reset to 0
-    train_metrics = orch.trainer.train_step()
-    if train_metrics.get("skipped_batch"):
-        orch._consecutive_train_failures += 1
-
-    assert orch._consecutive_train_failures == 1
-
-    # Simulate subsequent skips reaching max -> must trigger RuntimeError
-    train_metrics = orch.trainer.train_step()
-    if train_metrics.get("skipped_batch"):
-        orch._consecutive_train_failures += 1
-    assert orch._consecutive_train_failures == 2
-
-    train_metrics = orch.trainer.train_step()
-    if train_metrics.get("skipped_batch"):
-        orch._consecutive_train_failures += 1
-    assert orch._consecutive_train_failures == 3
-
-    with pytest.raises(RuntimeError, match="consecutive train_step failures"):
-        if orch._consecutive_train_failures >= orch._max_consecutive_train_failures:
-            raise RuntimeError(
-                f"Phase 4 trainer encountered {orch._consecutive_train_failures} consecutive train_step failures (non-finite skips); stopping"
-            )
+    # The streak abort raises RuntimeError out of the training loop, so run()
+    # records the unexpected-error terminal state and exits 1 — never a clean exit.
+    assert rc == 1
+    assert orch._status_for_checkpoint == "FAILED"
+    assert orch._exit_reason == "error"
+    # Three skipped calls: streak 1 -> 2 -> 3; the third reaches the max and
+    # raises, and the step guard counts the abort itself (4) before re-raising.
+    assert orch.trainer.train_step.call_count == 3
+    assert orch._consecutive_train_failures == 4
 
 
 # ==============================================================================
@@ -224,17 +255,19 @@ def test_zc202_orchestrator_preserves_failures_on_non_finite_skip(tmp_path):
 # ==============================================================================
 
 
-def test_zc204_baseline_eval_detection_from_config(tmp_path):
-    """ZC-204: Baseline eval detection in CSV checks dynamic game count based on eval_openings config."""
-    require_puzzle_csv()
+def test_zc204_baseline_eval_detection_from_config(tmp_path, monkeypatch):
+    """ZC-204: the REAL run() resolves the expected baseline game count from the
+    eval_openings config (20 -> 40, NOT a hardcoded 100) and donates the recorded
+    Cycle-0 solve rate from eval_history.csv, provenance-checked against the
+    resumed weights (ZC-142). Only process boundaries (worker/watchdog) and the
+    trainer step are stubbed; the detection code in run() executes for real."""
+    # Fabricated inputs + skipped eval cycles: no certified puzzle set needed.
+    _stub_puzzle_load(monkeypatch)
     log_dir = tmp_path / "runs_zc204"
     ckpt_dir = tmp_path / "ckpts_zc204"
     log_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    eval_csv = log_dir / "eval_history.csv"
-
-    # Configure orchestrator with eval_openings=20 (expecting 40 games, NOT hardcoded 100)
     orch = Phase4Orchestrator(
         max_hours=0.01,
         num_concurrent_games=1,
@@ -248,46 +281,69 @@ def test_zc204_baseline_eval_detection_from_config(tmp_path):
         infer_device="cpu",
         allow_uncertified_data=True,
         allow_uncertified_eval=True,
+        skip_baseline_eval=True,
+        min_buffer_fill=4,
     )
+    # Arrange a resumed run whose weights hash matches the recorded baseline row
+    # (ZC-142: a baseline row is only reusable by the exact model that made it).
+    resume_src = tmp_path / "resume_src.pt"
+    resume_src.write_bytes(b"resumed-weights")
+    orch._resumed_from = str(resume_src)
+    row_sha = compute_file_sha256(str(resume_src))[:16]
 
-    # Write an eval_history.csv recording a 40-game baseline match
+    # Real eval_history.csv column layout (scripts/run_phase4_rl.py::_init_eval_csv):
+    # index 5 puzzle_solve_rate, 13 match_total_games, 17 invalid, 21 model_sha256, 24 partial.
     header = [
-        "timestamp", "elapsed_hours", "step", "model_version", "checkpoint",
-        "puzzle_solve_rate", "puzzles_solved", "puzzles_total",
-        "match_score", "wins", "draws", "losses", "draw_rate", "total_games"
+        "timestamp", "elapsed_hours", "step", "model_version", "checkpoint_file",
+        "puzzle_solve_rate", "puzzle_solved_count", "puzzle_total_count",
+        "match_score", "match_engine_wins", "match_engine_draws", "match_engine_losses",
+        "match_draw_rate", "match_total_games", "seed", "config_hash", "search_mode",
+        "invalid", "elo_diff", "elo_lo", "elo_hi", "model_sha256",
+        "stockfish_sha256_16", "commit", "partial",
     ]
     row = [
         1000.0, 0.05, 0, 0, "phase4_ckpt_v0_step0.pt",
         0.725, 725, 1000,
-        0.55, 10, 24, 6, 0.60, 40  # 40 games played
+        0.55, 10, 24, 6, 0.60, 40,  # 40 games == eval_openings(20) * 2
+        0, "cfg", "search", "0", 0.0, 0.0, 0.0, row_sha, "sf", "commit", "0",
     ]
-    with open(eval_csv, "w", newline="", encoding="utf-8") as f:
+    with open(orch.eval_csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(header)
         writer.writerow(row)
 
-    # Execute detection logic
-    configured_openings = 1 if orch.is_verify_mode else int(getattr(orch, "eval_openings", 50))
-    target_games = configured_openings * 2
-    assert target_games == 40
+    orch.buffer.add_positions(_create_dummy_positions(4, full_prob=1.0))
+    _orch_run_harness(orch, monkeypatch)
 
-    has_baseline_eval = False
-    latest_solve_rate = None
-    with open(orch.eval_csv_path, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        next(reader, None)
-        for r in reader:
-            if r and len(r) > 13 and int(r[13]) == target_games:
-                has_baseline_eval = True
-                latest_solve_rate = float(r[5])
+    def _stop_after_first_skip():
+        orch.stop_event.set()
+        return {
+            "step": 0,
+            "skipped_batch": True,
+            "skip_reason": "test-stop",
+            "consecutive_failures": 1,
+        }
 
-    assert has_baseline_eval is True
-    assert latest_solve_rate == 0.725
+    orch.trainer.train_step = MagicMock(side_effect=_stop_after_first_skip)
+
+    rc = orch.run()
+
+    assert rc == 0
+    assert orch._exit_reason == "ok"
+    # The production scan matched the 40-game row and donated its solve rate,
+    # so Cycle 0 was skipped entirely (never re-evaluated the baseline).
+    assert orch.puzzle_solve_history == [0.725]
+    # ZC-142 companion gate: the same row must NOT be donated to a fresh run.
+    assert orch._find_recorded_baseline(40, is_resuming=False) is None
 
 
-def test_zc204_baseline_eval_detection_from_match_summary_json(tmp_path):
-    """ZC-204: Baseline eval detection parses game count dynamically from match_summary.json when present."""
-    require_puzzle_csv()
+def test_zc204_baseline_eval_detection_from_match_summary_json(tmp_path, monkeypatch):
+    """ZC-204: the REAL run() prefers the game count recorded in
+    match_summary.json (24) over the eval_openings-derived count (50 -> 100)
+    when detecting the recorded Cycle-0 baseline. Only process boundaries
+    (worker/watchdog) and the trainer step are stubbed."""
+    # Fabricated inputs + skipped eval cycles: no certified puzzle set needed.
+    _stub_puzzle_load(monkeypatch)
     log_dir = tmp_path / "runs_zc204_json"
     ckpt_dir = tmp_path / "ckpts_zc204_json"
     matches_dir = log_dir / "matches"
@@ -305,58 +361,61 @@ def test_zc204_baseline_eval_detection_from_match_summary_json(tmp_path):
         log_dir=str(log_dir),
         checkpoint_dir=str(ckpt_dir),
         base_checkpoint="none",
-        eval_openings=50,  # Config default is 50, but JSON says 24
+        eval_openings=50,  # Config would say 100 games, but the JSON says 24
         device="cpu",
         train_device="cpu",
         infer_device="cpu",
         allow_uncertified_data=True,
         allow_uncertified_eval=True,
+        skip_baseline_eval=True,
+        min_buffer_fill=4,
     )
+    resume_src = tmp_path / "resume_src_json.pt"
+    resume_src.write_bytes(b"resumed-weights")
+    orch._resumed_from = str(resume_src)
+    row_sha = compute_file_sha256(str(resume_src))[:16]
 
-    eval_csv = log_dir / "eval_history.csv"
     header = [
-        "timestamp", "elapsed_hours", "step", "model_version", "checkpoint",
-        "puzzle_solve_rate", "puzzles_solved", "puzzles_total",
-        "match_score", "wins", "draws", "losses", "draw_rate", "total_games"
+        "timestamp", "elapsed_hours", "step", "model_version", "checkpoint_file",
+        "puzzle_solve_rate", "puzzle_solved_count", "puzzle_total_count",
+        "match_score", "match_engine_wins", "match_engine_draws", "match_engine_losses",
+        "match_draw_rate", "match_total_games", "seed", "config_hash", "search_mode",
+        "invalid", "elo_diff", "elo_lo", "elo_hi", "model_sha256",
+        "stockfish_sha256_16", "commit", "partial",
     ]
     row = [
         1000.0, 0.05, 0, 0, "phase4_ckpt_v0_step0.pt",
         0.800, 800, 1000,
-        0.50, 6, 12, 6, 0.50, 24  # 24 games played matching JSON
+        0.50, 6, 12, 6, 0.50, 24,  # 24 games, matching match_summary.json
+        0, "cfg", "search", "0", 0.0, 0.0, 0.0, row_sha, "sf", "commit", "0",
     ]
-    with open(eval_csv, "w", newline="", encoding="utf-8") as f:
+    with open(orch.eval_csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(header)
         writer.writerow(row)
 
-    # Verify that dynamic resolution picks up target_games = 24 from match_summary.json
-    target_games = None
-    match_summary_files = [
-        orch.log_dir / "matches" / "match_summary.json",
-        orch.log_dir / "matches" / "eval_step0_summary.json",
-        orch.log_dir / "match_summary.json",
-    ]
-    for ms_file in match_summary_files:
-        if ms_file.exists():
-            with open(ms_file, "r", encoding="utf-8") as f:
-                ms_data = json.load(f)
-                if isinstance(ms_data, dict):
-                    target_games = ms_data.get("total_games")
-                    if target_games is not None:
-                        target_games = int(target_games)
-                        break
+    orch.buffer.add_positions(_create_dummy_positions(4, full_prob=1.0))
+    _orch_run_harness(orch, monkeypatch)
 
-    assert target_games == 24
+    def _stop_after_first_skip():
+        orch.stop_event.set()
+        return {
+            "step": 0,
+            "skipped_batch": True,
+            "skip_reason": "test-stop",
+            "consecutive_failures": 1,
+        }
 
-    has_baseline_eval = False
-    with open(orch.eval_csv_path, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        next(reader, None)
-        for r in reader:
-            if r and len(r) > 13 and int(r[13]) == target_games:
-                has_baseline_eval = True
+    orch.trainer.train_step = MagicMock(side_effect=_stop_after_first_skip)
 
-    assert has_baseline_eval is True
+    rc = orch.run()
+
+    assert rc == 0
+    assert orch._exit_reason == "ok"
+    # The production JSON scan resolved target_games=24, matched the row and
+    # donated its solve rate (Cycle 0 skipped); the config-derived 100 would
+    # have missed this row entirely.
+    assert orch.puzzle_solve_history == [0.800]
 
 
 # ==============================================================================
