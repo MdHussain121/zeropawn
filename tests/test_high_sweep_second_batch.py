@@ -40,20 +40,53 @@ def test_zc031_wizard_resolution_honours_config_path(monkeypatch):
 
 
 def test_zc031_interactive_menu_forwards_config_to_wizard(monkeypatch):
-    """The menu must hand the captured --config path to the wizard."""
+    """The menu must hand the captured --config path to the wizard.
+
+    Drives the REAL forwarder (run_operation_selection_flow's wizard leg, which
+    reads the module global set by run_interactive_menu) — the old version only
+    set the global and never called the menu code (audit S23-F01).
+    """
     import python.cli.main as m
+    from python.cli.operations import OPERATIONS_CATALOG
 
     captured = {}
 
     def fake_wizard(op, initial_model=None, config_path=None):
+        captured["op"] = op
+        captured["initial_model"] = initial_model
         captured["config_path"] = config_path
         return None
 
     monkeypatch.setattr(m, "run_configuration_wizard", fake_wizard)
-    # monkeypatch restores the module global after the test, so other tests that
-    # build interactive argv are not polluted with a stray --config path.
+    # Set the menu-entry state exactly as run_interactive_menu(config_path=...)
+    # does; monkeypatch restores the module global after the test.
     monkeypatch.setattr(m, "_INTERACTIVE_CONFIG_PATH", "from-menu.json")
-    assert m._INTERACTIVE_CONFIG_PATH == "from-menu.json"
+
+    class _StubConsole:
+        """Console stand-in: renders nothing, answers one menu prompt with '2'."""
+
+        def clear(self):
+            pass
+
+        def print(self, *args, **kwargs):
+            pass
+
+        def input(self, *args, **kwargs):
+            return "2"  # choose the Wizard leg
+
+    monkeypatch.setattr(m, "console", _StubConsole())
+    monkeypatch.setattr(m, "wait_for_enter", lambda *a, **k: None)
+
+    op = next(iter(OPERATIONS_CATALOG.values()))
+    m.run_operation_selection_flow(op, active_model=None)
+
+    # The real forwarding behavior: the wizard received the menu's config path.
+    assert captured["config_path"] == "from-menu.json", (
+        "run_operation_selection_flow must forward _INTERACTIVE_CONFIG_PATH to the wizard"
+    )
+    assert captured["op"] is op
+    assert captured["initial_model"] is None
+
     # Sanity: the real wizard accepts the keyword the menu passes.
     import inspect
 
