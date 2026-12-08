@@ -1487,8 +1487,7 @@ class ReplayBuffer:
         # treats "unknown" conservatively rather than inventing an identity.
         self.buffer_generation = str(generation) if generation else None
         if "tactical_pool_size" in meta:
-            self.saved_tactical_pool_size = int(meta["tactical_pool_size"])
-            self.tactical_pool_size = self.saved_tactical_pool_size
+            self.tactical_pool_size = int(meta["tactical_pool_size"])
 
     # ── Schema / integrity helpers (audit SR-04, SR-07, SR-10) ─────────────
 
@@ -2054,8 +2053,10 @@ class ReplayBuffer:
             try:
                 free_vram, total_vram = torch.cuda.mem_get_info(dev)
                 safe_budget = max(0, free_vram - int(2.0 * 1024**3))
-                # ZC-278: Per-sample byte size includes planes (4864) + visits (18688) +
-                # outcomes (8) + full_search (1) + versions (4) + game_ids (8) + is_endgame (1) = 23,574 bytes
+                # ZC-278: Per-sample byte size comes from estimate_sample_bytes()
+                # (see that method for the live tensor layout; the previously
+                # hardcoded "23,574 bytes" figure predated the 30-plane encoding
+                # and the per-action int64 tensors).
                 sample_bytes = GpuResidentReplayCache.estimate_sample_bytes(
                     self.in_channels, self.height, self.width, self.num_actions
                 )
@@ -2273,10 +2274,11 @@ class ReplayBuffer:
                 logger.debug("mem_get_info check in human cache failed: %s", e)
 
         try:
-            # O(n) sampling without replacement (Floyd's algorithm). The legacy
-            # np.random.choice(replace=False) path permutes the whole dataset, so its
-            # cost grows with the dataset size (millions of entries) and it stalls the
-            # training thread that calls refresh_human_cache().
+            # Full-pool permutation + prefix slice (NOT Floyd's algorithm): cost
+            # is O(total), but the chosen prefix stays stable when transient
+            # free-VRAM clamping shrinks `n` (ZC-120). The legacy
+            # np.random.choice(replace=False) path had the same O(total) cost and
+            # also stalled the training thread that calls refresh_human_cache().
             if n >= total:
                 indices = np.arange(total)
             else:
@@ -2833,10 +2835,10 @@ class ReplayBuffer:
             self.extras[:, EXTRAS_COLUMNS.index("plies_left")] = NO_PLIES_LEFT
             return
         self.masks, masks_created = self._open_sidecar(
-            self.masks_path, np.uint8, (self.capacity, mask_bytes), create_new
+            self.masks_path, np.uint8, (self.capacity, mask_bytes)
         )
         self.extras, extras_created = self._open_sidecar(
-            self.extras_path, np.float32, (self.capacity, N_EXTRAS), create_new
+            self.extras_path, np.float32, (self.capacity, N_EXTRAS)
         )
         # Unknown plies-left is a sentinel, not a plausible target. Only a
         # freshly created shard is seeded: seeding on load would wipe every
@@ -2847,7 +2849,7 @@ class ReplayBuffer:
         self.extras.flush()
 
     @staticmethod
-    def _open_sidecar(path, dtype, shape, recreate: bool):
+    def _open_sidecar(path, dtype, shape):
         """Open a sidecar, reusing a same-size file instead of truncating it.
 
         Windows refuses to truncate or rename a file that is still mapped, and a
@@ -3347,7 +3349,7 @@ class ReplayBuffer:
                 else:
                     raise ValueError("Cannot sample self-play batch: replay buffer is empty.")
             elif self.selfplay_sampling_policy == "cache_uniform":
-                cache_rows, ring_rows, coverage = self._selfplay_source_split(num_selfplay)
+                cache_rows, ring_rows, _coverage = self._selfplay_source_split(num_selfplay)
 
                 if cache_rows > 0 and self.gpu_cache is not None and self.gpu_cache.device == dev:
                     sp_batch = self.gpu_cache.sample_batch(cache_rows)

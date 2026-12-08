@@ -349,13 +349,12 @@ class MetricsTracker:
 
         with self._lock:
             self.total_invalid_games += count
-            if self.writer is not None:
-                try:
-                    self.writer.add_scalar(
-                        "selfplay/games_invalid", self.total_invalid_games, self.total_games
-                    )
-                except Exception:
-                    pass
+            try:
+                self.writer.add_scalar(
+                    "selfplay/games_invalid", self.total_invalid_games, self.total_games
+                )
+            except Exception:
+                pass
             if reason_str:
                 logger.warning(
                     "Recorded %d invalid game(s): %s (total invalid: %d)",
@@ -378,13 +377,12 @@ class MetricsTracker:
 
         with self._lock:
             self.total_aborted_games += count
-            if self.writer is not None:
-                try:
-                    self.writer.add_scalar(
-                        "selfplay/games_aborted", self.total_aborted_games, self.total_games
-                    )
-                except Exception:
-                    pass
+            try:
+                self.writer.add_scalar(
+                    "selfplay/games_aborted", self.total_aborted_games, self.total_games
+                )
+            except Exception:
+                pass
             if reason_str:
                 logger.info(
                     "Recorded %d aborted game(s): %s (total aborted: %d)",
