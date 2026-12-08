@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -92,30 +93,133 @@ def test_zc203_prune_checkpoints_protects_registered_and_protected(tmp_path):
 # ── ZC-206: Window loss averages weighted by microbatch size ─────────────────
 
 
-def test_zc206_window_losses_weighted_by_microbatch_size():
-    """Verify window loss aggregation weights microbatch losses by microbatch sample counts."""
-    # Suppose window has 2 microbatches:
-    # Microbatch 0: size 10, wdl_loss 1.0, pol_loss 2.0
-    # Microbatch 1: size 90, wdl_loss 0.0, pol_loss 0.5
-    # Unweighted average would be wdl = 0.5, pol = 1.25
-    # Weighted average should be:
-    # wdl = (1.0 * 10 + 0.0 * 90) / 100 = 0.10
-    # pol = (2.0 * 10 + 0.5 * 90) / 100 = 0.65
+def test_zc206_window_losses_weighted_by_microbatch_size(tmp_path, monkeypatch):
+    """ZC-206: the REAL train_supervised window aggregation weights microbatch
+    losses by microbatch sample count. A window of one 90-sample and one
+    10-sample microbatch whose losses are keyed to each size must report the
+    size-weighted averages (wdl 0.90 / policy 0.10) in the durable telemetry —
+    the unweighted mean (0.5 / 0.5) must be distinguishable from this.
 
-    window_losses = [
-        (3.0, 2.0, 1.0, 40.0, 70.0, 1.5, 10),
-        (0.5, 0.5, 0.0, 80.0, 95.0, 0.8, 90),
+    Only the two true boundaries are controlled: the data pipeline (a loader
+    yielding two uneven microbatches) and the low-level SGD step (loss values).
+    The window loop, the mb_size bookkeeping and the weighted aggregation in
+    python/train/train_supervised.py run for real."""
+    import python.train.train_supervised as ts_module
+    from python.constants import NUM_ACTIONS, PLANES_SHAPE
+
+    def _write_split(split_dir: Path, n: int, seed: int) -> Path:
+        """Tiny valid games_wdl binary split (same layout as the SA5-03 tests)."""
+        split_dir.mkdir(parents=True, exist_ok=True)
+        rng = np.random.default_rng(seed)
+        planes = rng.random((n, *PLANES_SHAPE), dtype=np.float32)
+        planes.tofile(split_dir / "planes.bin")
+        np.arange(n, dtype=np.int16).tofile(split_dir / "moves.bin")
+        outcomes = np.array([i % 3 for i in range(n)], dtype=np.uint8)
+        values = np.zeros((n, 3), dtype=np.float32)
+        values[np.arange(n), outcomes] = 1.0
+        outcomes.tofile(split_dir / "outcomes.bin")
+        values.tofile(split_dir / "value_targets.bin")
+        np.full(n, 20, dtype=np.int16).tofile(split_dir / "plies.bin")
+        np.arange(n, dtype=np.uint64).tofile(split_dir / "game_ids.bin")
+        (split_dir / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "num_samples": n,
+                    "split": split_dir.name,
+                    "planes_shape": list(PLANES_SHAPE),
+                    "role": "games_wdl",
+                    "kind": "games",
+                    "label_semantics": {"role": "games_wdl", "wdl_supervised": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return split_dir
+
+    train_dir = _write_split(tmp_path / "data" / "train", 100, seed=7)
+    val_dir = _write_split(tmp_path / "data" / "val", 8, seed=8)
+
+    def _batch(n: int, seed: int) -> dict[str, torch.Tensor]:
+        g = torch.Generator().manual_seed(seed)
+        return {
+            "planes": torch.rand(n, *PLANES_SHAPE, generator=g),
+            "move": torch.randint(0, NUM_ACTIONS, (n,), generator=g),
+            "value_target": torch.zeros(n, 3),
+            "ply": torch.full((n,), 20, dtype=torch.long),
+        }
+
+    # Window = 2 loader microbatches: 90 samples then 10 (uneven on purpose).
+    train_batches = [_batch(90, seed=11), _batch(10, seed=12)]
+    val_batches = [_batch(8, seed=13)]
+
+    class _FixedBatchesLoader:
+        """Boundary stand-in for torch DataLoader with preset batch sizes."""
+
+        def __init__(self, batches, **kwargs):
+            self._batches = batches
+
+        def __len__(self):
+            return len(self._batches)
+
+        def __iter__(self):
+            return iter(self._batches)
+
+    loader_calls: list[list[int]] = []
+
+    def _fake_dataloader(dataset, **kwargs):
+        # Construction order inside train_supervised: train first, then val.
+        loader_calls.append([b["planes"].shape[0] for b in dataset])
+        batches = train_batches if len(loader_calls) == 1 else val_batches
+        return _FixedBatchesLoader(batches)
+
+    monkeypatch.setattr(ts_module, "DataLoader", _fake_dataloader)
+
+    seen_sizes: list[int] = []
+
+    def _fake_train_step(*, model, batch, optimizer, device, **kwargs):
+        mb = int(batch["planes"].shape[0])
+        seen_sizes.append(mb)
+        # Losses keyed to the microbatch size so weighting is observable.
+        pol = 1.0 if mb == 10 else 0.0
+        wdl = 0.0 if mb == 10 else 1.0
+        return 0.0, pol, wdl, 0.0, 0.0, 0.0, False, None
+
+    monkeypatch.setattr(ts_module, "train_step", _fake_train_step)
+
+    ts_module.train_supervised(
+        train_dir=train_dir,
+        val_dir=val_dir,
+        batch_size=100,
+        gradient_accumulation_steps=2,  # micro_bs=50, window=2 loader batches
+        base_lr=1e-4,
+        warmup_steps=0,
+        epochs=1,
+        max_steps=1,
+        checkpoint_dir=tmp_path / "ckpt",
+        log_dir=tmp_path / "runs",
+        num_workers=0,
+        gpu_resident=False,
+        num_blocks=1,
+        num_filters=8,
+        allow_uncertified_data=True,
+        verify_identity="none",
+    )
+
+    assert seen_sizes == [90, 10], "window must contain the 90- and 10-sample microbatches"
+    telemetry_path = tmp_path / "ckpt" / "telemetry.jsonl"
+    rows = [
+        json.loads(line)
+        for line in telemetry_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
-    sum_samples = sum(x[6] for x in window_losses)
-    assert sum_samples == 100
-
-    avg_pol = sum(x[1] * x[6] for x in window_losses) / sum_samples
-    avg_wdl = sum(x[2] * x[6] for x in window_losses) / sum_samples
-    avg_top1 = sum(x[3] * x[6] for x in window_losses) / sum_samples
-
-    assert pytest.approx(avg_wdl, rel=1e-5) == 0.10
-    assert pytest.approx(avg_pol, rel=1e-5) == 0.65
-    assert pytest.approx(avg_top1, rel=1e-5) == 76.0
+    step_rows = [r for r in rows if r.get("event") == "train_step"]
+    assert len(step_rows) == 1
+    row = step_rows[0]
+    assert row["window_size"] == 2
+    # Size-weighted: pol=(1.0*10+0.0*90)/100=0.10, wdl=(0.0*10+1.0*90)/100=0.90.
+    # Unweighted averaging would report 0.5/0.5 — approx() rejects that.
+    assert row["policy_loss"] == pytest.approx(0.10, abs=1e-6)
+    assert row["wdl_loss"] == pytest.approx(0.90, abs=1e-6)
 
 
 # ── ZC-207: Accumulation remainder gradient scaling and drop tail ───────────
