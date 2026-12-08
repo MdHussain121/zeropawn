@@ -19,6 +19,7 @@ import chess
 import numpy as np
 import pytest
 
+from python.data.build_dataset import hash_game_id
 from python.data.build_opening_dataset import build_opening_dataset
 from python.data.opening_book import OpeningBook
 from python.data.opening_corpus import OpeningCorpus
@@ -191,5 +192,27 @@ def test_zc074_build_opening_dataset_partitions_by_eco(tmp_path: Path):
         corpus.add_position_move(b3, chess.Move.from_uci("g1f3"), game_id=f"b_{i}", source="t")
 
     out_dir = tmp_path / "dataset_eco_partition"
-    summary = build_opening_dataset(corpus, output_dir=out_dir, val_ratio=0.5, seed=42)
+    # seed=0 puts the two ECO groups on opposite sides of the val threshold
+    # (C60 hash bucket 80 -> train, B20 bucket 7 -> val at val_ratio=0.5),
+    # so the line-level partitioning property is actually observable.
+    summary = build_opening_dataset(corpus, output_dir=out_dir, val_ratio=0.5, seed=0)
     assert summary["total_samples"] == 3
+
+    # The ZC-074 property itself: the two C60 positions share ONE split and the
+    # B20 position lands in the OTHER split — no opening line leaks across
+    # splits (the old test asserted only total_samples, audit S23-F02).
+    gid_c60 = hash_game_id("opening_C60")
+    gid_b20 = hash_game_id("opening_B20")
+    assert gid_c60 != gid_b20
+
+    train_ids = np.fromfile(out_dir / "train" / "game_ids.bin", dtype=np.uint64)
+    val_ids = np.fromfile(out_dir / "val" / "game_ids.bin", dtype=np.uint64)
+    assert summary["train_samples"] == 2 and summary["val_samples"] == 1
+    assert train_ids.tolist() == [gid_c60, gid_c60], (
+        f"both C60 positions must stay together in train, got {train_ids.tolist()}"
+    )
+    assert val_ids.tolist() == [gid_b20], (
+        f"B20 must land in val, got {val_ids.tolist()}"
+    )
+    # No game id appears in both splits.
+    assert not (set(train_ids.tolist()) & set(val_ids.tolist())), "cross-split leakage!"
