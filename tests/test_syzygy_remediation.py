@@ -630,10 +630,52 @@ class TestSY09ThroughSY12ArchitecturalBoundaries:
         assert meta["raw_wdl"] == 0
 
     def test_sy11_sy12_no_mcts_search_or_cpp_eval_coupling(self):
-        # Verify that TablebaseAdjudicator is decoupled from MCTS search and evaluation functions
-        # Inspect model and worker imports to confirm Syzygy is solely used between plies
-        import python.model
+        """SY-11/SY-12: Syzygy stays strictly between plies.
 
-        assert not hasattr(python.model, "chess_tablebase"), (
-            "Neural network models must have zero tablebase coupling"
+        Real boundary checks (the old `not hasattr(python.model, "chess_tablebase")`
+        assertion was trivially true — audit S21-F03):
+        1. No module in python/model/, python/eval/, or python/uci/ references
+           Syzygy/tablebase code at all (import-graph scan).
+        2. The sole production importer of TablebaseAdjudicator is the self-play
+           worker (game-level between-plies adjudication); tb_adjudicate itself
+           is the only other file mentioning it.
+        3. The native MCTS binding surface (zeropawn_cpp: MCTS, MCTSConfig) exposes
+           no tablebase/syzygy symbols.
+        SY-11's caching/resource-bounds mechanics (singleton get_instance reuse,
+        path-change release, explicit close) are pinned by the SY-05 tests above.
+        """
+        repo_root = Path(__file__).resolve().parent.parent
+        forbidden = ("syzygy", "tablebase")
+
+        # 1. Model / eval / UCI packages: zero tablebase references.
+        boundary_pkgs = [repo_root / "python" / name for name in ("model", "eval", "uci")]
+        offenders = []
+        for pkg in boundary_pkgs:
+            for py in sorted(pkg.glob("*.py")):
+                text = py.read_text(encoding="utf-8").lower()
+                hit = next((tok for tok in forbidden if tok in text), None)
+                if hit is not None:
+                    offenders.append(f"{py.relative_to(repo_root)} references {hit!r}")
+        assert not offenders, "tablebase coupling outside self-play: " + "; ".join(offenders)
+
+        # 2. TablebaseAdjudicator is imported only for game-level adjudication
+        #    (self-play worker) and data-prep filtering (syzygy_dataset); the
+        #    definition lives in tb_adjudicate.py itself.
+        assert (repo_root / "python" / "selfplay" / "tb_adjudicate.py").is_file()
+        importers = set()
+        for py in sorted((repo_root / "python").rglob("*.py")):
+            for line in py.read_text(encoding="utf-8").splitlines():
+                if line.startswith(("import", "from")) and "tb_adjudicate" in line:
+                    importers.add(py.relative_to(repo_root).as_posix())
+                    break
+        assert importers == {
+            "python/selfplay/worker.py",
+            "python/data/syzygy_dataset.py",
+        }, f"unexpected tb_adjudicate import sites: {sorted(importers)}"
+
+        # 3. Native MCTS binding surface is tablebase-free.
+        zeropawn_cpp = pytest.importorskip("zeropawn_cpp")
+        native = dir(zeropawn_cpp.MCTS) + dir(zeropawn_cpp.MCTSConfig)
+        assert not any(tok in name.lower() for name in native for tok in forbidden), (
+            "native MCTS surface exposes tablebase/syzygy symbols"
         )
