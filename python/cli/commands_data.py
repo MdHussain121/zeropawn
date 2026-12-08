@@ -870,7 +870,7 @@ def run_fetch_elite(args: argparse.Namespace) -> int:
         script_rel_path="scripts/fetch_elite.py",
         args=cmd_args,
         op_name="data fetch-elite",
-        description="Stream master games (Elo 2400+) from Lichess",
+        description="Stream master games (Elo 2500+) from Lichess",
         parameters=vars(args),
     )
 
@@ -1684,7 +1684,7 @@ def run_data_relabel(args: argparse.Namespace) -> int:
             policy_temperature=float(args.policy_temperature),
             # Forward the accepted engine hash budget; it used to be printed in
             # the summary while the engine kept its default (ZC-106).
-            hash_mb=int(getattr(args, "hash_mb", 64)),
+            hash_mb=int(args.hash_mb),
             blend_weight=blend_weight,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:

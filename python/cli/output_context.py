@@ -66,17 +66,12 @@ class OutputContext:
         else:
             self.mode = mode
 
-        def _raise_broken_pipe() -> None:
-            raise BrokenPipeError("Broken pipe")
-
         if console is None:
             self.console = Console(highlight=False)
-            self.console.on_broken_pipe = _raise_broken_pipe
         else:
             self.console = console
         if err_console is None:
             self.err_console = Console(stderr=True, highlight=False)
-            self.err_console.on_broken_pipe = _raise_broken_pipe
         else:
             self.err_console = err_console
         self._lock = threading.Lock()

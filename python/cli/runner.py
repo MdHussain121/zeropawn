@@ -33,11 +33,7 @@ def _stream_reader(
     """Read a subprocess pipe line-by-line concurrently and route through the output context."""
     try:
         for raw_line in iter(stream.readline, ""):
-            if not raw_line and stop_event.is_set():
-                break
             line = raw_line.rstrip("\r\n")
-            if not line and not raw_line:
-                break
 
             recent_buffer.append((is_stderr, line))
             if log_fp and log_lock:

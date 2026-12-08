@@ -100,8 +100,7 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "-v",
         "--verbose",
         action="store_true",
-        default=True,
-        help="Run pytest in verbose mode showing each test item (default: True)",
+        help="Run pytest in verbose mode showing each test item",
     )
     parser.add_argument(
         "-q",
@@ -113,8 +112,7 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "--show-output",
         "--nocapture",
         action="store_true",
-        default=True,
-        help="Show live print/log output from test operations (-s) (default: True)",
+        help="Show live print/log output from test operations (-s)",
     )
     parser.add_argument(
         "--capture",
@@ -222,11 +220,11 @@ def run_tests(args: argparse.Namespace) -> int:
         cmd.append("--collect-only")
 
     # Show verbose item progress unless explicitly silenced
-    if not getattr(args, "quiet", False) and getattr(args, "verbose", True):
+    if not getattr(args, "quiet", False) and getattr(args, "verbose", False):
         cmd.append("-v")
 
     # Show live operational stdout (-s) unless explicitly captured
-    if not getattr(args, "capture", False) and getattr(args, "show_output", True):
+    if not getattr(args, "capture", False) and getattr(args, "show_output", False):
         cmd.append("-s")
 
     if args.failfast:
