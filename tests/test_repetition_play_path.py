@@ -37,19 +37,19 @@ def _play(game: zeropawn_cpp.ChessGame, uci_moves: list[str]) -> None:
         game.make_move_uci(uci)
 
 
-def _plane18(planes: np.ndarray) -> float:
+def _repetition_plane(planes: np.ndarray) -> float:
     # The flag is broadcast across the whole 8x8 plane (encoder.cpp fills all
     # 64 cells with 1.0); read it back as a 0/1 scalar via max().
     return float(planes[REPETITION_PLANE].max())
 
 
-def test_plane18_zero_on_first_occurrence():
+def test_repetition_plane_zero_on_first_occurrence():
     game = zeropawn_cpp.ChessGame()
     planes = zeropawn_cpp.encode_state(game)
-    assert _plane18(planes) == 0.0
+    assert _repetition_plane(planes) == 0.0
 
 
-def test_plane18_set_on_second_occurrence():
+def test_repetition_plane_set_on_second_occurrence():
     # Nf3 Nf6 Ng1 Ng8 returns the game to the initial position (seen once
     # before) with the same side to move: the 2-fold repetition flag must set.
     game = zeropawn_cpp.ChessGame()
@@ -57,12 +57,12 @@ def test_plane18_set_on_second_occurrence():
     # Knight round-trip returns the game to the initial position.
     assert game.get_fen().split()[0] == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
     planes = zeropawn_cpp.encode_state(game)
-    assert _plane18(planes) == 1.0
+    assert _repetition_plane(planes) == 1.0
 
     # A fresh FEN-rebuilt game at the same position has NO history: the
     # uncertainty is real and must stay visible, not be fabricated away.
     rebuilt = zeropawn_cpp.ChessGame(game.get_fen())
-    assert _plane18(zeropawn_cpp.encode_state(rebuilt)) == 0.0
+    assert _repetition_plane(zeropawn_cpp.encode_state(rebuilt)) == 0.0
 
 
 def test_repetition_mid_game_not_only_startpos():
@@ -75,9 +75,9 @@ def test_repetition_mid_game_not_only_startpos():
     _play(game, seq[4:])
     planes_after = zeropawn_cpp.encode_state(game)
     # Position after 6 plies == position after 2 plies (seen once before).
-    assert _plane18(planes_after) == 1.0
+    assert _repetition_plane(planes_after) == 1.0
     # The pre-repeat position itself was unique so far.
-    assert _plane18(planes_before) == 0.0
+    assert _repetition_plane(planes_before) == 0.0
 
 
 def test_uci_position_moves_path_preserves_repetition():
@@ -88,7 +88,7 @@ def test_uci_position_moves_path_preserves_repetition():
         engine.handle_line("ucinewgame")
         engine.handle_line("position startpos moves g1f3 g8f6 f3g1 f6g8")
         planes = zeropawn_cpp.encode_state(engine.game)
-        assert _plane18(planes) == 1.0
+        assert _repetition_plane(planes) == 1.0
     finally:
         pass
 
@@ -111,14 +111,14 @@ def test_threefold_repetition_adjudicated_in_cpp_game():
 
 
 def test_repetition_flag_agrees_with_is_repetition_across_paths():
-    """Encoder plane 18 and ChessGame.is_repetition(1) must agree at every ply
+    """Encoder plane 30 and ChessGame.is_repetition(1) must agree at every ply
     of a knight-shuffle game (single shared C++ implementation)."""
     game = zeropawn_cpp.ChessGame()
     for uci in ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6"]:
         _play(game, [uci])
         planes = zeropawn_cpp.encode_state(game)
         expected = 1.0 if game.is_repetition(1) else 0.0
-        assert _plane18(planes) == expected, f"plane 18 mismatch after {uci}"
+        assert _repetition_plane(planes) == expected, f"plane 30 mismatch after {uci}"
 
 
 def test_nn_cache_does_not_share_draw_different_transpositions():

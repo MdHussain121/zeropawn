@@ -270,7 +270,7 @@ def test_f06_nn_cache_respects_configured_cap():
                 break
     assert mcts.cache_size() <= 5
 
-    # Default cap unchanged (100,000).
+    # Default is the sentinel 0 (= use the C++ NN_CACHE_CAP default, currently 100,000).
     cfg_default = zeropawn_cpp.MCTSConfig()
     assert cfg_default.nn_cache_cap == 0  # 0 = use NN_CACHE_CAP
 

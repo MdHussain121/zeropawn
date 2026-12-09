@@ -4,6 +4,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from python.cli.common import REPO_ROOT
 
 
@@ -34,9 +36,7 @@ def test_uci_subprocess_protocol_isolation():
         "quit\n",
     ]
 
-    stdout_lines = []
-    stderr_lines = []
-
+    stdout_data, stderr_data = "", ""
     try:
         # Send commands
         for c in commands:
@@ -45,9 +45,14 @@ def test_uci_subprocess_protocol_isolation():
             time.sleep(0.05)
 
         stdout_data, stderr_data = proc.communicate(timeout=30.0)
+    except (subprocess.TimeoutExpired, BrokenPipeError) as exc:
+        proc.kill()
+        stdout_data, stderr_data = proc.communicate()
+        pytest.fail(f"UCI subprocess failed ({exc}); stderr: {stderr_data}")
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.wait()
 
     assert proc.returncode == 0, f"Process exited with {proc.returncode}, stderr: {stderr_data}"
 

@@ -281,12 +281,12 @@ def test_evaluator_tuple_arity_is_enforced():
     def ev_not_a_tuple(planes):
         return "nope"
 
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match=r"batch_evaluator must return"):
         _run(ev_not_a_tuple)
 
     def ev_one_element(planes):
         n = planes.shape[0]
         return (_uniform(n),)
 
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match=r"batch_evaluator must return"):
         _run(ev_one_element)

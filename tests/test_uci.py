@@ -328,7 +328,7 @@ def test_book_move_announced_and_no_search(tmp_path):
 
 
 def test_model_less_engine_reports_honest_depth(tmp_path):
-    """S5-09.4: a searched (non-book) go reports depth 1, not a fake depth 10."""
+    """S5-09.4: a searched (non-book) go reports the real tree depth (>= 1), never the fabricated constant 10."""
     book_path = _write_one_position_book(tmp_path)
     engine = UCIEngine(checkpoint_path="", book_path=book_path, use_book=False)
 

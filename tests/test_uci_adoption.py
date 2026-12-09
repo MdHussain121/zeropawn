@@ -92,7 +92,7 @@ def test_go_depth_caps_the_reported_tree_depth(engine):
 
 def test_go_mate_is_announced_not_ignored(engine):
     _root, _depth, notes = engine._go_search_limits({"mate": "2"})
-    assert any("mate" in note for note in notes)
+    assert any(note.startswith("mate: unsupported by MCTS") for note in notes)
 
 
 def test_bestmove_carries_a_ponder_move(engine):

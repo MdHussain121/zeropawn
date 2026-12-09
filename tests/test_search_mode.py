@@ -31,16 +31,19 @@ def test_defaults_are_serial():
 
 def test_batched_search_mode():
     require_serial_search("serial", "test")
-    require_serial_search("batched", "test")
-    # If search_batched is absent, require_serial_search raises RuntimeError
+    # If search_batched is absent, require_serial_search raises RuntimeError.
     orig = getattr(zeropawn_cpp.MCTS, "search_batched", None)
+    if orig is None:
+        with pytest.raises(RuntimeError):
+            require_serial_search("batched", "test")
+        return
+    require_serial_search("batched", "test")
     try:
         delattr(zeropawn_cpp.MCTS, "search_batched")
         with pytest.raises(RuntimeError):
             require_serial_search("batched", "test")
     finally:
-        if orig is not None:
-            setattr(zeropawn_cpp.MCTS, "search_batched", orig)
+        setattr(zeropawn_cpp.MCTS, "search_batched", orig)
 
 
 def _twenty_positions() -> list[str]:
