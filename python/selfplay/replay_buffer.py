@@ -378,8 +378,8 @@ class GpuResidentReplayCache:
         self._write_head = 0
         self.size = 0
         self.total_added = 0
-        # Writers (add_positions) and samplers race on the ring state and the
-        # four tensors; both sides take this lock (short critical sections).
+        # Writers (add_positions) and samplers race on the ring state and all
+        # cache tensors; both sides take this lock (short critical sections).
         self._lock = threading.Lock()
 
         # Preallocate GPU resident tensors
@@ -484,6 +484,8 @@ class GpuResidentReplayCache:
                     self.device, non_blocking=True
                 )
             )
+            # Ring stores uint64 game_ids; PyTorch has no uint64 dtype so GPU
+            # provenance assumes game_id < 2**63 (sentinel NO_GAME_ID == 0).
             gid_t = (
                 torch.from_numpy(np.ascontiguousarray(game_ids, dtype=np.int64)).to(
                     self.device, non_blocking=True
@@ -708,20 +710,12 @@ class TacticalPositionPool:
         return len(self.moves)
 
 
-def load_tactical_positions_from_csv(
+def _load_tactical_positions_from_csv_with_offset(
     csv_path: Union[str, Path],
     max_positions: Optional[int] = None,
     offset: int = 0,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load and encode tactical positions from a CSV file.
-
-    Validates legality of opponent setup moves and solution moves; skips
-    positions with illegal moves and logs the count.
-
-    When ``offset > 0``, skips the first ``offset`` data rows before reading
-    and wraps around to the beginning of the file if needed to collect up to
-    ``max_positions`` rows.
-    """
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Load tactical positions from CSV and return ``(planes, moves, outcomes, next_row_offset)``."""
     path = Path(csv_path)
     if not path.is_file():
         logger.warning("Tactical CSV not found at %s", path)
@@ -729,6 +723,7 @@ def load_tactical_positions_from_csv(
             np.zeros((0, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32),
             np.zeros((0,), dtype=np.int64),
             np.zeros((0,), dtype=np.int64),
+            0,
         )
 
     planes_list: List[np.ndarray] = []
@@ -737,7 +732,7 @@ def load_tactical_positions_from_csv(
     illegal_count = 0
     offset = max(0, int(offset))
 
-    def _process_rows(row_iter: Any, row_limit: Optional[int] = None) -> None:
+    def _process_rows(row_iter: Any, row_limit: Optional[int] = None) -> int:
         nonlocal illegal_count
         seen = 0
         for row in row_iter:
@@ -799,6 +794,7 @@ def load_tactical_positions_from_csv(
 
             if max_positions is not None and len(moves_list) >= max_positions:
                 break
+        return seen
 
     with open(path, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -809,6 +805,7 @@ def load_tactical_positions_from_csv(
                 np.zeros((0, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32),
                 np.zeros((0,), dtype=np.int64),
                 np.zeros((0,), dtype=np.int64),
+                0,
             )
 
         fen_idx = 1
@@ -825,13 +822,24 @@ def load_tactical_positions_from_csv(
                 if next(reader, None) is None:
                     break
 
-        _process_rows(reader)
+        pass1_seen = _process_rows(reader)
 
+    pass2_ran = False
+    pass2_seen = 0
     if offset > 0 and (max_positions is None or len(moves_list) < max_positions):
+        pass2_ran = True
         with open(path, "r", encoding="utf-8") as f:
             reader = csv.reader(f)
             next(reader, None)  # skip header
-            _process_rows(reader, row_limit=offset)
+            pass2_seen = _process_rows(reader, row_limit=offset)
+
+    if pass2_ran:
+        if max_positions is not None and len(moves_list) < max_positions:
+            next_offset = 0
+        else:
+            next_offset = pass2_seen
+    else:
+        next_offset = offset + pass1_seen
 
     if illegal_count > 0:
         logger.warning(
@@ -845,13 +853,35 @@ def load_tactical_positions_from_csv(
             np.zeros((0, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32),
             np.zeros((0,), dtype=np.int64),
             np.zeros((0,), dtype=np.int64),
+            0,
         )
 
     return (
         np.ascontiguousarray(np.stack(planes_list, axis=0), dtype=np.float32),
         np.ascontiguousarray(moves_list, dtype=np.int64),
         np.ascontiguousarray(outcomes_list, dtype=np.int64),
+        next_offset,
     )
+
+
+def load_tactical_positions_from_csv(
+    csv_path: Union[str, Path],
+    max_positions: Optional[int] = None,
+    offset: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load and encode tactical positions from a CSV file.
+
+    Validates legality of opponent setup moves and solution moves; skips
+    positions with illegal moves and logs the count.
+
+    When ``offset > 0``, skips the first ``offset`` data rows before reading
+    and wraps around to the beginning of the file if needed to collect up to
+    ``max_positions`` rows.
+    """
+    planes, moves, outcomes, _ = _load_tactical_positions_from_csv_with_offset(
+        csv_path, max_positions=max_positions, offset=offset
+    )
+    return planes, moves, outcomes
 
 
 class ReplayBuffer:
@@ -1269,7 +1299,7 @@ class ReplayBuffer:
             return np.uint64
         raise ValueError(f"Unknown key {key}")
 
-    def _save_meta(self, force: bool = True) -> None:
+    def _save_meta(self, force: bool = True) -> bool:
         """Save ring buffer state atomically (fsync + tmp + os.replace).
 
         Takes the buffer lock: concurrent writers (add_position(s) from game
@@ -1278,9 +1308,9 @@ class ReplayBuffer:
         the lock when calling here (all call sites are outside it).
         """
         with self._lock:
-            self._save_meta_locked(force=force)
+            return self._save_meta_locked(force=force)
 
-    def _save_meta_locked(self, force: bool = True) -> None:
+    def _save_meta_locked(self, force: bool = True) -> bool:
         """_save_meta body; caller must hold self._lock."""
         if not force:
             now = time.monotonic()
@@ -1289,7 +1319,7 @@ class ReplayBuffer:
                 self._games_since_meta < self._meta_throttle_games
                 and (now - self._last_meta_save) < self._meta_throttle_secs
             ):
-                return
+                return True
             self._games_since_meta = 0
             self._last_meta_save = now
         else:
@@ -1340,6 +1370,7 @@ class ReplayBuffer:
                     logger.debug("fsync meta tmp failed", exc_info=True)
             try:
                 os.replace(str(tmp_path), str(meta_path))
+                return True
             except OSError:
                 # ZC-019: never fall back to an in-place write -- a partial
                 # overwrite of meta.json is exactly the corruption this path
@@ -1349,6 +1380,7 @@ class ReplayBuffer:
                     "(the .tmp file holds the new metadata)",
                     exc_info=True,
                 )
+                return False
 
     def _load_meta(self) -> None:
         """Load ring buffer state with strict validation (raises, never silent reset)."""
@@ -1795,30 +1827,38 @@ class ReplayBuffer:
             f"inconsistent with live (size={live[0]}, write_head={live[1]}, total_added={live[2]})",
         )
 
-    def compute_shard_checksums(self, chunk_bytes: int = 8 * 1024 * 1024) -> Dict[str, str]:
+    def compute_shard_checksums(
+        self,
+        chunk_bytes: int = 8 * 1024 * 1024,
+        include_sidecars: bool = False,
+    ) -> Dict[str, str]:
         """Stream-compute SHA-256 for each shard file.
 
         O(buffer bytes): ~11.5 GB of reads at capacity 500k. This is a
         deliberate, explicit operation (data-freeze verification, forensic
         checks) — it is never run on the hot path and never on load.
         """
-        if not self.in_memory:
-            for name in (
-                "planes",
-                "visits",
-                "outcomes",
-                "full_search",
-                "versions",
-                "game_ids",
-                "masks",
-                "extras",
-            ):
-                arr = getattr(self, name, None)
-                if isinstance(arr, np.memmap):
-                    try:
-                        arr.flush()
-                    except (ValueError, OSError):
-                        logger.debug("checksum pre-flush failed for %s", name, exc_info=True)
+        if self.in_memory:
+            raise RuntimeError(
+                "compute_shard_checksums() is not supported on in_memory=True buffers "
+                "(no live on-disk shards to hash)"
+            )
+        for name in (
+            "planes",
+            "visits",
+            "outcomes",
+            "full_search",
+            "versions",
+            "game_ids",
+            "masks",
+            "extras",
+        ):
+            arr = getattr(self, name, None)
+            if isinstance(arr, np.memmap):
+                try:
+                    arr.flush()
+                except (ValueError, OSError):
+                    logger.debug("checksum pre-flush failed for %s", name, exc_info=True)
         from python.common.hashio import sha256_file
 
         sums: Dict[str, str] = {}
@@ -1827,13 +1867,23 @@ class ReplayBuffer:
             if not path.exists():
                 continue
             sums[key] = sha256_file(path, chunk_size=chunk_bytes)
+        if include_sidecars:
+            for key, path in (
+                ("masks", getattr(self, "masks_path", None)),
+                ("extras", getattr(self, "extras_path", None)),
+            ):
+                if path is not None and path.exists():
+                    sums[key] = sha256_file(path, chunk_size=chunk_bytes)
         return sums
 
     def write_shard_checksums(self) -> Dict[str, str]:
         """Compute and persist shard checksums into meta (atomic)."""
         sums = self.compute_shard_checksums()
         self._shard_checksums = sums
-        self._save_meta(force=True)
+        if not self._save_meta(force=True):
+            raise BufferIntegrityError(
+                "Failed to persist shard checksums to meta.json (os.replace failed)"
+            )
         logger.info("[BUFFER] Persisted shard checksums for %d shard(s)", len(sums))
         return sums
 
@@ -2062,7 +2112,7 @@ class ReplayBuffer:
                 )
                 max_safe_cap = int(safe_budget // sample_bytes)
                 if capacity > max_safe_cap:
-                    clamped = max(1000, max_safe_cap)
+                    clamped = max(1, max_safe_cap)
                     logger.warning(
                         "Clamping requested GPU cache capacity %d to safe budget %d based on free VRAM (%.2f GB free / %.2f GB total)",
                         capacity,
@@ -2114,6 +2164,7 @@ class ReplayBuffer:
                 outcomes=np.array(self.outcomes[recent_indices]),
                 full_search=np.array(self.full_search[recent_indices]),
                 versions=np.array(self.versions[recent_indices]),
+                # Ring stores uint64 game_ids; int64 cast assumes game_id < 2**63 (sentinel 0).
                 game_ids=np.array(self.game_ids[recent_indices], dtype=np.int64),
             )
 
@@ -2262,7 +2313,7 @@ class ReplayBuffer:
                 )
                 max_safe_n = int(safe_budget // max(1, _bytes_per_sample))
                 if n > max_safe_n:
-                    clamped_n = max(500, max_safe_n)
+                    clamped_n = max(1, max_safe_n)
                     logger.warning(
                         "Clamping human GPU cache from %d to %d due to limited free VRAM (%.2f GB)",
                         n,
@@ -2321,6 +2372,7 @@ class ReplayBuffer:
                 self._human_cache_planes = None
                 self._human_cache_moves = None
                 self._human_cache_outcomes = None
+                self._human_cache_masks = None
 
                 mem_mb = (
                     self._human_gpu_planes.nbytes
@@ -2414,7 +2466,9 @@ class ReplayBuffer:
             return
 
         try:
-            planes, moves, outcomes = load_tactical_positions_from_csv(p, max_positions=cache_size)
+            planes, moves, outcomes, next_offset = _load_tactical_positions_from_csv_with_offset(
+                p, max_positions=cache_size
+            )
             if len(moves) == 0:
                 logger.warning(
                     "Tactical dataset at %s contains 0 valid positions. Proceeding with tactical_mix=0.",
@@ -2428,7 +2482,7 @@ class ReplayBuffer:
 
             self.tactical_pool = TacticalPositionPool(planes, moves, outcomes, source_path=p)
             self.tactical_pool_size = len(self.tactical_pool)
-            self._tactical_csv_offset = len(moves)
+            self._tactical_csv_offset = next_offset
             logger.info("Loaded %d tactical anchor positions from %s", self.tactical_pool_size, p)
             self._load_tactical_cache(cache_size=cache_size, device=device)
             self._save_meta(force=True)
@@ -2475,7 +2529,7 @@ class ReplayBuffer:
                 )
                 max_safe_n = int(safe_budget // max(1, _bytes_per_sample))
                 if n > max_safe_n:
-                    clamped_n = max(500, max_safe_n)
+                    clamped_n = max(1, max_safe_n)
                     logger.warning(
                         "Clamping tactical GPU cache from %d to %d due to limited free VRAM (%.2f GB)",
                         n,
@@ -2568,7 +2622,7 @@ class ReplayBuffer:
         src_path = getattr(self.tactical_pool, "source_path", None) if self.tactical_pool is not None else None
         if src_path is not None and Path(src_path).is_file():
             read_offset = self._tactical_csv_offset if offset is None else max(0, int(offset))
-            planes, moves, outcomes = load_tactical_positions_from_csv(
+            planes, moves, outcomes, next_offset = _load_tactical_positions_from_csv_with_offset(
                 src_path, max_positions=target_size, offset=read_offset
             )
             if len(moves) > 0:
@@ -2576,10 +2630,7 @@ class ReplayBuffer:
                     planes, moves, outcomes, source_path=Path(src_path)
                 )
                 self.tactical_pool_size = len(self.tactical_pool)
-                if len(moves) < target_size:
-                    self._tactical_csv_offset = 0
-                else:
-                    self._tactical_csv_offset = read_offset + len(moves)
+                self._tactical_csv_offset = next_offset
         self._load_tactical_cache(cache_size=target_size, device=self._tactical_cache_device)
 
     def maybe_refresh_anchor_caches(
@@ -2710,6 +2761,10 @@ class ReplayBuffer:
                 width=self.width,
                 num_actions=self.num_actions,
             )
+            # Sidecars are assembled inside the validation block so malformed
+            # masks/extras also reject atomically and increment rejected_records.
+            masks_arr = self._assemble_masks(positions)
+            extras_arr = self._assemble_extras(positions)
         except ReplayRecordValidationError:
             self.rejected_records += n_offered
             logger.error(
@@ -2718,11 +2773,6 @@ class ReplayBuffer:
                 n_offered,
             )
             raise
-
-        # Sidecars are assembled before truncation so the oversized-flush slice
-        # below can trim all eight arrays together.
-        masks_arr = self._assemble_masks(positions)
-        extras_arr = self._assemble_extras(positions)
 
         if n_offered > self.capacity:
             # Keep only the newest `capacity` entries (consistent with GPU cache).
@@ -2745,6 +2795,34 @@ class ReplayBuffer:
             extras_arr = extras_arr[-self.capacity :]
         n = len(positions)
         is_eg = np.asarray(is_endgame_planes(planes_arr), dtype=np.bool_)
+
+        # Stage GPU tensors outside self._lock so PCIe transfers do not block
+        # concurrent ring samplers; the ring-ordered copy into gpu_cache still
+        # runs under self._lock to keep ring and cache order aligned.
+        gpu_cache_ref = self.gpu_cache
+        staged_gpu = None
+        if gpu_cache_ref is not None and n > 0 and gpu_cache_ref.capacity > 0:
+            dev = gpu_cache_ref.device
+            staged_gpu = (
+                torch.from_numpy(np.ascontiguousarray(planes_arr, dtype=np.float32)).to(
+                    dev, non_blocking=True
+                ),
+                torch.from_numpy(np.ascontiguousarray(visits_arr, dtype=np.float32)).to(
+                    dev, non_blocking=True
+                ),
+                torch.from_numpy(np.ascontiguousarray(outcomes_arr, dtype=np.int64)).to(
+                    dev, non_blocking=True
+                ),
+                torch.from_numpy(np.ascontiguousarray(full_search_arr, dtype=np.bool_)).to(
+                    dev, non_blocking=True
+                ),
+                torch.from_numpy(np.ascontiguousarray(versions_arr, dtype=np.int32)).to(
+                    dev, non_blocking=True
+                ),
+                torch.from_numpy(np.ascontiguousarray(game_ids_arr, dtype=np.int64)).to(
+                    dev, non_blocking=True
+                ),
+            )
 
         with self._lock:
             # Handle potential ring buffer wrap-around
@@ -2793,14 +2871,24 @@ class ReplayBuffer:
             self._ring_epoch = getattr(self, "_ring_epoch", 0) + 1
 
             if self.gpu_cache is not None:
-                self.gpu_cache.add_positions(
-                    planes=planes_arr,
-                    visits=visits_arr,
-                    outcomes=outcomes_arr,
-                    full_search=full_search_arr,
-                    versions=versions_arr,
-                    game_ids=game_ids_arr,
-                )
+                if staged_gpu is not None and self.gpu_cache is gpu_cache_ref:
+                    self.gpu_cache.add_positions(
+                        planes=staged_gpu[0],
+                        visits=staged_gpu[1],
+                        outcomes=staged_gpu[2],
+                        full_search=staged_gpu[3],
+                        versions=staged_gpu[4],
+                        game_ids=staged_gpu[5],
+                    )
+                else:
+                    self.gpu_cache.add_positions(
+                        planes=planes_arr,
+                        visits=visits_arr,
+                        outcomes=outcomes_arr,
+                        full_search=full_search_arr,
+                        versions=versions_arr,
+                        game_ids=game_ids_arr,
+                    )
         self._save_meta(force=True)
 
     def get_target_human_mix(self, step: int) -> float:
@@ -2895,7 +2983,12 @@ class ReplayBuffer:
                 value = getattr(p, name, None)
                 if value is None:
                     continue
-                out[idx, col] = np.float32(value)
+                try:
+                    out[idx, col] = np.float32(value)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ReplayRecordValidationError(
+                        f"record {idx} extra field {name!r}={value!r} is not a valid float32"
+                    ) from exc
         return out
 
     def _sidecar_rows(self, indices: np.ndarray):
@@ -3079,6 +3172,7 @@ class ReplayBuffer:
                 sp_visits = np.array(self.visits[sp_indices], dtype=np.float32)
                 sp_outcomes = np.array(self.outcomes[sp_indices], dtype=np.int64)
                 sp_full = np.array(self.full_search[sp_indices], dtype=np.bool_)
+                # Ring stores uint64 game_ids; int64 cast assumes game_id < 2**63 (sentinel 0).
                 sp_game_ids = np.array(self.game_ids[sp_indices], dtype=np.int64)
             self.last_selfplay_source = "ring"
             self.last_selfplay_rows = num_selfplay
@@ -3387,6 +3481,7 @@ class ReplayBuffer:
                         sp_visits = np.array(self.visits[sp_indices], dtype=np.float32)
                         sp_outcomes = np.array(self.outcomes[sp_indices], dtype=np.int64)
                         sp_full = np.array(self.full_search[sp_indices], dtype=np.bool_)
+                        # Ring stores uint64 game_ids; int64 cast assumes game_id < 2**63 (sentinel 0).
                         sp_game_ids = np.array(self.game_ids[sp_indices], dtype=np.int64)
 
                     batch_planes.append(_to_dev(torch.from_numpy(sp_planes)))
@@ -3803,7 +3898,11 @@ class ReplayBuffer:
             except Exception:
                 logger.error("flush_to_disk failed during close", exc_info=True)
                 raise
-            self._save_meta(force=True)
+            if not self._save_meta(force=True):
+                logger.warning(
+                    "[BUFFER] close() durability warning: failed to atomically replace "
+                    "meta.json; .tmp file holds latest metadata"
+                )
         finally:
             for name in (
                 "planes",
@@ -3840,10 +3939,12 @@ class ReplayBuffer:
                 self.gpu_cache = None
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            if self._human_gpu_planes is not None:
+            if self._human_gpu_planes is not None or getattr(self, "_human_gpu_masks", None) is not None:
                 self._human_gpu_planes = None
                 self._human_gpu_moves = None
                 self._human_gpu_outcomes = None
+                self._human_gpu_masks = None
+                self._human_cache_masks = None
                 self._human_cache_size = 0
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
