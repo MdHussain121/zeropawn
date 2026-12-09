@@ -325,7 +325,7 @@ def main() -> int:
                         if outcome_class == "engine_failure":
                             tally["failures"] += 1
                         done["n"] += 1
-                        pairs_results[idx].append((a_is_white, a_res))
+                        pairs_results[idx].append((a_is_white, a_res, outcome_class))
                     n = done["n"]
                     total = 2 * len(openings)
                     # Capped games carry no result; counting them as draws
@@ -348,37 +348,7 @@ def main() -> int:
     score = score_excluding_capped(tally)
     elo_diff, lo, hi = trinomial_ci_95(tally["a_wins"], tally["b_wins"], total_draws)
 
-    # Paired analysis over complete pairs only: a pair containing a capped or
-    # incomplete game cannot contribute a paired score (ZC-051).
-    pair_scores: list[tuple[float, float]] = []
-    excluded_pairs = 0
-    for idx, games in pairs_results.items():
-        if len(games) != 2:
-            continue
-        if any(
-            res in ("capped", "*", "inconclusive", "engine_failure")
-            or (isinstance(res, str) and "inconclusive" in res)
-            for _, res in games
-        ):
-            excluded_pairs += 1
-            continue
-        w_score = None
-        b_score = None
-        for a_white, res in games:
-            if res in ("win", "1-0") or (isinstance(res, str) and "1-0" in res and "0-1" not in res):
-                score_val = 1.0
-            elif res in ("loss", "0-1") or (isinstance(res, str) and "0-1" in res and "1-0" not in res):
-                score_val = 0.0
-            elif res in ("draw", "1/2-1/2") or (isinstance(res, str) and "1/2" in res):
-                score_val = 0.5
-            else:
-                score_val = 0.5
-            if a_white:
-                w_score = score_val
-            else:
-                b_score = score_val
-        if w_score is not None and b_score is not None:
-            pair_scores.append((w_score, b_score))
+    pair_scores, _excluded_pairs = build_pair_scores(pairs_results)
     paired_analysis = paired_score_and_ci(pair_scores)
 
     summary = {
@@ -416,6 +386,37 @@ def main() -> int:
     summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
     return 0
+
+
+def build_pair_scores(
+    pairs_results: dict[int, list[tuple[bool, str, str]]],
+) -> tuple[list[tuple[float, float]], int]:
+    """Build (white_score, black_score) pairs, excluding capped/incomplete/forfeit pairs."""
+    score_map = {"win": 1.0, "loss": 0.0, "draw": 0.5}
+    pair_scores: list[tuple[float, float]] = []
+    excluded_pairs = 0
+    for games in pairs_results.values():
+        if len(games) != 2:
+            continue
+        if any(
+            res in ("capped", "*", "inconclusive") or outcome_class == "engine_failure"
+            for _, res, outcome_class in games
+        ):
+            excluded_pairs += 1
+            continue
+        w_score = None
+        b_score = None
+        for a_white, res, _outcome_class in games:
+            if res not in score_map:
+                raise ValueError(f"Unexpected game result {res!r} in paired analysis")
+            score_val = score_map[res]
+            if a_white:
+                w_score = score_val
+            else:
+                b_score = score_val
+        if w_score is not None and b_score is not None:
+            pair_scores.append((w_score, b_score))
+    return pair_scores, excluded_pairs
 
 
 if __name__ == "__main__":

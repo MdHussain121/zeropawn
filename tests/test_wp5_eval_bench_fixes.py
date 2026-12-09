@@ -140,3 +140,23 @@ def test_s18_f03_cap_policy_rejects_unimplemented_values(tmp_path: Path) -> None
     assert "invalid choice" in proc.stderr.lower()
 
 
+def test_s18_f04_head_to_head_excludes_engine_failure_pairs() -> None:
+    """S18-F04: pairs with outcome_class=='engine_failure' must be excluded from paired analysis."""
+    import scripts.run_head_to_head as h2h
+
+    pairs_results = {
+        # Normal pair: A wins as white, draws as black -> included (1.0, 0.5)
+        0: [(True, "win", "decisive"), (False, "draw", "genuine_draw")],
+        # Forfeit pair: A loses via engine_failure -> must be excluded
+        1: [(True, "loss", "engine_failure"), (False, "win", "decisive")],
+        # Capped pair -> must be excluded
+        2: [(True, "capped", "capped"), (False, "loss", "decisive")],
+        # Incomplete pair -> ignored
+        3: [(True, "win", "decisive")],
+    }
+    pair_scores, excluded_pairs = h2h.build_pair_scores(pairs_results)
+    assert pair_scores == [(1.0, 0.5)]
+    assert excluded_pairs == 2
+
+
+
