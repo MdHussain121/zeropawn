@@ -214,12 +214,10 @@ def classify_optimizer_state(ckpt: Dict[str, Any]) -> str:
         if "momentum_buffer" in keys:
             content_class = "SGD"
         saw_any_keys = saw_any_keys or bool(keys)
-    if content_class == "unknown":
-        # A non-empty but unrecognized optimizer state must never be relabelled
-        # by a forged stamp (ZC-151).
-        return "unknown"
     if content_class is None:
         if saw_any_keys:
+            # A non-empty but unrecognized optimizer state must never be
+            # relabelled by a forged stamp (ZC-151).
             content_class = "unknown"
         elif pg_class is not None:
             content_class = pg_class

@@ -890,8 +890,6 @@ class _RunTelemetry:
 
 
 def _build_run_metadata(
-    train_dir: str | Path,
-    val_dir: str | Path,
     gate_receipts: dict[str, Any],
     seed: Optional[int],
     num_blocks: int,
@@ -1469,8 +1467,6 @@ def train_supervised(
     # Durable run telemetry (audit SLQ-02/SLQ-15): manifest + JSONL stream
     # written next to the checkpoints, flushed per line.
     run_metadata = _build_run_metadata(
-        train_dir=train_dir,
-        val_dir=val_dir,
         gate_receipts=gate_receipts,
         seed=seed,
         num_blocks=num_blocks,
@@ -1863,7 +1859,6 @@ def train_supervised(
                 window: list[dict[str, torch.Tensor]],
                 step_t0: float,
                 batch_idx: int = 0,
-                accum_target: Optional[int] = None,
             ) -> None:
                 nonlocal global_step, epoch_samples, last_checkpoint_time
                 w_size = len(window)
@@ -1872,10 +1867,10 @@ def train_supervised(
 
                 # SL-P1: train_step receives accum_steps=w_size, so each microbatch's
                 # loss is already divided by the actual window size w_size (including
-                # remainder windows where w_size < accum_target). Do not downscale
-                # gradients by w_size / accum_target, which would under-weight
-                # remainder-window updates. (The former grad_scale / v_total
-                # train_step parameters were removed — audit 2026-11-28 §8 W1.)
+                # remainder windows where w_size < the requested accumulation target).
+                # Do not downscale gradients by w_size / accum_steps, which would
+                # under-weight remainder-window updates. (The former grad_scale /
+                # v_total train_step parameters were removed — audit 2026-11-28 §8 W1.)
 
                 # Calculate total valid WDL samples across this effective window
                 v_total = 0
@@ -2041,7 +2036,6 @@ def train_supervised(
                         batch_buffer,
                         step_t0,
                         batch_idx=current_batch_idx,
-                        accum_target=accum_steps,
                     )
                     batch_buffer = []
                     step_t0 = time.time()
@@ -2060,7 +2054,6 @@ def train_supervised(
                         batch_buffer,
                         step_t0,
                         batch_idx=current_batch_idx,
-                        accum_target=accum_steps,
                     )
                     batch_buffer = []
 
