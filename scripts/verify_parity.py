@@ -337,26 +337,39 @@ def verify_uci() -> tuple[bool, str]:
     )
 
     commands = "uci\nisready\nucinewgame\nposition startpos moves e2e4 e7e5\ngo depth 1\nquit\n"
-    proc = subprocess.run(
-        [sys.executable, "cli.py", "uci"],
-        input=commands.encode("utf-8"),
-        capture_output=True,
-        cwd=str(REPO_ROOT),
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "cli.py", "uci"],
+            input=commands.encode("utf-8"),
+            capture_output=True,
+            cwd=str(REPO_ROOT),
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "UCI subprocess timed out after 120s"
+
     after_text = proc.stdout.decode("utf-8", errors="replace")
     after_file = AFTER_DIR / "uci_transcript.txt"
     after_file.write_text(after_text, encoding="utf-8")
+    if proc.returncode != 0:
+        err_text = proc.stderr.decode("utf-8", errors="replace")
+        return False, f"UCI subprocess failed with code {proc.returncode}: {err_text}"
     after_lines = [l.strip() for l in after_text.splitlines() if l.strip()]
 
     # Verify key UCI invariants
-    assert any(l.startswith("id name ZeroPawn") for l in after_lines), "id name ZeroPawn missing"
-    assert "uciok" in after_lines, "uciok missing"
-    assert "readyok" in after_lines, "readyok missing"
-    assert any(l.startswith("bestmove") for l in after_lines), "bestmove missing"
+    if not any(l.startswith("id name ZeroPawn") for l in after_lines):
+        return False, "id name ZeroPawn missing"
+    if "uciok" not in after_lines:
+        return False, "uciok missing"
+    if "readyok" not in after_lines:
+        return False, "readyok missing"
+    if not any(l.startswith("bestmove") for l in after_lines):
+        return False, "bestmove missing"
 
     # Compare protocol options against baseline (verifying all core options present)
     for opt_name in ["WeightsFile", "Simulations", "CP_UCT", "Device", "OwnBook", "BookFile", "BookPolicy"]:
-        assert any(l.startswith(f"option name {opt_name}") for l in after_lines), f"Core UCI option {opt_name} missing"
+        if not any(l.startswith(f"option name {opt_name}") for l in after_lines):
+            return False, f"Core UCI option {opt_name} missing"
 
     print("  ✓ UCI protocol verified: 'id name ZeroPawn', full options handshake & move search.")
     return True, "Clean UCI rename (id name ZeroPawn), identical options handshake"
@@ -466,32 +479,44 @@ def verify_selfplay() -> tuple[bool, str]:
 
 def verify_launchers() -> tuple[bool, str]:
     print("\n--- [7/8] Verifying Windows Launchers (zeropawn.cmd & chess.cmd) ---")
-    # 1. zeropawn.cmd
-    zp_proc = subprocess.run(
-        ["cmd.exe", "/c", "zeropawn.cmd", "status"], capture_output=True, cwd=str(REPO_ROOT)
-    )
-    zp_err = zp_proc.stderr.decode("utf-8", errors="replace")
-    if zp_proc.returncode != 0:
-        return False, f"zeropawn.cmd failed with code {zp_proc.returncode}: {zp_err}"
-    print("  ✓ zeropawn.cmd status executed cleanly (exit code 0)")
+    try:
+        # 1. zeropawn.cmd
+        zp_proc = subprocess.run(
+            ["cmd.exe", "/c", "zeropawn.cmd", "status"],
+            capture_output=True,
+            cwd=str(REPO_ROOT),
+            timeout=120,
+        )
+        zp_err = zp_proc.stderr.decode("utf-8", errors="replace")
+        if zp_proc.returncode != 0:
+            return False, f"zeropawn.cmd failed with code {zp_proc.returncode}: {zp_err}"
+        print("  ✓ zeropawn.cmd status executed cleanly (exit code 0)")
 
-    # 2. chess.cmd deprecation shim
-    ch_proc = subprocess.run(
-        ["cmd.exe", "/c", "chess.cmd", "status"], capture_output=True, cwd=str(REPO_ROOT)
-    )
-    ch_err = ch_proc.stderr.decode("utf-8", errors="replace")
-    if ch_proc.returncode != 0:
-        return False, f"chess.cmd failed with code {ch_proc.returncode}: {ch_err}"
-    if "[DEPRECATION]" not in ch_err and "[DEPRECATED]" not in ch_err:
-        return False, f"chess.cmd did not print deprecation notice to stderr! stderr: {ch_err}"
-    print(
-        "  ✓ chess.cmd printed deprecation warning to stderr and forwarded execution (exit code 0)"
-    )
+        # 2. chess.cmd deprecation shim
+        ch_proc = subprocess.run(
+            ["cmd.exe", "/c", "chess.cmd", "status"],
+            capture_output=True,
+            cwd=str(REPO_ROOT),
+            timeout=120,
+        )
+        ch_err = ch_proc.stderr.decode("utf-8", errors="replace")
+        if ch_proc.returncode != 0:
+            return False, f"chess.cmd failed with code {ch_proc.returncode}: {ch_err}"
+        if "[DEPRECATION]" not in ch_err and "[DEPRECATED]" not in ch_err:
+            return False, f"chess.cmd did not print deprecation notice to stderr! stderr: {ch_err}"
+        print(
+            "  ✓ chess.cmd printed deprecation warning to stderr and forwarded execution (exit code 0)"
+        )
 
-    # 3. Test exit code forwarding on error
-    err_proc = subprocess.run(
-        ["cmd.exe", "/c", "chess.cmd", "nonexistent-cmd"], capture_output=True, cwd=str(REPO_ROOT)
-    )
+        # 3. Test exit code forwarding on error
+        err_proc = subprocess.run(
+            ["cmd.exe", "/c", "chess.cmd", "nonexistent-cmd"],
+            capture_output=True,
+            cwd=str(REPO_ROOT),
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return False, f"Launcher check timed out after 120s: {exc.cmd}"
     if err_proc.returncode == 0:
         return False, "chess.cmd failed to forward non-zero exit code!"
     print(f"  ✓ chess.cmd forwarded error exit code cleanly (code {err_proc.returncode})")

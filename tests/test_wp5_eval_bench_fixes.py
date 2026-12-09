@@ -211,5 +211,48 @@ def test_s18_f06_fetch_tactics_respects_custom_rating_band(
     assert len(lines) == 11  # header + 10 puzzles
 
 
+def test_s18_f11_verify_parity_uci_and_launchers_return_false_without_assert_or_hang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S18-F11: verify_uci and verify_launchers must return (False, msg) on failure/timeout."""
+    import scripts.verify_parity as vp
+
+    monkeypatch.setattr(vp, "BEFORE_DIR", tmp_path / "before")
+    monkeypatch.setattr(vp, "AFTER_DIR", tmp_path / "after")
+    (tmp_path / "after").mkdir()
+
+    seen_timeouts = []
+
+    def fake_bad_uci(*args, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(
+            args=args[0],
+            returncode=0,
+            stdout=b"id name ZeroPawn\n",  # missing uciok/readyok/bestmove/options
+            stderr=b"",
+        )
+
+    monkeypatch.setattr(vp.subprocess, "run", fake_bad_uci)
+    ok, msg = vp.verify_uci()
+    assert ok is False
+    assert "uciok" in msg
+    assert seen_timeouts[-1] is not None and seen_timeouts[-1] > 0
+
+    def fake_timeout(*args, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(vp.subprocess, "run", fake_timeout)
+    ok_uci_to, msg_uci_to = vp.verify_uci()
+    assert ok_uci_to is False
+    assert "timed out" in msg_uci_to.lower()
+
+    ok_l_to, msg_l_to = vp.verify_launchers()
+    assert ok_l_to is False
+    assert "timed out" in msg_l_to.lower()
+    assert seen_timeouts[-1] is not None and seen_timeouts[-1] > 0
+
+
+
 
 
