@@ -370,7 +370,8 @@ def verify_checkpoint_identity(
     (default-model resolution runs on every CLI invocation): it compares the
     registry's recorded size when present and never reads the file contents.
     Status decisions (quarantined/disqualified/missing) are identical in both
-    modes.
+    modes for path-matched entries; content-hash quarantine detection requires
+    ``hash_file=True``.
     """
     p = Path(path)
     if not p.is_file():
@@ -710,11 +711,10 @@ def validate_warm_start(
                 "warm-start to override with a logged warning."
             )
     else:
-        # Check hash
-        actual_sha = compute_sha256(p)
-        if entry.get("sha256") and entry["sha256"] != actual_sha:
+        # Reuse info.sha256 already computed by inspect_checkpoint(p) above.
+        if entry.get("sha256") and entry["sha256"] != info.sha256:
             raise WarmStartValidationError(
-                f"Warm-start {p} hash mismatch: file on disk has sha256={actual_sha}, "
+                f"Warm-start {p} hash mismatch: file on disk has sha256={info.sha256}, "
                 f"but registry entry {entry.get('id')!r} recorded sha256={entry['sha256']}. "
                 "Checkpoint on disk appears corrupted or modified."
             )
@@ -745,14 +745,6 @@ def validate_warm_start(
             f"Warm-start {p} is verified but NOT designated as a warm start "
             f"(role={entry.get('role')!r}). Designate a baseline explicitly before "
             "starting an RL campaign, or pass --allow-unverified-warm-start to override."
-        )
-
-    rec_sha = entry.get("sha256")
-    if rec_sha and rec_sha != info.sha256:
-        raise WarmStartValidationError(
-            f"Warm-start {p} hash mismatch: file on disk has sha256={info.sha256}, "
-            f"but registry entry {entry.get('id')!r} recorded sha256={rec_sha}. "
-            "Checkpoint on disk appears corrupted or modified."
         )
 
     logger.info(

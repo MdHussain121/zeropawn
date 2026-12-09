@@ -353,6 +353,9 @@ def git_commit(short: bool = True) -> Optional[str]:
         return None
 
 
+_detect_git_commit = git_commit
+
+
 def new_run_id(prefix: str = "run", *, at: Optional[float] = None) -> str:
     """Deterministic-shape run id: ``<prefix>-<UTC stamp>-<pid>``."""
     import uuid
@@ -368,6 +371,7 @@ def build_run_metadata(
     *,
     run_id: Optional[str] = None,
     run_type: str,
+    commit_override: Optional[str] = None,
     git_commit: Optional[str] = None,
     seed: Optional[int] = None,
     config: Optional[Mapping[str, Any]] = None,
@@ -383,7 +387,7 @@ def build_run_metadata(
     family.
     """
     now = float(created_at if created_at is not None else time.time())
-    resolved_commit = git_commit if git_commit is not None else globals()["git_commit"]()
+    resolved_commit = commit_override or git_commit or _detect_git_commit()
     ledger: Dict[str, Any] = {
         "run_metadata_version": RUN_METADATA_VERSION,
         "run_id": run_id or new_run_id(run_type),
@@ -555,6 +559,7 @@ def build_provenance(
     scheduler_config: Optional[Mapping[str, Any]] = None,
     extra: Optional[Mapping[str, Any]] = None,
     created_at: Optional[float] = None,
+    commit_override: Optional[str] = None,
     commit: Optional[str] = None,
     git_commit: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -566,7 +571,7 @@ def build_provenance(
     and by :func:`python.common.artifacts.atomic_write_text` callers that emit
     sidecars.
     """
-    resolved_commit = commit if commit is not None else (git_commit if git_commit is not None else globals()["git_commit"]())
+    resolved_commit = commit_override or commit or git_commit or _detect_git_commit()
     provenance: Dict[str, Any] = {
         "provenance_version": 1,
         "run_id": run_id,
