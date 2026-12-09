@@ -210,8 +210,7 @@ def test_multiprocess_shm_inference_ipc(tmp_path):
         ),
     )
     server_proc.start()
-
-    time.sleep(1.0)  # Wait for server to load model and be ready
+    assert server_proc.is_alive()
 
     # Start worker processes
     worker_procs = []

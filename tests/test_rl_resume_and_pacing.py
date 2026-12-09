@@ -280,11 +280,12 @@ def _make_trainer(tmp_path, name: str, reopen: bool = False) -> RLTrainer:
             sync_weights_path=tmp_path / f"sync_{name}.pt",
         )
     # A few positions so train_step can sample immediately.
+    rng = np.random.default_rng(0)
     positions = []
     for i in range(16):
         positions.append(
             SavedPosition(
-                planes=(np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32),
+                planes=(rng.random(PLANES_SHAPE) < 0.5).astype(np.float32),
                 visits=_one_hot(i % 4672),
                 outcome=i % 3,
                 is_full_search=True,

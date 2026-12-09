@@ -10,7 +10,6 @@ from python.selfplay.inference_server import InferenceServer
 from python.selfplay.client import DirectInferenceClient
 from python.selfplay.worker import (
     SavedPosition,
-    GameSummary,
     SelfPlayGame,
     SelfPlayWorker,
     WorkerBatchAggregator,
@@ -99,6 +98,21 @@ def test_playout_cap_randomization(test_inference_client):
     t = threading.Thread(target=aggregator.dispatcher_loop, daemon=True)
     t.start()
 
+    # Probability 0.5 produces valid boolean flags; 1.0 and 0.0 pin the cap linkage.
+    for prob, expected_full in [(1.0, True), (0.0, False)]:
+        g = SelfPlayGame(
+            game_id=100 if expected_full else 99,
+            aggregator=aggregator,
+            game_type="chess",
+            full_search_sims=10,
+            fast_search_sims=5,
+            full_search_prob=prob,
+            max_plies=6,
+        )
+        pos_list, _ = g.play_game()
+        assert len(pos_list) > 0
+        assert all(p.is_full_search is expected_full for p in pos_list)
+
     # Probability 0.5 ensures mix of fast and full
     game = SelfPlayGame(
         game_id=101,
@@ -166,19 +180,21 @@ def test_concurrent_selfplay_worker(test_inference_client):
         position_sink=sink,
     )
 
+    # Wait until at least 2 games complete using an event rather than fixed polling
+    # where possible, with a generous 180 s timeout for CPU contention.
+    import threading
+    done_event = threading.Event()
+    orig_sink = worker.position_sink
+
+    def _event_sink(positions, summary):
+        orig_sink(positions, summary)
+        if len(collected_summaries) >= 2:
+            done_event.set()
+
+    worker.position_sink = _event_sink
     worker.start()
 
-    import time
-
-    # Wait until at least 2 games complete. Four concurrent games at 15 search
-    # simulations are CPU-bound and contend for inference threads, so a 60 s
-    # budget times out on a loaded machine (observed: 10-61 s standalone and a
-    # timeout inside a full-suite run). The budget is wall-clock slack for the
-    # loaded case; the assertion still requires two genuinely completed games.
-    timeout = 180.0
-    start = time.time()
-    while len(collected_summaries) < 2 and (time.time() - start) < timeout:
-        time.sleep(0.5)
+    done_event.wait(timeout=180.0)
 
     worker.stop()
 

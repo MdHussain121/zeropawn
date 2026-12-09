@@ -448,7 +448,7 @@ def test_auto_resume_rejects_quarantined_by_registry_hash(tmp_path):
     verdict = runner.quarantine_verdict(quarantined, index)
     assert verdict is not None and "sha256" in verdict
     # A healthy file with a different size is not falsely flagged.
-    _write_ckpt(d / "healthy.pt", step=10, checkpoint_type="rl", model=ChessNet(2, 32))
+    _write_ckpt(d / "healthy.pt", step=10, checkpoint_type="rl", model=ChessNet(num_blocks=2, num_filters=32))
     index2 = {"names": set(), "paths": set(), "sha256": {digest}, "sizes": {size}}
     assert runner.quarantine_verdict(d / "healthy.pt", index2) is None
 

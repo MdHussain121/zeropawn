@@ -4,10 +4,8 @@ are passive and produce 100% identical moves and behavior when active vs inactiv
 
 from __future__ import annotations
 
-import random
 from typing import Any, Dict, List, Tuple
 import numpy as np
-import pytest
 
 from python.selfplay.worker import SelfPlayGame, GameSummary, WorkerBatchAggregator
 

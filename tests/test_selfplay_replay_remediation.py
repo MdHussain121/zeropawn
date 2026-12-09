@@ -369,16 +369,17 @@ def test_worker_shutdown_sinks_no_partial_games():
         assert _wait_until(lambda: client.calls >= 1), "no evaluation ever started"
         worker.stop()
         client.unblock()  # let the parked calls finish; threads then observe stop
+        # SelfPlayWorker initializes game_counter to worker_id * 1_000_000 + 1
+        # and increments it for each game started.
+        initial_game_counter = worker.worker_id * 1_000_000 + 1
         assert _wait_until(
             lambda: (
                 all(not t.is_alive() for t in worker.threads)
-                or worker.aborted_games + worker.invalid_games + worker.total_games_played
-                >= worker.game_counter - (1_000_000 + 1) + 1
+                and worker.aborted_games + worker.invalid_games + worker.total_games_played
+                >= worker.game_counter - initial_game_counter
             ),
             timeout=15.0,
         )
-        # Give the final threads a moment to settle after stop()'s 1s join.
-        time.sleep(0.3)
     finally:
         worker.stop()
         client.unblock()

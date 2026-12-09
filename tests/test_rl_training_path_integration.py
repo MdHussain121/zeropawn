@@ -15,6 +15,7 @@ No self-play is generated and no campaign is launched.
 from __future__ import annotations
 
 import sys
+import math
 from pathlib import Path
 
 import numpy as np
@@ -94,7 +95,7 @@ def test_real_optimizer_update_changes_parameters_and_counters(toy_world):
     assert metrics["step"] == 1
     assert metrics["skipped_batch"] is False
     for name in ("total_loss", "policy_loss", "wdl_loss"):
-        assert metrics[name] == metrics[name], f"{name} must be finite"
+        assert math.isfinite(metrics[name]), f"{name} must be finite"
     assert metrics["n_total"] == 16
 
     changed = [

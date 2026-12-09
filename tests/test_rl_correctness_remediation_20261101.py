@@ -19,6 +19,7 @@ import csv
 import importlib
 import io
 import json
+import math
 import sys
 import threading
 from contextlib import redirect_stdout
@@ -46,6 +47,7 @@ from python.selfplay.replay_buffer import (
 from python.selfplay.worker import SavedPosition
 from python.train.train_rl import (
     RLTrainer,
+    WeightPushError,
     inspect_rl_checkpoint,
     is_resumable_candidate,
 )
@@ -67,8 +69,10 @@ def _pos(
     outcome: int = 1,
     version: int = 1,
     full_search: bool = True,
+    seed: int | None = None,
 ) -> SavedPosition:
-    planes = (np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32)
+    rng = np.random.default_rng(game_id if seed is None else seed)
+    planes = (rng.random(PLANES_SHAPE) < 0.5).astype(np.float32)
     visits = np.zeros(4672, dtype=np.float32)
     visits[game_id % 4672] = 1.0
     return SavedPosition(
@@ -266,7 +270,6 @@ def test_rl03_crash_recovery_proceeds_without_optional_human_data(tmp_path, monk
     assert orch.trainer.run_metadata.get("config", {}).get("human_data") == "disabled_for_recovery"
     # The buffer was rebuilt without a human dataset.
     assert orch.buffer.human_dataset is None
-    # ...while the certified-data path never disables the mix (control).
     assert orch.buffer.capacity > 0
 
 
@@ -309,7 +312,7 @@ def test_rl04_successful_step_increments_the_counter_exactly_once(tmp_path):
     assert metrics["skipped_batch"] is False
     assert trainer.step_num == 1
     assert trainer.skipped_step_count == 0
-    assert metrics["total_loss"] == metrics["total_loss"]  # finite
+    assert math.isfinite(metrics["total_loss"])
 
 
 # ---------------------------------------------------------------------------
@@ -435,7 +438,7 @@ def test_rl10_trainer_reports_value_masked_rows(tmp_path):
     assert metrics["n_value_masked_rows"] == 3
     # The masked rows contributed no WDL gradient: the loss is finite either
     # way, and the count is what makes the policy-only share visible.
-    assert metrics["wdl_loss"] == metrics["wdl_loss"]
+    assert math.isfinite(metrics["wdl_loss"])
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +592,7 @@ class _GoodServer:
 def test_rl22_failed_push_does_not_record_last_push_step(tmp_path):
     trainer, _buf = _make_trainer(tmp_path, push_freq=1)
     trainer.direct_server = _FailingServer()
-    with pytest.raises(Exception):  # WeightPushError
+    with pytest.raises(WeightPushError):
         trainer.train_step()
     assert trainer.last_push_step == 0
     assert trainer.push_failure_count == 1
@@ -704,9 +707,52 @@ def test_rl27_stop_records_the_final_checkpoint_path(tmp_path, monkeypatch):
 
 def test_rl27_eval_row_records_the_match_seed(tmp_path, monkeypatch):
     """The eval seed column records the seed the match actually ran with."""
-    source = (repo_root / "scripts" / "run_phase4_rl.py").read_text(encoding="utf-8")
-    assert "int(match_runner.seed)" in source
-    assert "seed=int(self.seed) if self.seed is not None else 42," in source
+    _install_orchestrator_stubs(monkeypatch)
+    seen_match_seeds = []
+
+    class _StubPuzzleEval:
+        def __init__(self, *a, **k):
+            pass
+
+        def evaluate_policy(self, batch_size=128):
+            return {"solve_rate": 0.5, "solved": 1, "total": 2}
+
+        def evaluate_mcts(self, num_simulations=200):
+            return {"solve_rate": 0.5, "solved": 1, "total": 2}
+
+    class _StubMatchRunner:
+        def __init__(self, *a, seed=42, **k):
+            self.seed = seed
+            seen_match_seeds.append(seed)
+
+        def run_match(self, **k):
+            return {
+                "engine_wins": 1,
+                "engine_draws": 1,
+                "engine_losses": 0,
+                "engine_score": 0.75,
+                "draw_rate": 0.5,
+                "total_games": 2,
+            }
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_phase4_rl, "PuzzleEvaluator", _StubPuzzleEval)
+    monkeypatch.setattr(run_phase4_rl, "MatchRunner", _StubMatchRunner)
+
+    kwargs = _orchestrator_kwargs(tmp_path, None)
+    kwargs["seed"] = 9876
+    orch = run_phase4_rl.Phase4Orchestrator(**kwargs)
+    orch.trainer.model = ChessNet(num_blocks=2, num_filters=32)
+    orch.run_eval_cycle(max_puzzles=1, match_openings=1)
+
+    assert seen_match_seeds == [9876]
+    eval_csv = tmp_path / "eval_history.csv"
+    with open(eval_csv, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    assert int(rows[0]["seed"]) == 9876
 
 
 # ---------------------------------------------------------------------------

@@ -24,16 +24,17 @@ from python.selfplay.replay_buffer import ReplayBuffer
 from python.train.train_rl import BufferRestoreError, RLTrainer
 
 
-def _positions(n: int, start: int = 0):
+def _positions(n: int, start: int = 0, seed: int = 0):
     from python.selfplay.worker import SavedPosition
 
+    rng = np.random.default_rng(seed + start)
     out = []
     for i in range(start, start + n):
         visits = np.zeros(4672, dtype=np.float32)
         visits[i % 4672] = 1.0
         out.append(
             SavedPosition(
-                planes=np.random.rand(*PLANES_SHAPE).astype(np.float32),
+                planes=rng.random(PLANES_SHAPE).astype(np.float32),
                 visits=visits,
                 outcome=i % 3,
                 is_full_search=True,

@@ -14,12 +14,13 @@ from python.model.checkpoint_schema import CURRENT_RL_FORMAT
 from python.train.train_rl import RLTrainer, WarmupCosineDecayScheduler, WeightPushError
 
 
-def _create_dummy_positions(n: int, full_prob: float = 0.5) -> list[SavedPosition]:
+def _create_dummy_positions(n: int, full_prob: float = 0.5, seed: int = 0) -> list[SavedPosition]:
+    rng = np.random.default_rng(seed)
     positions = []
     for i in range(n):
         # Valid records under the insertion-time contract (audit SR-07):
         # binary planes, one-hot normalized visits, game_id > 0.
-        planes = (np.random.rand(*PLANES_SHAPE) < 0.5).astype(np.float32)
+        planes = (rng.random(PLANES_SHAPE) < 0.5).astype(np.float32)
         visits = np.zeros(4672, dtype=np.float32)
         visits[i % 4672] = 1.0
         positions.append(
@@ -27,7 +28,7 @@ def _create_dummy_positions(n: int, full_prob: float = 0.5) -> list[SavedPositio
                 planes=planes,
                 visits=visits,
                 outcome=i % 3,
-                is_full_search=(np.random.rand() < full_prob),
+                is_full_search=bool(rng.random() < full_prob),
                 model_version=1,
                 game_id=i + 1,
             )
@@ -87,6 +88,22 @@ def test_rl_trainer_loss_masking_and_step(tmp_path):
     assert "wdl_loss" in metrics
     assert "policy_entropy" in metrics
     assert metrics["total_loss"] > 0
+
+    # Differential masking check: an all-fast-search batch (is_full_search=False)
+    # must contribute zero policy cross-entropy while WDL still applies to all rows.
+    rng = np.random.default_rng(123)
+    visits = np.zeros((16, 4672), dtype=np.float32)
+    visits[:, 0] = 1.0
+    fast_only_batch = {
+        "planes": torch.from_numpy((rng.random((16, NUM_PLANES, 8, 8)) < 0.5).astype(np.float32)),
+        "visits": torch.from_numpy(visits),
+        "outcomes": torch.arange(16, dtype=torch.long) % 3,
+        "is_full_search": torch.zeros(16, dtype=torch.bool),
+        "game_ids": torch.arange(1, 17, dtype=torch.long),
+    }
+    fast_metrics = trainer.train_step(batch_dict=fast_only_batch)
+    assert fast_metrics["policy_loss"] == 0.0
+    assert fast_metrics["wdl_loss"] > 0.0
 
 
 def test_policy_entropy_metric_is_legal_move_masked(tmp_path):

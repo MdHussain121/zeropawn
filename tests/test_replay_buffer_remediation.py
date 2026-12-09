@@ -19,10 +19,10 @@ Findings covered:
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.selfplay.replay_buffer import (
@@ -541,7 +541,7 @@ def test_gpu_cache_wraparound_keeps_row_identity(tmp_path):
             game_ids=gids,
         )
     batch = cache.sample_batch(16)
-    carried = batch["planes"][:, 0, 0, 0].to(torch_long := __import__("torch").long)
+    carried = batch["planes"][:, 0, 0, 0].to(torch.long)
     assert (carried == batch["game_ids"]).all()
     assert int(batch["game_ids"].min()) >= 5  # only the newest 8 rows survived
 
@@ -555,15 +555,13 @@ def test_sampled_batch_preserves_game_ids_end_to_end(tmp_path):
         gpu_device="cpu",
         create_new=True,
     )
-    # Row identity: game_id N is encoded as visits one-hot at slot N-11.
+    # _pos(game_id) encodes identity as a one-hot at slot == game_id.
     buf.add_positions([_pos(i + 11, version=1) for i in range(50)])
     for _ in range(5):
         batch, _mix = buf.sample_batch_tensors(batch_size=16, step=0, device="cpu")
-        # _pos(game_id) encodes identity as a one-hot at slot == game_id.
         decoded = batch["visits"].argmax(dim=-1)
         assert (decoded == batch["game_ids"]).all()
 
-    # Human/tactical rows carry the documented no-game sentinel.
     batch_np, _ = buf.sample_batch(batch_size=8, step=0)
     assert set(np.unique(batch_np["game_ids"]).tolist()) <= set(range(11, 61))
 

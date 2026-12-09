@@ -523,17 +523,65 @@ def test_slq19_combined_len_is_total(tmp_path):
     assert sampler.num_samples == combined.n_master
 
 
-def test_slq18_tactics_ratio_default_shared():
+def test_slq18_tactics_ratio_default_shared(tmp_path, monkeypatch):
     """The trainer resolves the shared default before either loader branch:
     tactics-dir without an explicit ratio must mean 0.3 on BOTH paths."""
-    import inspect
-
     from python.train import train_supervised as ts
 
-    source = inspect.getsource(ts.train_supervised)
-    # The unified default must be applied once, before the GPU branch.
-    assert "tactics_ratio = 0.3" in source
-    assert source.index("tactics_ratio = 0.3") < source.index("GpuResidentDataLoader(")
+    root = _write_certified_dataset(tmp_path / "ds", n_train=8, n_val=4)
+    tac_dir = tmp_path / "tac"
+    _make_tactical_shard(tac_dir)
+
+    class _StopAfterCapture(RuntimeError):
+        pass
+
+    seen_cpu_ratios = []
+    orig_combined = ts.SourceAwareCombinedDataset
+
+    def _spy_combined(*args, **kwargs):
+        seen_cpu_ratios.append(kwargs.get("tactics_ratio"))
+        raise _StopAfterCapture()
+
+    monkeypatch.setattr(ts, "SourceAwareCombinedDataset", _spy_combined)
+    with pytest.raises(_StopAfterCapture):
+        ts.train_supervised(
+            train_dir=root / "train",
+            val_dir=root / "val",
+            tactics_dir=tac_dir,
+            tactics_ratio=None,
+            device="cpu",
+            gpu_resident=False,
+            allow_uncertified_data=True,
+            checkpoint_dir=tmp_path / "ckpts_cpu",
+            num_blocks=2,
+            num_filters=32,
+        )
+    assert seen_cpu_ratios == [0.3]
+
+    monkeypatch.setattr(ts, "SourceAwareCombinedDataset", orig_combined)
+    seen_gpu_ratios = []
+
+    def _spy_gpu_loader(*args, **kwargs):
+        seen_gpu_ratios.append(kwargs.get("tactics_ratio"))
+        raise _StopAfterCapture()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0: "FakeGPU")
+    monkeypatch.setattr(ts, "GpuResidentDataLoader", _spy_gpu_loader)
+    with pytest.raises(_StopAfterCapture):
+        ts.train_supervised(
+            train_dir=root / "train",
+            val_dir=root / "val",
+            tactics_dir=tac_dir,
+            tactics_ratio=None,
+            device="cuda",
+            gpu_resident=True,
+            allow_uncertified_data=True,
+            checkpoint_dir=tmp_path / "ckpts_gpu",
+            num_blocks=2,
+            num_filters=32,
+        )
+    assert seen_gpu_ratios == [0.3]
 
 
 # ---------------------------------------------------------------------------

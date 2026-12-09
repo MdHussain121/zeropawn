@@ -14,12 +14,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import random
-from typing import Dict, List, Optional, Tuple
+from typing import Tuple
 import numpy as np
 import pytest
-import chess
 
-from python.selfplay.worker import SelfPlayGame, GameSummary, WorkerBatchAggregator, SavedPosition
+from python.selfplay.worker import SelfPlayGame, WorkerBatchAggregator
 
 
 class MockInferenceClient:
