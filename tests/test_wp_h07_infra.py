@@ -204,23 +204,40 @@ def test_zc081_cuda_oom_notifies_queued_workers():
         assert (shm_pool.versions[slots_w1] == -1).all()
         assert (shm_pool.versions[slots_w2] == -1).all()
 
-        # Clients reading their slots raise RuntimeError
-        c0 = ShmInferenceClient(0, shm_pool, req_q, worker_events[0], range(0, 16))
-        c1 = ShmInferenceClient(1, shm_pool, req_q, worker_events[1], range(16, 32))
-        c2 = ShmInferenceClient(2, shm_pool, req_q, worker_events[2], range(32, 48))
-
-        # They read version -1 and raise RuntimeError
-        with pytest.raises(RuntimeError, match="Inference server encountered an error"):
-            # Trigger unbox check by setting completion_event and calling evaluate_leaves
-            worker_events[0].set()
-            shm_pool.req_ids[slots_w0] = c0.req_counter + 1
-            c0.evaluate_leaves(np.zeros((16, NUM_PLANES, 8, 8), dtype=np.float32), timeout=0.1)
-
-    finally:
+        # Stop server before probing client-side ZC-082 check so no fresh OOM
+        # request can confound the stale-slot version == -1 sentinel read.
         InferenceServer.predict_batch = orig_predict
         stop_event.set()
         req_q.put("STOP")
         server_thread.join(timeout=5)
+        assert not server_thread.is_alive()
+        oom_raised.clear()
+
+        # Clients reading the server-written -1 sentinel raise RuntimeError (ZC-082).
+        # Responder only echoes req_id and signals completion without touching
+        # shm_pool.versions, proving the -1 came from the earlier OOM drain.
+        c0 = ShmInferenceClient(0, shm_pool, req_q, worker_events[0], range(0, 16))
+
+        def _ack_without_overwriting_version():
+            _, slot_indices, req_id = req_q.get(timeout=2.0)
+            shm_pool.req_ids[slot_indices] = req_id
+            worker_events[0].set()
+
+        ack_thread = threading.Thread(target=_ack_without_overwriting_version)
+        ack_thread.start()
+        try:
+            with pytest.raises(RuntimeError, match="model_version=-1"):
+                c0.evaluate_leaves(np.zeros((16, NUM_PLANES, 8, 8), dtype=np.float32), timeout=2.0)
+        finally:
+            ack_thread.join(timeout=2)
+        assert not oom_raised.is_set()
+
+    finally:
+        InferenceServer.predict_batch = orig_predict
+        stop_event.set()
+        if server_thread.is_alive():
+            req_q.put("STOP")
+            server_thread.join(timeout=5)
         shm_pool.cleanup()
 
 
