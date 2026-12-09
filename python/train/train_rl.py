@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
+from python.model.chess_net import log_softmax_fp32
 from torch import nn
 from torch.optim import SGD
 
@@ -98,7 +99,7 @@ def _masked_policy_entropy(logits: torch.Tensor, mask: torch.Tensor) -> torch.Te
     differentiable).
     """
     # Execute log_softmax in float32 to prevent bfloat16 underflow on large negative logits (ZC-176)
-    log_probs = F.log_softmax(logits.float().masked_fill(~mask, _MASKED_LOGIT), dim=-1)
+    log_probs = log_softmax_fp32(logits.float().masked_fill(~mask, _MASKED_LOGIT), dim=-1)
     return -(log_probs.exp() * log_probs).sum(dim=-1).mean()
 
 

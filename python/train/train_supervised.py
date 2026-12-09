@@ -62,7 +62,7 @@ from python.data.dataset import (
     SourceAwareCombinedDataset,
     seed_worker,
 )
-from python.model.chess_net import ChessNet
+from python.model.chess_net import ChessNet, log_softmax_fp32
 
 logger = logging.getLogger(__name__)
 
@@ -323,7 +323,7 @@ def compute_policy_entropy(logits: torch.Tensor) -> float:
     """Compute mean Shannon entropy in nats across batch."""
     with torch.no_grad():
         probs = F.softmax(logits.float(), dim=-1)
-        log_probs = F.log_softmax(logits.float(), dim=-1)
+        log_probs = log_softmax_fp32(logits, dim=-1)
         entropy = -(probs * log_probs).sum(dim=-1).mean()
         return float(entropy.item())
 
@@ -386,7 +386,7 @@ def legal_masked_policy_loss(
             "data-integrity error, not something to smooth over."
         )
 
-    log_probs = F.log_softmax(logits.float(), dim=-1)
+    log_probs = log_softmax_fp32(logits, dim=-1)
     natural = -log_probs.gather(1, moves.unsqueeze(1)).squeeze(1)
     # Mean log-probability over legal actions only (per row).
     legal_mean = -(log_probs * legal_mask).sum(dim=1) / legal_counts
@@ -492,7 +492,7 @@ def train_step(
                     )
                 sharpened = policy_target.clamp_min(0) ** (1.0 / float(policy_target_temp))
                 policy_target = sharpened / sharpened.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-            log_policy = F.log_softmax(policy_logits.float(), dim=-1)
+            log_policy = log_softmax_fp32(policy_logits, dim=-1)
             policy_loss = -(policy_target * log_policy).sum(dim=-1).mean()
         else:
             policy_loss = legal_masked_policy_loss(
@@ -500,7 +500,7 @@ def train_step(
             )
 
         # Value loss: Cross-Entropy with soft WDL targets + mask for first 10 plies
-        log_wdl = F.log_softmax(wdl_logits.float(), dim=-1)
+        log_wdl = log_softmax_fp32(wdl_logits, dim=-1)
         ce_wdl = -(value_targets * log_wdl).sum(dim=-1)
 
         # Mask ply < 10 (no value loss) and tactical samples with untrusted value targets ([0, 0, 0])
@@ -650,7 +650,7 @@ def evaluate(
                 # Validation loss measures true cross-entropy without label smoothing (ZC-092),
                 # summed per-sample for exact averaging over the split.
                 policy_loss = F.cross_entropy(eval_logits, moves, reduction="sum")
-                log_wdl = F.log_softmax(wdl_logits.float(), dim=-1)
+                log_wdl = log_softmax_fp32(wdl_logits, dim=-1)
                 ce_wdl = -(value_targets * log_wdl).sum(dim=-1)
                 val_mask = ((plies >= 10) & (value_targets.sum(dim=-1) > 0)).float()
                 wdl_loss_sum = (ce_wdl * val_mask).sum().item()
