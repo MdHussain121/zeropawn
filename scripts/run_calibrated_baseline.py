@@ -60,7 +60,7 @@ def main() -> int:
         "--enable-book", dest="no_book", action="store_false", help="Enable opening book"
     )
     ap.add_argument(
-        "--cap-policy", default="exclude", choices=["exclude", "draw", "loss", "adjudicate"]
+        "--cap-policy", default="exclude", choices=list(MatchRunner.VALID_CAP_POLICIES)
     )
     args = ap.parse_args()
 

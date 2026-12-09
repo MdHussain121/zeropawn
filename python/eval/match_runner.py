@@ -705,6 +705,7 @@ class MatchWorkerContext:
 class MatchRunner:
     """Manages the 100-game match between ChessNet MCTS and Stockfish reference."""
 
+    VALID_CAP_POLICIES = ("exclude", "draw")
     use_book: bool = True
     opponent_use_book: bool = True
     book_path: Optional[str] = "data/openings/curated_book.json"
@@ -759,6 +760,10 @@ class MatchRunner:
         self.stockfish_elo = stockfish_elo
         self.reuse_tree = reuse_tree
         self.enable_value_adjudication = enable_value_adjudication
+        if cap_policy not in self.VALID_CAP_POLICIES:
+            raise ValueError(
+                f"Unknown cap_policy {cap_policy!r}; expected one of {self.VALID_CAP_POLICIES}."
+            )
         self.cap_policy = cap_policy
 
         if stockfish_path is None:

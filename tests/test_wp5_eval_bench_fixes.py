@@ -106,3 +106,37 @@ def test_s17_f03_ab_bench_does_not_mark_failed_or_timeout_as_done(
     assert not (out_dir / "timeout-A1" / "AB_DONE.json").exists()
     assert (out_dir / "timeout-A1" / "AB_FAILED.json").exists()
 
+
+def test_s18_f03_cap_policy_rejects_unimplemented_values(tmp_path: Path) -> None:
+    """S18-F03: MatchRunner and run_calibrated_baseline only accept exclude/draw cap policies."""
+    import torch.nn as nn
+    from python.eval.match_runner import MatchRunner
+
+    epd = tmp_path / "openings.epd"
+    epd.write_text("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\n", encoding="utf-8")
+    dummy_sf = tmp_path / "stockfish.exe"
+    dummy_sf.write_text("", encoding="utf-8")
+    dummy_model = nn.Linear(1, 1)
+
+    for bad_policy in ("loss", "adjudicate", "invalid"):
+        with pytest.raises(ValueError, match="cap_policy"):
+            MatchRunner(
+                model=dummy_model,
+                device="cpu",
+                stockfish_path=dummy_sf,
+                openings_path=epd,
+                use_book=False,
+                cap_policy=bad_policy,
+            )
+
+    # CLI parser in run_calibrated_baseline must also reject unimplemented policies
+    proc = subprocess.run(
+        [sys.executable, "scripts/run_calibrated_baseline.py", "--cap-policy", "loss"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    assert "invalid choice" in proc.stderr.lower()
+
+
