@@ -4,62 +4,69 @@ Canonical, repository-tracked statement of the neural-model interface. It
 exists because the same contract facts were previously spread across vault
 notes, audit reports, and code comments — including stale references (the
 removed `python/model/policy_inference.py`, the "8x8x19" plane-order
-phrasing). This file is authoritative for the current implementation; the
-legacy internal notes is the project's general documentation (read-only for agent
-sessions) and several vault notes pre-date the 2026-10-29/31 remediations.
+phrasing). This file is authoritative for the current implementation (updated
+2026-12-09 for the 2026-12-04 32-plane v2 / ADP-01..03, ADP-12 adoption); the
+legacy internal notes are the project's general documentation (read-only for
+agent sessions) and pre-date the 2026-10-29/31 and 2026-12-04 changes.
 
 Established by the 2026-10-31 model-architecture/inference remediation
 (branch `fix/model-inference-remediation-20261031`; findings M-1, M-2, L-1,
-L-2, L-3, I-1..I-5; audit baseline `main` @ `a2f348b`).
+L-2, L-3, I-1..I-5; audit baseline `main` @ `a2f348b`) and updated for the
+32-plane v2 architecture (`cpp/include/zeropawn/encoder.hpp`, `adoption.md`).
 
 ## 1. Model
 
 - Sole chess architecture: `ChessNet` in `python/model/chess_net.py`
-  (conv stem + 12 residual blocks x 128 filters). `Connect4Net` is a separate
-  game. The C++ extension performs **no neural arithmetic** — it provides
-  state encoding, move<->index mapping, and MCTS.
-- Trainable parameters: **8,624,931**. state_dict numel: **8,631,454**
-  (= params + 6,523 BatchNorm buffer elements, including
-  `num_batches_tracked`). Both figures are correct in their own units; the
-  difference is BatchNorm bookkeeping, not an architecture mismatch. The
-  registry's architecture fallback signature (`8_631_454`) is the
-  state_dict numel.
+  (conv stem + 12 residual blocks x 128 filters, `in_channels=32`, Conv73 policy
+  head, 256-unit WDL value head, moves-left auxiliary head). `Connect4Net` is a
+  separate game. The C++ extension performs **no neural arithmetic** — it
+  provides state encoding, move<->index mapping, and MCTS.
+- Parameter / `state_dict` numel signature: **4,393,289** (`in_channels=32`,
+  `docs/checkpoint_registry.json` `ckpt-12`, `python/model/checkpoint_registry.py`
+  fallback signature `4_393_289`). The superseded v1 19-plane architecture had
+  8,624,931 trainable parameters / 8,631,454 `state_dict` numel (now matching
+  only disqualified legacy artifacts such as `ckpt-11`).
 - `forward(x, legal_mask=None) -> (policy_logits (B,4672), wdl_logits (B,3))`
-  returns **raw logits**; no softmax inside the model.
+  returns **raw logits**; no softmax inside the model (`forward_with_aux` also
+  returns `moves_left (B, 1)`).
 
-## 2. Input contract (19 x 8 x 8, side-to-move perspective)
+## 2. Input contract (32 x 8 x 8, side-to-move perspective)
 
-Producer: `zeropawn_cpp.encode_state(game)` -> float32 `(19, 8, 8)`,
-plane-major. C++: `cpp/src/encoder.cpp`. Flattened boundary form (legacy
-batched path): row-major `(n, 1216)`, `plane*64 + r*8 + c`.
+Producer: `zeropawn_cpp.encode_state(game)` -> float32 `(32, 8, 8)`,
+plane-major (`cpp/include/zeropawn/encoder.hpp`: `NUM_PLANES = 32`,
+`STATE_SIZE = 2048`). C++: `cpp/src/encoder.cpp`. Flattened boundary form
+(legacy batched path): row-major `(n, 2048)`, `plane*64 + r*8 + c`.
 
-Orientation: own pieces are always planes 0-5; `r = rank` for White,
-`r = 7 - rank` for Black; files never flipped. Consequently a
-color-mirrored position ("White up a queen, White to move" vs "Black up a
-queen, Black to move") encodes to **identical** planes.
+Orientation: own pieces are always planes 0-5 (and 12-17 for `t=-1`);
+`r = rank` for White, `r = 7 - rank` for Black; files never flipped.
+Consequently a color-mirrored position ("White up a queen, White to move" vs
+"Black up a queen, Black to move") encodes to **identical** planes.
 
 | Planes | Content |
 |---|---|
-| 0-5 | own pieces P,N,B,R,Q,K (side to move) |
-| 6-11 | opponent pieces |
-| 12-15 | castling: own-KS, own-QS, opp-KS, opp-QS (side-to-move relative) |
-| 16 | en-passant target square — **written only when an en-passant capture is actually legal** |
-| 17 | halfmove clock / 100.0 (broadcast over the plane) |
-| 18 | one-fold repetition flag (`is_repetition(1)`) — **requires move history** |
+| 0-5 | own pieces P,N,B,R,Q,K at `t=0` (side to move) |
+| 6-11 | opponent pieces at `t=0` |
+| 12-17 | own pieces P,N,B,R,Q,K at `t=-1` (previous ply, current STM perspective; 0 if unavailable) |
+| 18-23 | opponent pieces at `t=-1` (0 if unavailable) |
+| 24-27 | castling: own-KS, own-QS, opp-KS, opp-QS (side-to-move relative) |
+| 28 | en-passant target square — **written only when an en-passant capture is actually legal** |
+| 29 | halfmove clock / 100.0 (broadcast over the plane) |
+| 30 | one-fold repetition flag (`is_repetition(1)`) — **requires move history** |
+| 31 | history-presence mask (`1.0` across all 64 squares when `t=-1` history is present, `0.0` otherwise) |
 
 Two contract points that external tooling gets wrong:
 
-1. **Plane 16 is not raw-FEN en passant.** The chess library normalizes
+1. **Plane 28 is not raw-FEN en passant.** The chess library normalizes
    obsolete ep fields on move application, so after `1.e4` the FEN still
-   says `e3` but plane 16 is empty (no capturer exists); after
-   `1.e4 c5 2.e5 d5` plane 16 is set (d6 capturable). Pinned by
+   says `e3` but plane 28 is empty (no capturer exists); after
+   `1.e4 c5 2.e5 d5` plane 28 is set (d6 capturable). Pinned by
    `tests/test_encoder.py::test_ep_plane_written_only_for_capturable_en_passant`.
-2. **Plane 18 needs history.** Any consumer holding a live game object MUST
+2. **Plane 30 needs history.** Any consumer holding a live game object MUST
    pass that object to the encoder. Rebuilding the position with
-   `ChessGame(game.get_fen())` erases history and zeroes plane 18
-   (2026-10-31 audit M-1; the fixed 2026-10-26 H-2 class). All play paths
-   (UCI, match runner, puzzles library, and the CLI `match live` /
-   `match human` / `puzzles solve` callbacks via
+   `ChessGame(game.get_fen())` erases history and zeroes plane 30
+   (2026-10-31 audit M-1; the fixed 2026-10-26 H-2 class; updated to plane 30 in
+   ADP-02). All play paths (UCI, match runner, puzzles library, and the CLI
+   `match live` / `match human` / `puzzles solve` callbacks via
    `python/cli/eval_callbacks.py`) encode the passed game directly; pinned by
    `tests/test_repetition_plane_parity.py`, `tests/test_repetition_play_path.py`,
    and `tests/test_cli_eval_path_history.py`.
@@ -117,13 +124,15 @@ and `models.get_default_model_path` both delegate to it). Policy:
    `zeropawn search` runs the uniform-policy evaluator and says so; UCI
    starts model-less (uniform evaluator) only with a warning log.
 
-As of this writing the designated default is
-`models/checkpoints_baseline_20261031/best_model.pt`
-(sha256 `01cead16a445f5a2...`, registry `ckpt-10-supervised_baseline_20261031`,
-step 4802). The historical `checkpoints_scaled/latest_checkpoint.pt` and
-`checkpoints_finetune/latest_checkpoint.pt` are **disqualified**
-(`superseded_value_head`, SLQ-01) and can never be a default; they remain on
-disk for archaeology only.
+As of this writing (2026-12-09) the designated default is
+`models/checkpoints_scaled_5ep/best_model.pt`
+(sha256 `92f88d75a4c02cb8...`, registry `ckpt-12-supervised_scaled_5ep_20261204`,
+epoch 4, step 33304, 32-plane v2). The former default
+`models/checkpoints_baseline_20261031/best_model.pt` (`ckpt-10`) is
+missing-from-disk/un-designated, and the historical
+`checkpoints_scaled/latest_checkpoint.pt`, `checkpoints_finetune/latest_checkpoint.pt`,
+and `ckpt-11` (`8,631,454` params) are **disqualified** and can never be a
+default.
 
 ## 5. Vault references known to be stale (vault is read-only)
 
