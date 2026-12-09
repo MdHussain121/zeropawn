@@ -1,17 +1,10 @@
 """Stockfish value target generation and blending.
 
-Calculates Stockfish evaluations at a fixed node limit, converts centipawns
-to a win/draw/loss distribution using a smooth logistic model, and blends 50/50
-with the recorded game outcome.
+Calculates Stockfish evaluations at a fixed node limit, uses native
+``UCI_ShowWDL`` probabilities when available (or converts centipawns to a
+win/draw/loss distribution via :func:`centipawns_to_wdl`), and blends with the
+recorded game outcome (:func:`blend_targets`, default 50/50):
 
-Logistic Formula:
-  P_win_raw  = 1.0 / (1.0 + exp(-cp / 200.0))
-  P_loss_raw = 1.0 / (1.0 + exp(+cp / 200.0))
-  P_draw_raw = 0.5 * exp(- (cp / 150.0)^2)
-  S = P_win_raw + P_draw_raw + P_loss_raw
-  W = P_win_raw / S,  D = P_draw_raw / S,  L = P_loss_raw / S
-
-Blended Target:
   y_blended = 0.5 * [W, D, L]_sf + 0.5 * [W, D, L]_game
 """
 
@@ -141,8 +134,6 @@ def blend_targets(
             return np.array([0.0, 1.0, 0.0], dtype=np.float32)
         elif outcome == 4:  # Loss
             return np.array([0.0, 0.0, 1.0], dtype=np.float32)
-        elif outcome <= 2:
-            return outcome_to_one_hot(outcome)
         # An unmapped Syzygy outcome (e.g. the 255 unavailable sentinel) has no
         # tablebase label. Falling through used to label it with the shallow
         # Stockfish WDL and teach the net that a proven win is a draw (ZC-071).
@@ -232,7 +223,11 @@ class StockfishEvaluator:
             return None
         # Fast exit if process died and no lines remain (ZC-067)
         if self.proc.poll() is not None and self._line_queue.empty():
-            return None
+            reader = getattr(self, "_reader_thread", None)
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=0.2)
+            if self._line_queue.empty():
+                return None
         try:
             return self._line_queue.get(timeout=timeout)
         except queue.Empty:
@@ -291,8 +286,7 @@ class StockfishEvaluator:
         if self.is_alive():
             self._send_cmd("setoption name Clear Hash")
             self._send_cmd("isready")
-            if hasattr(self, "_wait_for"):
-                self._wait_for("readyok", timeout=5.0)
+            self._wait_for("readyok", timeout=5.0)
             self.flush_queue()
 
     @staticmethod
@@ -783,6 +777,8 @@ def generate_value_targets_for_dataset(
         # ply parity is only valid for PGN-rooted game rows.
         stm_path = dir_path / "stm.bin"
         stms = np.fromfile(stm_path, dtype=np.uint8) if stm_path.is_file() else None
+        if stms is not None and len(stms) < num_samples:
+            raise RuntimeError(f"stm.bin has {len(stms)} entries, expected {num_samples}")
 
         if resuming:
             pending_mask = done_mask[subset_indices] == 0
@@ -977,7 +973,12 @@ def main() -> None:
     parser.add_argument(
         "--subset", type=int, default=50000, help="Number of positions to evaluate."
     )
-    parser.add_argument("--nodes", type=int, default=10000, help="Nodes per position.")
+    parser.add_argument(
+        "--nodes",
+        type=int,
+        default=10000,
+        help="Nodes per position (CLI default: 10000; library default: 50000).",
+    )
     parser.add_argument("--threads", type=int, default=1, help="Stockfish threads.")
     parser.add_argument("--workers", type=int, default=1, help="Parallel Stockfish worker processes.")
     parser.add_argument("--multipv", type=int, default=1, help="Stockfish MultiPV count.")

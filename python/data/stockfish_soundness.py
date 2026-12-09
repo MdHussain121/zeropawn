@@ -178,14 +178,13 @@ class StockfishSoundnessEvaluator:
         if move not in parent_board.legal_moves:
             raise ValueError(f"Move {move.uci()} is not legal in {parent_board.fen()}")
 
+        from python.data.stockfish_eval import make_stockfish_cache_key
+
         nodes_budget = max(MIN_SOUNDNESS_NODES, nodes if nodes is not None else self.nodes)
         # The threshold is part of the cached answer: `sound` is computed against
         # ``allowable_drop_cp``, so a different threshold must not reuse the
         # previous verdict (ZC-070).
-        cache_key = (
-            f"{parent_board.epd(en_passant='pawns')}_{parent_board.halfmove_clock}"
-            f"_{move.uci()}_{nodes_budget}"
-        )
+        cache_key = make_stockfish_cache_key(parent_board, move=move, nodes=nodes_budget)
 
         if cache_key in self.cache:
             entry = self.cache[cache_key]
@@ -207,7 +206,7 @@ class StockfishSoundnessEvaluator:
 
         # Resolve parent position score for drop measurement (ZC-065)
         if parent_eval_cp is None:
-            parent_cache_key = f"{parent_board.epd(en_passant='pawns')}_{parent_board.halfmove_clock}_pos_{nodes_budget}"
+            parent_cache_key = make_stockfish_cache_key(parent_board, move=None, nodes=nodes_budget)
             if parent_cache_key in self.cache:
                 parent_eval_cp = self.cache[parent_cache_key]["cp"]
             else:
