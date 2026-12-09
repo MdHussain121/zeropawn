@@ -231,14 +231,16 @@ def test_zc215_match_runner_plays_opponent_book_move(tmp_path: Path):
 
 def test_zc216_head_to_head_architecture_inference(tmp_path: Path):
     """ZC-216: run_head_to_head.load_model infers non-default architecture from raw state dict and metadata."""
-    from scripts.run_head_to_head import _infer_arch, load_model
+    from python.model.checkpoint_loader import infer_chessnet_arch, unwrap_checkpoint_state
+    from scripts.run_head_to_head import load_model
 
     # 1. Scaled model (6 blocks, 64 filters)
     model_custom = ChessNet(num_blocks=6, num_filters=64)
 
     # Test raw state dict (no metadata dictionary)
     raw_sd = model_custom.state_dict()
-    blocks, filters = _infer_arch(raw_sd)
+    sd, md = unwrap_checkpoint_state(raw_sd)
+    blocks, filters, _ = infer_chessnet_arch(sd, md)
     assert blocks == 6
     assert filters == 64
 
@@ -248,7 +250,8 @@ def test_zc216_head_to_head_architecture_inference(tmp_path: Path):
         "num_blocks": 6,
         "num_filters": 64,
     }
-    blocks, filters = _infer_arch(wrapped_ckpt)
+    sd_w, md_w = unwrap_checkpoint_state(wrapped_ckpt)
+    blocks, filters, _ = infer_chessnet_arch(sd_w, md_w)
     assert blocks == 6
     assert filters == 64
 

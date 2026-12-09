@@ -1057,6 +1057,11 @@ class ResolvedConfiguration:
             return self.records.get(ALIAS_MAP[key_or_alias].key)
         return None
 
+    def is_explicitly_supplied(self, key_or_alias: str) -> bool:
+        """Return True if canonical key or alias was explicitly supplied via CLI."""
+        rec = self.get_record(key_or_alias)
+        return rec is not None and rec.source == "cli"
+
     def as_dict(self) -> Dict[str, Any]:
         """Flattened dict of canonical keys and their effective values."""
         return {k: r.effective_value for k, r in self.records.items()}

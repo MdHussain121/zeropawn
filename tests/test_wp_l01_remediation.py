@@ -160,5 +160,5 @@ def test_zc304_contributing_test_path():
     content = contrib.read_text(encoding="utf-8")
 
     assert "python cli.py build test" in content
-    assert "build_zeropawn" in content
+    assert "build/cmake-default" in content
     assert "build/cmake/cpp/zeropawn_tests" not in content
