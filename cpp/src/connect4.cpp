@@ -1,6 +1,5 @@
 #include "zeropawn/connect4.hpp"
 #include <cstring>
-#include <algorithm>
 
 namespace zeropawn {
 
@@ -161,6 +160,9 @@ void Connect4::encode_state(float* out) const {
 }
 
 std::string Connect4::action_to_string(int action) const {
+    if (action < 0 || action >= COLS) {
+        return "";
+    }
     return std::to_string(action);
 }
 

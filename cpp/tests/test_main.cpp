@@ -23,6 +23,7 @@
 void test_stub() {
     const char* v = zeropawn::version();
     TEST_CHECK(v != nullptr, "version string not null");
+    TEST_CHECK(std::string(v) == "0.1.0", "version() must match pyproject.toml (0.1.0)");
     std::cout << "[PASS] version() = " << v << "\n";
 }
 
@@ -157,13 +158,14 @@ void test_mcts() {
     struct MateCase {
         std::string fen;
         std::string mate_move;
+        std::string alt_move = "";
     };
 
     std::vector<MateCase> mate_cases = {
         {"r1bqkb1r/pppp1ppp/2n5/4p3/2B1n3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 0 1", "f3f7"},
         {"rnbqkbnr/ppppp2p/8/5pp1/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1", "d1h5"},
         {"6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1", "e1e8"},
-        {"8/8/8/8/8/5K2/4Q3/7k w - - 0 1", "e2g2"},
+        {"8/8/8/8/8/5K2/4Q3/7k w - - 0 1", "e2g2", "e2f1"},
         {"7k/5K2/8/8/8/8/8/R7 w - - 0 1", "a1h1"},
         // Black to move mate-in-1 cases
         {"rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2", "d8h4"},
@@ -181,8 +183,10 @@ void test_mcts() {
         zeropawn::ChessGame game(mate_cases[i].fen);
         auto res = mcts.search(game, 200, dummy_eval);
         std::string found_move = game.action_to_string(res.best_action);
-        if (i == 3) {
-            TEST_CHECK(found_move == "e2g2" || found_move == "e2f1", "Mate 4 not found");
+        if (!mate_cases[i].alt_move.empty()) {
+            TEST_CHECK(found_move == mate_cases[i].mate_move ||
+                           found_move == mate_cases[i].alt_move,
+                       "Mate move mismatch (with alt)");
         } else {
             TEST_CHECK(found_move == mate_cases[i].mate_move, "Mate move mismatch");
         }
@@ -1259,11 +1263,11 @@ void test_abort_fn_stops_search() {
     };
 
     int polls = 0;
-    zeropawn::AbortFn abort = [&polls]() {
+    zeropawn::AbortFn abort_fn = [&polls]() {
         polls++;
         return polls > 2;  // abort on the 3rd poll (sim 64)
     };
-    auto res = mcts.search(game, 10000, eval_fn, nullptr, abort);
+    auto res = mcts.search(game, 10000, eval_fn, nullptr, abort_fn);
     TEST_CHECK(res.new_simulations > 0 && res.new_simulations <= 64, "aborted search reports actual sims (<= 64)");
     TEST_CHECK(polls > 2, "abort predicate was triggered");
 
@@ -1601,6 +1605,8 @@ void test_chess_rules_remediation() {
 }
 
 void test_zc052() {
+    // Guards chess_game.cpp / encoder.cpp (move_to_index, uciToMove) which
+    // rely on chess::Square::NO_SQ reporting !is_valid().
     chess::Square sq(chess::Square::underlying::NO_SQ);
     TEST_CHECK(!sq.is_valid(), "NO_SQ must not be valid");
     std::cout << "[PASS] test_zc052\n";
@@ -1771,6 +1777,117 @@ void test_aggregate_zero_visits_reports_no_action() {
     std::cout << "[PASS] test_aggregate_zero_visits_reports_no_action\n";
 }
 
+// Note (S02-F02): pybind11 bindings contracts (evaluator shapes, dtypes,
+// GIL release, arg dispatch) are owned by the Python test suite.
+void test_wp_wave2a_cpp_fixes() {
+    // S02-F05: Connect4::action_to_string returns "" for out-of-range actions
+    {
+        zeropawn::Connect4 c4;
+        TEST_CHECK(c4.action_to_string(-1) == "", "Connect4 action_to_string(-1) == \"\"");
+        TEST_CHECK(c4.action_to_string(c4.num_actions()) == "", "Connect4 action_to_string(7) == \"\"");
+        TEST_CHECK(c4.action_to_string(0) == "0", "Connect4 action_to_string(0) == \"0\"");
+    }
+
+    // S01-F02: max_depth_reached updated in internal-batched search() and search_batched()
+    {
+        zeropawn::ChessGame game;
+        zeropawn::MCTSConfig cfg;
+        cfg.batch_size = 4;
+        cfg.add_noise = false;
+        cfg.seed = 42;
+        zeropawn::MCTS mcts(cfg);
+        auto eval_fn = [](const zeropawn::Game& g) -> zeropawn::EvalOut {
+            zeropawn::EvalOut out;
+            out.policy.assign(g.num_actions(), 1.0f / static_cast<float>(g.num_actions()));
+            out.value = 0.0f;
+            return out;
+        };
+        auto res_ib = mcts.search(game, 32, eval_fn);
+        TEST_CHECK(res_ib.max_depth_reached >= 1,
+                   "internal-batched search() must update max_depth_reached");
+
+        auto raw_eval = [](const std::vector<float>&, int n)
+            -> std::pair<std::vector<float>, std::vector<float>> {
+            return {std::vector<float>(static_cast<size_t>(n) * 4672, 1.0f / 4672.0f),
+                    std::vector<float>(static_cast<size_t>(n), 0.0f)};
+        };
+        auto res_sb = mcts.search_batched(game, 32, raw_eval, 4);
+        TEST_CHECK(res_sb.max_depth_reached >= 1,
+                   "search_batched() must update max_depth_reached");
+    }
+
+    // S01-F05: terminal-root early returns size action_values to num_actions()
+    {
+        // Fool's mate position (terminal checkmate)
+        zeropawn::ChessGame mate_pos("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3");
+        TEST_CHECK(mate_pos.is_terminal(), "mate_pos must be terminal");
+        zeropawn::MCTSConfig cfg;
+        zeropawn::MCTS mcts(cfg);
+        auto eval_fn = [](const zeropawn::Game& g) -> zeropawn::EvalOut {
+            zeropawn::EvalOut out;
+            out.policy.assign(g.num_actions(), 1.0f / static_cast<float>(g.num_actions()));
+            return out;
+        };
+        auto res_s = mcts.search(mate_pos, 10, eval_fn);
+        TEST_CHECK(static_cast<int>(res_s.action_values.size()) == mate_pos.num_actions(),
+                   "search() terminal early return must size action_values");
+
+        auto raw_eval = [](const std::vector<float>&, int n)
+            -> std::pair<std::vector<float>, std::vector<float>> {
+            return {std::vector<float>(static_cast<size_t>(n) * 4672, 0.0f),
+                    std::vector<float>(static_cast<size_t>(n), 0.0f)};
+        };
+        auto res_sb = mcts.search_batched(mate_pos, 10, raw_eval, 4);
+        TEST_CHECK(static_cast<int>(res_sb.action_values.size()) == mate_pos.num_actions(),
+                   "search_batched() terminal early return must size action_values");
+    }
+
+    // S01-F06: search_batched() rejects re-entrancy
+    {
+        zeropawn::Connect4 c4;
+        zeropawn::MCTSConfig cfg;
+        zeropawn::MCTS mcts(cfg);
+        bool reentered_threw = false;
+        zeropawn::RawBatchEvaluator reentrant_eval;
+        reentrant_eval = [&](const std::vector<float>&, int n)
+            -> std::pair<std::vector<float>, std::vector<float>> {
+            try {
+                mcts.search_batched(c4, 1, reentrant_eval, 1);
+            } catch (const std::runtime_error&) {
+                reentered_threw = true;
+            }
+            return {std::vector<float>(static_cast<size_t>(n) * c4.num_actions(),
+                                       1.0f / static_cast<float>(c4.num_actions())),
+                    std::vector<float>(static_cast<size_t>(n), 0.0f)};
+        };
+        mcts.search_batched(c4, 4, reentrant_eval, 2);
+        TEST_CHECK(reentered_threw, "search_batched() must throw on re-entrancy");
+    }
+
+    // S02-F02: search_batched() over Connect4 (state_size=126, num_actions=7)
+    {
+        zeropawn::Connect4 c4;
+        zeropawn::MCTSConfig cfg;
+        cfg.seed = 7;
+        zeropawn::MCTS mcts(cfg);
+        auto c4_batch_eval = [&](const std::vector<float>& flat, int n)
+            -> std::pair<std::vector<float>, std::vector<float>> {
+            TEST_CHECK(static_cast<int>(flat.size()) == n * c4.state_size(),
+                       "Connect4 flat batch size must equal n * state_size");
+            return {std::vector<float>(static_cast<size_t>(n) * c4.num_actions(),
+                                       1.0f / static_cast<float>(c4.num_actions())),
+                    std::vector<float>(static_cast<size_t>(n), 0.0f)};
+        };
+        auto res = mcts.search_batched(c4, 16, c4_batch_eval, 4);
+        TEST_CHECK(static_cast<int>(res.action_visits.size()) == c4.num_actions(),
+                   "Connect4 search_batched action_visits size == 7");
+        TEST_CHECK(res.best_action >= 0 && res.best_action < c4.num_actions(),
+                   "Connect4 search_batched best_action in [0, 7)");
+    }
+
+    std::cout << "[PASS] test_wp_wave2a_cpp_fixes\n";
+}
+
 int main() {
     test_stub();
     test_board_basics();
@@ -1805,6 +1922,7 @@ int main() {
     test_zc043_offboard_uci_rejected();
     test_zc044_dirichlet_reapplied_when_subtree_becomes_root();
     test_zc045_max_nodes_cap_preserves_result();
+    test_wp_wave2a_cpp_fixes();
     std::cout << "\nAll C++ tests passed successfully.\n";
     return 0;
 }

@@ -13,7 +13,9 @@ target_include_directories(zeropawn_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/chess-library
 )
-target_compile_features(zeropawn_core PUBLIC cxx_std_17)
+target_compile_options(zeropawn_core PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra>
+)
 
 # ── pybind11 module ──────────────────────────────────────────────────
 if(ZEROPAWN_BUILD_PYTHON)
