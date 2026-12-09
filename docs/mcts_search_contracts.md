@@ -12,12 +12,12 @@ ZeroPawn's search is implemented in native C++ (`cpp/src/mcts.cpp`, exposed as `
 
 1. **Serial Path (`zeropawn_cpp.MCTS.search` with `batch_size <= 1`)**:
    - Single simulation per step.
-   - Immediate leaf evaluation via Python callback `Evaluator(game) -> (policy, value)`.
+   - Immediate leaf evaluation via Python callback `Evaluator(game) -> (policy, value)` or `(policy, value, moves_left)` (`EvalOut {policy, value, moves_left}`; `mlh_weight=0` is bit-identical to 2-tuple).
    - Used by UCI default, self-play serial mode, match runner, puzzles, and CLI search.
 
 2. **Internal-Batched Path (`zeropawn_cpp.MCTS.search` with `batch_size > 1`)**:
    - Gathers up to $B$ candidate rollouts using virtual loss to encourage diversity.
-   - Evaluates leaves in a single batched call via `BatchEvaluator(list[Game]) -> list[(policy, value)]`.
+   - Evaluates leaves in a single batched call via `BatchEvaluator(list[Game]) -> list[(policy, value)]` or `list[(policy, value, moves_left)]`.
    - Collision detection (`pending_expansions`) prevents duplicate expansion within the same batch.
    - Supports subtree reuse (`reuse_tree=True`).
    - Used by UCI when `BatchSize > 1` or `SearchMode=batched`, and match runner with `--batch-size auto`.
@@ -30,7 +30,7 @@ ZeroPawn's search is implemented in native C++ (`cpp/src/mcts.cpp`, exposed as `
    - Used by self-play worker in `search_mode="batched"`.
 
 ### Dead Code Classification
-- `python/eval/batched.py` is a legacy standalone reference module detailing the raw-planes protocol. It has zero production importers (pinned by regression tests) and is preserved strictly for protocol reference.
+- `python/eval/batched.py` (the legacy standalone raw-planes reference module) has been retired and deleted (pinned by `tests/test_selfplay_replay_remediation.py`).
 
 ---
 
@@ -44,7 +44,7 @@ Where:
 - $N(s, b)$ is the edge visit count.
 - $V(s, a_i)$ is the active virtual loss count.
 - The exploration $\sqrt{\sum N}$ term excludes in-flight virtual losses.
-- $c_{\text{puct}} = 2.0$ (locked baseline parameter; no dynamic scaling).
+- $c_{\text{puct}} = 2.0$ (flat baseline default; adaptive schedule `adaptive_cpuct`, `cpuct_base=38739`, `cpuct_factor=3.894` available as opt-in in `cpp/include/zeropawn/mcts.hpp`).
 
 ### Q-Value & FPU Formulation
 
