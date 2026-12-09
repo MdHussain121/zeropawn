@@ -249,20 +249,49 @@ def test_zc134_deterministic_selfplay_bit_identical():
 # ── ZC-135: Mid-Epoch Resume DataLoader Fast-Forward ─────────────────────────
 
 
-def test_zc135_mid_epoch_resume_fast_forward_batch_idx(tmp_path):
-    """Verify supervised training checkpoint restores batch_idx and fast-forwards DataLoader."""
-    from python.train.train_supervised import save_checkpoint, train_supervised
+def test_zc135_mid_epoch_resume_fast_forward_batch_idx(tmp_path, monkeypatch):
+    """Verify supervised training checkpoint restores batch_idx and fast-forwards
+    the DataLoader (the real skip loop in train_supervised).
+
+    The old body only pinned the checkpointed batch_idx field and never resumed
+    (audit S23-F04). This now drives the real resume path on a tiny dataset and
+    observes which batches reach train_step."""
+    from types import SimpleNamespace
+
+    from python.constants import PLANES_SHAPE
+    from python.data.build_dataset import save_dataset_split
     from python.model.chess_net import ChessNet
+    from python.train.train_supervised import save_checkpoint, train_supervised
+    import python.train.train_supervised as ts_module
+    from python.model.checkpoint_schema import build_run_metadata
 
     model = ChessNet(num_blocks=1, num_filters=8)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    # The trainer builds a 2-group AdamW (decay / no-decay); the fixture
+    # checkpoint must match that group structure or resume refuses to load.
+    decay_params: list = []
+    no_decay_params: list = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim <= 1 or name.endswith(".bias"):
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": 1e-4},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
+        lr=1e-4,
+    )
 
     class DummyScheduler:
         def state_dict(self):
             return {"current_step": 2, "warmup_steps": 0, "total_steps": 100, "base_lr": 1e-4, "min_lr": 1e-6}
 
     ckpt_path = tmp_path / "checkpoint_step_2.pt"
-    # Save checkpoint mid-epoch at step 2, epoch 0, batch_idx 2
+    # Save checkpoint mid-epoch at step 2, epoch 0, batch_idx 2. The run-status
+    # ledger (CKP-01) is required by the current resume contract.
     save_checkpoint(
         checkpoint_path=ckpt_path,
         model=model,
@@ -274,11 +303,73 @@ def test_zc135_mid_epoch_resume_fast_forward_batch_idx(tmp_path):
         num_blocks=1,
         num_filters=8,
         batch_idx=2,
+        run_metadata=build_run_metadata(run_type="supervised", seed=7),
     )
 
     loaded = torch.load(ckpt_path, weights_only=True)
     assert loaded["batch_idx"] == 2
     assert loaded["metadata"]["batch_idx"] == 2
+
+    # ── Behavioral fast-forward leg: resume from the mid-epoch checkpoint ──
+    def make_rows(n):
+        return [
+            SimpleNamespace(
+                planes=np.zeros(PLANES_SHAPE, dtype=np.float32),
+                move_idx=0,
+                outcome=0,
+                game_id=i,
+                ply=1,
+                pos_hash=0,
+                legal_mask=np.packbits(np.ones(4672, dtype=bool)),
+                stm=0,
+                plies_left=-1,  # Adoption ADP-13: MLH target (-1 = not computed)
+            )
+            for i in range(n)
+        ]
+
+    train_dir = tmp_path / "ff_train"
+    val_dir = tmp_path / "ff_val"
+    save_dataset_split(train_dir, make_rows(32), "train")
+    save_dataset_split(val_dir, make_rows(8), "val")
+
+    # Spy on the module-level train_step (window boundary): record how many
+    # optimizer windows execute while the real training step runs untouched.
+    real_train_step = ts_module.train_step
+    recorded: list[int] = []
+
+    def spy(*args, **kwargs):
+        batch = kwargs.get("batch", args[1] if len(args) > 1 else None)
+        recorded.append(int(batch["game_id"].numel()))
+        return real_train_step(*args, **kwargs)
+
+    monkeypatch.setattr(ts_module, "train_step", spy)
+
+    train_supervised(
+        train_dir=train_dir,
+        val_dir=val_dir,
+        batch_size=8,
+        micro_batch_size=8,
+        base_lr=1e-4,
+        warmup_steps=0,
+        epochs=1,
+        checkpoint_dir=tmp_path / "ff_ckpt",
+        log_dir=tmp_path / "ff_runs",
+        num_blocks=1,
+        num_filters=8,
+        num_workers=0,
+        gpu_resident=False,
+        allow_uncertified_data=True,
+        verify_identity="none",
+        resume_path=str(ckpt_path),
+    )
+
+    # 32 samples / batch 8 -> 4 batches in epoch 0. Resuming at batch_idx=2
+    # must skip batches 0 and 1: exactly 2 train_step windows execute.
+    assert len(recorded) == 2, (
+        f"resume at batch_idx=2 must fast-forward batches 0-1 "
+        f"(expected 2 train_step windows of 8, got {len(recorded)}: sizes {recorded})"
+    )
+    assert all(size == 8 for size in recorded)
 
 
 # ── ZC-136: Thread-Safe MetricsTracker Under Concurrency ───────────────────────
