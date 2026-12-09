@@ -14,8 +14,10 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import os
 import random
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +61,9 @@ def _strip_ply_suffix(puzzle_id: str) -> str:
     return puzzle_id
 
 
+_QUARANTINE_CACHE: dict[tuple[tuple[str, int], ...], set[str]] = {}
+
+
 def load_benchmark_quarantine_ids(
     benchmark_path: Optional[Union[str, Path]] = None,
 ) -> set[str]:
@@ -68,7 +73,6 @@ def load_benchmark_quarantine_ids(
     certified_benchmark.csv, lichess_puzzles_1000_1200_1600.csv, or the specified
     benchmark_path, ensuring benchmark evaluation suites are never contaminated.
     """
-    exclude_ids: set[str] = set()
     candidate_paths: list[Path] = []
     if benchmark_path:
         candidate_paths.append(Path(benchmark_path))
@@ -91,6 +95,14 @@ def load_benchmark_quarantine_ids(
             if p not in candidate_paths:
                 candidate_paths.append(p)
 
+    cache_key = tuple(
+        (str(p), p.stat().st_mtime_ns if p.is_file() else -1) for p in candidate_paths
+    )
+    cached = _QUARANTINE_CACHE.get(cache_key)
+    if cached is not None:
+        return set(cached)
+
+    exclude_ids: set[str] = set()
     for p in candidate_paths:
         if p.exists() and p.is_file():
             try:
@@ -106,6 +118,7 @@ def load_benchmark_quarantine_ids(
             except Exception as exc:
                 logger.warning("Failed to load benchmark exclusions from %s: %s", p, exc)
 
+    _QUARANTINE_CACHE[cache_key] = set(exclude_ids)
     return exclude_ids
 
 
@@ -129,6 +142,7 @@ def ensure_puzzle_dataset(
     max_rd: int = 100,
     benchmark_path: Optional[Path] = DEFAULT_BENCHMARK_PATH,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    upper_exclusive: bool = False,
 ) -> Path:
     """Ensure the puzzle dataset exists locally. If missing or incomplete, stream from Lichess."""
     path = Path(csv_path)
@@ -196,46 +210,63 @@ def ensure_puzzle_dataset(
         ]
 
     logger.info("Connecting to %s ...", LICHESS_PUZZLE_STREAM_URL)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        dctx = zstandard.ZstdDecompressor()
-        text_stream = io.TextIOWrapper(dctx.stream_reader(resp), encoding="utf-8")
-        reader = csv.reader(text_stream)
-        next(reader, None)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            dctx = zstandard.ZstdDecompressor()
+            text_stream = io.TextIOWrapper(dctx.stream_reader(resp), encoding="utf-8")
+            reader = csv.reader(text_stream)
+            next(reader, None)
 
-        for row in reader:
-            if not row or len(row) < 7:
-                continue
-            pid = row[0]
-            if pid in exclude_ids:
-                continue
+            for row in reader:
+                if not row or len(row) < 7:
+                    continue
+                pid = row[0]
+                if pid in exclude_ids:
+                    continue
 
-            try:
-                rating = int(row[3])
-                rd = int(row[4]) if len(row) > 4 and row[4] else 0
-                pop = int(row[5]) if len(row) > 5 and row[5] else 0
-                plays = int(row[6]) if len(row) > 6 and row[6] else 0
-            except ValueError:
-                continue
+                try:
+                    rating = int(row[3])
+                    rd = int(row[4]) if len(row) > 4 and row[4] else 0
+                    pop = int(row[5]) if len(row) > 5 and row[5] else 0
+                    plays = int(row[6]) if len(row) > 6 and row[6] else 0
+                except ValueError:
+                    continue
 
-            if (
-                min_rating <= rating <= max_rating
-                and rd <= max_rd
-                and pop >= min_popularity
-                and plays >= min_plays
-            ):
-                moves = row[2].split()
-                if len(moves) >= 2:
-                    collected_rows.append(row)
-                    exclude_ids.add(pid)
-                    if progress_callback and len(collected_rows) % 100 == 0:
-                        progress_callback(len(collected_rows), target_count)
-                    if len(collected_rows) >= target_count:
-                        break
+                rating_ok = (
+                    (min_rating <= rating < max_rating)
+                    if upper_exclusive
+                    else (min_rating <= rating <= max_rating)
+                )
+                if (
+                    rating_ok
+                    and rd <= max_rd
+                    and pop >= min_popularity
+                    and plays >= min_plays
+                ):
+                    moves = row[2].split()
+                    if len(moves) >= 2:
+                        collected_rows.append(row)
+                        exclude_ids.add(pid)
+                        if progress_callback and len(collected_rows) % 100 == 0:
+                            progress_callback(len(collected_rows), target_count)
+                        if len(collected_rows) >= target_count:
+                            break
+    except (urllib.error.URLError, OSError, TimeoutError, zstandard.ZstdError) as exc:
+        logger.warning("Puzzle stream download failed (%s); keeping %d existing rows.", exc, len(collected_rows))
+        if path.exists():
+            return path
+        if not collected_rows:
+            raise RuntimeError(f"Puzzle download failed and no local cache exists at {path}: {exc}") from exc
 
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        writer.writerows(collected_rows)
+    tmp_path = path.with_suffix(".csv.tmp")
+    try:
+        with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(header)
+            writer.writerows(collected_rows)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
     logger.info("Saved %d filtered puzzles to %s", len(collected_rows), path)
     return path
@@ -246,6 +277,7 @@ def load_puzzle_items(
     limit: Optional[int] = None,
     expand_solver_plies: int = 0,
     quarantine_benchmark: bool = True,
+    offset: int = 0,
 ) -> list[PuzzleItem]:
     """Parse CSV puzzles into PuzzleItem dataclasses.
 
@@ -267,11 +299,15 @@ def load_puzzle_items(
     with open(path, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
         next(reader, None)
+        skipped_base = 0
         for row in reader:
             if not row or len(row) < 3:
                 continue
             pid = row[0].strip()
             if pid in quarantine_ids:
+                continue
+            if skipped_base < offset:
+                skipped_base += 1
                 continue
             fen = row[1]
             moves = row[2].split()
@@ -494,9 +530,14 @@ class MistakeLearner:
         # Interleave mistakes and anchors
         self._sample_rng.shuffle(training_samples)
 
-        # Validate move legality before masking (ZC-213)
+        # Validate move legality and build legal_mask in one pass (reuse precomputed mask when present)
         valid_training_samples = []
+        legal_masks = []
         for m in training_samples:
+            if len(m) >= 4 and m[3] is not None:
+                valid_training_samples.append(m)
+                legal_masks.append(m[3])
+                continue
             puzzle_item = m[2]
             g = zeropawn_cpp.ChessGame(puzzle_item.fen)
             if not g.is_legal(puzzle_item.opponent_move):
@@ -504,7 +545,16 @@ class MistakeLearner:
             g.make_move_uci(puzzle_item.opponent_move)
             if not g.is_legal(puzzle_item.solution_move):
                 continue
+            mask = torch.zeros(NUM_ACTIONS, dtype=torch.bool)
+            for mv in g.legal_moves_uci():
+                try:
+                    idx = zeropawn_cpp.move_to_index(g, mv)
+                    if 0 <= idx < NUM_ACTIONS:
+                        mask[idx] = True
+                except Exception:
+                    pass
             valid_training_samples.append(m)
+            legal_masks.append(mask)
 
         training_samples = valid_training_samples
         if not training_samples:
@@ -525,25 +575,6 @@ class MistakeLearner:
         # the WDL/value-loss branch is dead and is not built here (audit
         # 2026-11-28 §8 item 33). ``value_loss_weight`` is retained as a knob but
         # is currently inert via this always-ignored-index path.
-
-        # Build legal_mask from each sample's puzzle state (post-opponent-move)
-        # This fixes the train/inference mismatch identified in audit §5.2 (§326 unmasked 4672-way CE).
-        legal_masks = []
-        for m in training_samples:
-            puzzle_item = m[2]  # (planes, target_idx, PuzzleItem)
-            g = zeropawn_cpp.ChessGame(puzzle_item.fen)
-            if g.is_legal(puzzle_item.opponent_move):
-                g.make_move_uci(puzzle_item.opponent_move)
-            legal_moves_uci = g.legal_moves_uci()
-            mask = torch.zeros(NUM_ACTIONS, dtype=torch.bool)
-            for mv in legal_moves_uci:
-                try:
-                    idx = zeropawn_cpp.move_to_index(g, mv)
-                    if 0 <= idx < NUM_ACTIONS:
-                        mask[idx] = True
-                except Exception:
-                    pass
-            legal_masks.append(mask)
         legal_mask_t = torch.stack(legal_masks).to(self.device)
 
         self.model.train()
@@ -661,6 +692,14 @@ class MistakeLearner:
                 continue
 
             planes = zeropawn_cpp.encode_state(g)
+            precomputed_mask = torch.zeros(NUM_ACTIONS, dtype=torch.bool)
+            for mv in g.legal_moves_uci():
+                try:
+                    mv_idx = zeropawn_cpp.move_to_index(g, mv)
+                    if 0 <= mv_idx < NUM_ACTIONS:
+                        precomputed_mask[mv_idx] = True
+                except Exception:
+                    pass
 
             # 1. Test current model
             is_solved, chosen_move, prob = self.evaluate_puzzle(puzzle)
@@ -669,7 +708,7 @@ class MistakeLearner:
                 self.add_anchor(planes, target_idx, puzzle)
             else:
                 total_mistakes_mined += 1
-                batch_mistakes.append((planes, target_idx, puzzle))
+                batch_mistakes.append((planes, target_idx, puzzle, precomputed_mask))
 
             if on_puzzle_result:
                 on_puzzle_result(idx + 1, puzzle, is_solved, chosen_move, prob)
@@ -686,7 +725,8 @@ class MistakeLearner:
 
                 # 3. Retest these exact mistakes to verify live improvement
                 retested_solved = 0
-                for _, _, mist_p in batch_mistakes:
+                for item_tuple in batch_mistakes:
+                    mist_p = item_tuple[2]
                     ret_solved, _, _ = self.evaluate_puzzle(mist_p)
                     if ret_solved:
                         retested_solved += 1
@@ -707,7 +747,8 @@ class MistakeLearner:
             )
             loss_history.append(train_metrics["total_loss"])
             retested_solved = 0
-            for _, _, mist_p in batch_mistakes:
+            for item_tuple in batch_mistakes:
+                mist_p = item_tuple[2]
                 ret_solved, _, _ = self.evaluate_puzzle(mist_p)
                 if ret_solved:
                     retested_solved += 1
@@ -802,12 +843,18 @@ def run_curriculum(
 
         # 1. Autonomously ensure initial chunk of puzzles exists for this tier
         current_target = base_tier_puzzles
-        ensure_puzzle_dataset(
-            csv_path=tier_csv,
-            target_count=current_target,
-            min_rating=tier.min_rating,
-            max_rating=tier.max_rating,
-        )
+        is_last_tier = tier is active_tiers[-1]
+        try:
+            ensure_puzzle_dataset(
+                csv_path=tier_csv,
+                target_count=current_target,
+                min_rating=tier.min_rating,
+                max_rating=tier.max_rating,
+                upper_exclusive=not is_last_tier,
+            )
+        except RuntimeError as exc:
+            logger.warning("Skipping curriculum tier %s: %s", tier.tier_number, exc)
+            continue
 
         puzzles = load_puzzle_items(tier_csv, limit=current_target)
         tier_results = learner.learn_from_puzzle_stream(
@@ -829,14 +876,21 @@ def run_curriculum(
             extra_needed = min(150, max_tier_puzzles - current_target)
             current_target += extra_needed
 
-            ensure_puzzle_dataset(
-                csv_path=tier_csv,
-                target_count=current_target,
-                min_rating=tier.min_rating,
-                max_rating=tier.max_rating,
-            )
+            try:
+                ensure_puzzle_dataset(
+                    csv_path=tier_csv,
+                    target_count=current_target,
+                    min_rating=tier.min_rating,
+                    max_rating=tier.max_rating,
+                    upper_exclusive=not is_last_tier,
+                )
+            except RuntimeError as exc:
+                logger.warning("Reinforcement fetch failed for tier %s: %s", tier.tier_number, exc)
+                break
 
-            extra_puzzles = load_puzzle_items(tier_csv)[len(puzzles) : current_target]
+            extra_puzzles = load_puzzle_items(
+                tier_csv, offset=len(puzzles), limit=extra_needed
+            )
             if not extra_puzzles:
                 break
 

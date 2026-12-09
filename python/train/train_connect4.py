@@ -18,27 +18,11 @@ import torch.optim as optim
 
 logger = logging.getLogger(__name__)
 
-# Windows DLL directory fix
-_winlibs_bin = os.path.join(
-    os.environ.get("LOCALAPPDATA", ""),
-    "Microsoft",
-    "WinGet",
-    "Packages",
-    "BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe",
-    "mingw64",
-    "bin",
-)
-if os.path.isdir(_winlibs_bin):
-    os.add_dll_directory(_winlibs_bin)
-
-_build_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "build", "cpp"))
-if os.path.isdir(_build_dir):
-    sys.path.insert(0, _build_dir)
-
 _repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
+import python  # noqa: E402, F401 - central Windows DLL & native extension bootstrap
 import zeropawn_cpp
 from python.model.connect4_net import Connect4Net
 
@@ -71,11 +55,17 @@ def play_selfplay_game(
         py_rng = random
     mcts = zeropawn_cpp.MCTS(cfg)
 
-    def eval_fn(g: Any) -> tuple[list[float], float]:
-        c4 = g
-        state = c4.encode_state()
-        state_t = torch.from_numpy(state).float()
-        return model.predict_single(state_t, device=dev)
+    def batch_eval_fn(flat_states: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        arr = np.asarray(flat_states, dtype=np.float32).reshape(-1, 3, 6, 7)
+        t = torch.from_numpy(arr).to(dev)
+        with torch.inference_mode():
+            p_logits, wdl_logits = model(t)
+            probs = F.softmax(p_logits.float(), dim=-1).cpu().numpy()
+            wdl = F.softmax(wdl_logits.float(), dim=-1)
+            values = (wdl[:, 0] - wdl[:, 2]).cpu().numpy().astype(np.float32)
+        return probs, values
+
+    eval_batch_size = min(8, max(1, mcts_sims))
 
     trajectory: list[tuple[np.ndarray, np.ndarray, int]] = []
     step = 0
@@ -84,7 +74,7 @@ def play_selfplay_game(
         current_p = game.current_player()
         state_arr = game.encode_state()
 
-        res = mcts.search(game, mcts_sims, eval_fn)
+        res = mcts.search_batched(game, mcts_sims, eval_batch_size, batch_eval_fn)
         visits = np.array(res.action_visits, dtype=np.float32)
 
         trajectory.append((state_arr, visits, current_p))
