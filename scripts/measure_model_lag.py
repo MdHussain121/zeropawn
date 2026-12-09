@@ -67,6 +67,7 @@ def seed_replay_buffer(buffer: ReplayBuffer, num_positions: int = 5000) -> None:
             train_dir = cand
             break
 
+    from python.constants import NUM_ACTIONS, PLANES_SHAPE
     from python.selfplay.worker import SavedPosition
 
     positions: List[SavedPosition] = []
@@ -75,36 +76,37 @@ def seed_replay_buffer(buffer: ReplayBuffer, num_positions: int = 5000) -> None:
         moves_file = train_dir / "moves.bin"
         outcomes_file = train_dir / "outcomes.bin"
 
-        n_samples = int(planes_file.stat().st_size / (19 * 8 * 8 * 4))
-        n_seed = min(num_positions, n_samples)
+        stride = int(np.prod(PLANES_SHAPE)) * np.dtype(np.float32).itemsize
+        fsize = planes_file.stat().st_size
+        n_samples = fsize // stride
+        if n_samples == 0 or fsize % stride != 0:
+            print(
+                f"WARNING: {planes_file} size {fsize} is not a multiple of the "
+                f"{stride}-byte {PLANES_SHAPE} float32 record stride; refusing to seed."
+            )
+            return
 
-        planes_m = np.memmap(planes_file, dtype=np.float32, mode="r", shape=(n_samples, 19, 8, 8))
+        planes_m = np.memmap(planes_file, dtype=np.float32, mode="r", shape=(n_samples, *PLANES_SHAPE))
         moves_m = (
             np.memmap(moves_file, dtype=np.int16, mode="r", shape=(n_samples,))
-            if moves_file.is_file()
+            if moves_file.is_file() and moves_file.stat().st_size == n_samples * 2
             else None
         )
         outcomes_m = (
-            np.memmap(outcomes_file, dtype=np.int8, mode="r", shape=(n_samples,))
-            if outcomes_file.is_file()
+            np.memmap(outcomes_file, dtype=np.uint8, mode="r", shape=(n_samples,))
+            if outcomes_file.is_file() and outcomes_file.stat().st_size == n_samples
             else None
         )
 
-        for i in range(n_seed):
-            vis = np.zeros(4672, dtype=np.float32)
-            if moves_m is not None:
-                mv = int(moves_m[i])
-                if 0 <= mv < 4672:
-                    vis[mv] = 1.0
-                else:
-                    vis[0] = 1.0
-            else:
-                vis[0] = 1.0
-
-            outcome = 1
-            if outcomes_m is not None:
-                raw_o = int(outcomes_m[i])
-                outcome = 1 if raw_o == 0 else (0 if raw_o > 0 else 2)
+        for i in range(n_samples):
+            outcome = int(outcomes_m[i]) if outcomes_m is not None else 1
+            if outcome not in (0, 1, 2):  # 255 = masked/unavailable: skip, do not relabel
+                continue
+            move = int(moves_m[i]) if moves_m is not None else -1
+            if not 0 <= move < NUM_ACTIONS:  # no honest policy record -> skip
+                continue
+            vis = np.zeros(NUM_ACTIONS, dtype=np.float32)
+            vis[move] = 1.0
 
             positions.append(
                 SavedPosition(
@@ -113,15 +115,17 @@ def seed_replay_buffer(buffer: ReplayBuffer, num_positions: int = 5000) -> None:
                     outcome=outcome,
                     is_full_search=True,
                     model_version=0,
-                    game_id=i + 1,
+                    game_id=len(positions) + 1,
                 )
             )
+            if len(positions) >= num_positions:
+                break
     else:
         # Fallback: synthesize valid game positions using ChessGame
         game = zeropawn_cpp.ChessGame()
         p0 = zeropawn_cpp.encode_state(game)
         for i in range(num_positions):
-            vis = np.zeros(4672, dtype=np.float32)
+            vis = np.zeros(NUM_ACTIONS, dtype=np.float32)
             vis[0] = 1.0
             positions.append(
                 SavedPosition(

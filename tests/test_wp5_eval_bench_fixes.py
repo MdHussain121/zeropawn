@@ -1,0 +1,59 @@
+"""Regression tests for WP5 eval & bench medium findings (S17/S18)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from python.constants import NUM_ACTIONS, PLANES_SHAPE
+
+
+class _DummyBuffer:
+    def __init__(self) -> None:
+        self.positions = []
+        self.total_added = 0
+
+    def add_positions(self, positions) -> None:
+        self.positions.extend(positions)
+        self.total_added += len(positions)
+
+    def __len__(self) -> int:
+        return len(self.positions)
+
+
+def test_s17_f02_measure_model_lag_seed_replay_buffer_preserves_uint8_and_skips_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S17-F02: seed_replay_buffer must read uint8 outcomes and skip masked/invalid rows."""
+    import scripts.measure_model_lag as mml
+
+    train_dir = tmp_path / "data" / "dataset_training" / "train"
+    train_dir.mkdir(parents=True)
+
+    # 6 rows: 3 valid (Win=0, Draw=1, Loss=2), 1 masked (255), 2 invalid moves (-1, NUM_ACTIONS)
+    n = 6
+    planes = np.zeros((n, *PLANES_SHAPE), dtype=np.float32)
+    for i in range(n):
+        planes[i, 0, 0, 0] = float(i + 1)
+    moves = np.array([12, 34, 56, 78, -1, NUM_ACTIONS], dtype=np.int16)
+    outcomes = np.array([0, 1, 2, 255, 0, 0], dtype=np.uint8)
+
+    planes.tofile(train_dir / "planes.bin")
+    moves.tofile(train_dir / "moves.bin")
+    outcomes.tofile(train_dir / "outcomes.bin")
+
+    monkeypatch.chdir(tmp_path)
+    buf = _DummyBuffer()
+    mml.seed_replay_buffer(buf, num_positions=10)
+
+    # Only the 3 valid rows should be added; no fabricated labels.
+    assert len(buf.positions) == 3
+    assert [p.outcome for p in buf.positions] == [0, 1, 2]
+    assert [int(np.argmax(p.visits)) for p in buf.positions] == [12, 34, 56]
+    assert all(p.visits[0] == 0.0 for p in buf.positions)
