@@ -426,17 +426,24 @@ def run_manual_add(args: argparse.Namespace) -> int:
         print_error(f"Invalid FEN string: {e}")
         return 1
 
+    opp_move = opp_move.strip()
     if not game.is_legal(opp_move):
         print_error(f"Opponent move '{opp_move}' is illegal in position: {fen}")
         return 1
 
-    game.make_move_uci(opp_move)
-    first_sol_move = solution.split()[0]
-    if not game.is_legal(first_sol_move):
-        print_error(f"Solution move '{first_sol_move}' is illegal after '{opp_move}'!")
+    sol_moves = (solution or "").split()
+    if not sol_moves:
+        print_error("Solution must contain at least one UCI move.")
         return 1
 
-    full_moves = f"{opp_move} {solution}"
+    game.make_move_uci(opp_move)
+    for sol_move in sol_moves:
+        if not game.is_legal(sol_move):
+            print_error(f"Solution move '{sol_move}' is illegal in position after '{opp_move}'!")
+            return 1
+        game.make_move_uci(sol_move)
+
+    full_moves = f"{opp_move} {' '.join(sol_moves)}"
 
     # Check if target file exists
     write_header = not target_path.exists()
