@@ -695,22 +695,31 @@ class CombinationEngine:
         include_invalid: bool = False,
     ) -> Tuple[List[ArgumentCombination], int, int]:
         """Return (items_on_page, total_items, total_pages)."""
-        all_combos: List[ArgumentCombination] = []
-        filter_flag = filter_query.lstrip("-").replace("-", "_") if filter_query else None
+        cache = getattr(self, "_combo_cache", None)
+        if cache is None:
+            cache = {}
+            self._combo_cache = cache
 
-        for combo in self.enumerate_combinations(
-            node,
-            max_limit=1000,
-            include_invalid=include_invalid,
-            filter_flag=filter_flag,
-        ):
-            if filter_query:
-                q = filter_query.lower()
-                cmd_line = combo.to_command_line().lower()
-                summary = combo.summary_description().lower()
-                if q not in cmd_line and q not in summary:
-                    continue
-            all_combos.append(combo)
+        cache_key = (node.full_command, filter_query, include_invalid)
+        all_combos = cache.get(cache_key)
+        if all_combos is None:
+            all_combos = []
+            filter_flag = filter_query.lstrip("-").replace("-", "_") if filter_query else None
+
+            for combo in self.enumerate_combinations(
+                node,
+                max_limit=1000,
+                include_invalid=include_invalid,
+                filter_flag=filter_flag,
+            ):
+                if filter_query:
+                    q = filter_query.lower()
+                    cmd_line = combo.to_command_line().lower()
+                    summary = combo.summary_description().lower()
+                    if q not in cmd_line and q not in summary:
+                        continue
+                all_combos.append(combo)
+            cache[cache_key] = all_combos
 
         total_items = len(all_combos)
         total_pages = max(1, (total_items + page_size - 1) // page_size)

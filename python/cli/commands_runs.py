@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -49,6 +50,28 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     p_rec.set_defaults(func=run_runs_recover)
 
 
+def _dir_size_fast(root: Path, max_depth: int = 2) -> int:
+    """Sum file sizes via os.scandir with a depth cap, skipping large buffer/ subtrees."""
+    total = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False) and depth < max_depth:
+                            if entry.name != "buffer":
+                                stack.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
 def run_runs_list(args: argparse.Namespace) -> int:
     runs_root = REPO_ROOT / "runs"
     if not runs_root.is_dir():
@@ -83,7 +106,7 @@ def run_runs_list(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
-        total_bytes = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+        total_bytes = _dir_size_fast(d)
         size_mb = total_bytes / (1024 * 1024)
 
         mtime = datetime.fromtimestamp(d.stat().st_mtime).strftime("%Y-%m-%d %H:%M")

@@ -173,7 +173,9 @@ def run_diagnose_env(args: argparse.Namespace) -> int:
         )
     )
 
-    repo_root = Path.cwd()
+    from python.cli.common import REPO_ROOT
+
+    repo_root = REPO_ROOT
     disk = psutil.disk_usage(str(repo_root))
     rows.append(
         (
@@ -284,8 +286,10 @@ def run_diagnose_health(args: argparse.Namespace) -> int:
     else:
         checks.append(("stockfish_engine", "Stockfish not found", "WARN"))
 
-    # 6. Disk space >= 2.0 GB
-    disk = psutil.disk_usage(str(Path.cwd()))
+    # 6. Disk space >= 5.0 GB (PASS) / >= 1.0 GB (WARN)
+    from python.cli.common import REPO_ROOT
+
+    disk = psutil.disk_usage(str(REPO_ROOT))
     free_gb = disk.free / (1024**3)
     if free_gb >= 5.0:
         checks.append(("disk_space", f"{free_gb:.2f} GB free", "PASS"))

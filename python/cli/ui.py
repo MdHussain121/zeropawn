@@ -83,8 +83,7 @@ def get_hardware_metrics() -> Dict[str, Any]:
             metrics["vram_percent"] = (
                 f"{(alloc_vram / total_vram * 100):.1f}%" if total_vram > 0 else "0.0%"
             )
-            # If py3nvml or similar is not present, mark gpu compute util as active if tensors in memory
-            metrics["gpu_util"] = "Active" if alloc_vram > 10 else "Idle"
+            metrics["gpu_util"] = "N/A (sampling unsupported)"
         else:
             metrics["gpu_name"] = "CPU (No CUDA device)"
     except Exception:
@@ -112,12 +111,12 @@ def render_hardware_panel() -> Panel:
 
         prof = load_profile()
         if prof and getattr(prof, "workloads", None):
-            uci_b = prof.workloads.get("uci", {}).get("batch_size", 24)
-            puz_b = prof.workloads.get("puzzles", {}).get("batch_size", 32)
-            match_b = prof.workloads.get("match", {}).get("batch_size", 48)
-            self_b = prof.workloads.get("selfplay", {}).get("batch_size", 64)
-            c1 = f"[bold cyan]Autotuned Targets:[/] UCI [green]B={uci_b}[/green] | Puzzles [green]B={puz_b}[/green]"
-            c2 = f"Match [green]B={match_b}[/green] | SelfPlay [green]B={self_b}[/green]"
+            def _fmt_target(key: str, default: int) -> str:
+                val = prof.workloads.get(key, {}).get("batch_size")
+                return f"B={val}" if val is not None else f"N/A (default {default})"
+
+            c1 = f"[bold cyan]Autotuned Targets:[/] UCI [green]{_fmt_target('uci', 24)}[/green] | Puzzles [green]{_fmt_target('puzzles', 32)}[/green]"
+            c2 = f"Match [green]{_fmt_target('match', 48)}[/green] | SelfPlay [green]{_fmt_target('selfplay', 64)}[/green]"
             c3 = f"[dim]Profile: {prof.fingerprint}[/dim]"
             grid.add_row(c1, c2, c3)
     except Exception:
@@ -278,8 +277,10 @@ def render_operation_summary(
                         f"{sz / (1024**2):.2f} MB" if sz > 1024 * 1024 else f"{sz / 1024:.1f} KB"
                     )
                     art_table.add_row(str(p), sz_str)
+                elif p.is_dir():
+                    art_table.add_row(str(p), "Directory")
                 else:
-                    art_table.add_row(str(p), "Directory / Created")
+                    art_table.add_row(str(p), "not found")
         console.print(art_table)
 
     if next_step_hint:

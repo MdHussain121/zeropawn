@@ -327,15 +327,19 @@ def run_list_quarantine(args: argparse.Namespace) -> int:
 def run_inspect_quarantine(args: argparse.Namespace) -> int:
     """Inspect a quarantine archive."""
     mgr = QuarantineManager(REPO_ROOT)
-    archive_dir = mgr.quarantine_dir / args.archive
+    q_root = mgr.quarantine_dir.resolve()
+    archive_dir = (mgr.quarantine_dir / args.archive).resolve()
+    if archive_dir.parent != q_root:
+        console.print(
+            f"[bold red]Invalid archive name '{args.archive}': must be a direct child of quarantine.[/bold red]"
+        )
+        return 1
     manifest_file = archive_dir / "manifest.json"
     if not manifest_file.is_file():
         console.print(
             f"[bold red]Archive '{args.archive}' not found or missing manifest.json.[/bold red]"
         )
         return 1
-
-    import json
 
     with open(manifest_file, "r", encoding="utf-8") as f:
         data = json.load(f)

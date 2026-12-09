@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+from collections import deque
 from pathlib import Path
 
 from rich import box
@@ -52,10 +53,12 @@ def run_logs_tail(args: argparse.Namespace) -> int:
         return 0
 
     lines_to_read = getattr(args, "lines", 50)
+    if lines_to_read <= 0:
+        console.print(f"[bold red]--lines must be > 0, got {lines_to_read}.[/bold red]")
+        return 1
     try:
         with open(log_p, "r", encoding="utf-8", errors="replace") as f:
-            all_lines = f.readlines()
-            tail_lines = all_lines[-lines_to_read:]
+            tail_lines = list(deque(f, maxlen=lines_to_read))
 
         content = "".join(tail_lines)
         console.print(

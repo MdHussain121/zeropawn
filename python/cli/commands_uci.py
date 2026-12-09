@@ -31,8 +31,7 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         "--device",
         type=str,
         default=None,
-        choices=["cuda", "cpu"],
-        help="Compute device for neural inference (default: auto).",
+        help="Compute device for neural inference (e.g. cpu, cuda, cuda:0; default: auto).",
     )
     parser.add_argument(
         "--sims",

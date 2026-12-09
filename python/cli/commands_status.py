@@ -111,7 +111,7 @@ def run_status(args: argparse.Namespace) -> int:
     if sf_path and sf_path.exists():
         hw_rows.append(("stockfish", f"{sf_path} (M)"))
     else:
-        hw_rows.append(("stockfish", "tools/stockfish.exe not found (M)"))
+        hw_rows.append(("stockfish", f"{sf_path or 'stockfish'} not found (M)"))
 
     emit_report(results_table(hw_rows))
 
@@ -158,8 +158,8 @@ def run_status(args: argparse.Namespace) -> int:
         eval_csv = safe_resolve("runs/phase4_rl/eval_history.csv")
     except (ValueError, OSError) as e:
         logger.debug("eval_history path rejected: %s", e)
-        return 0
-    if eval_csv.is_file():
+        eval_csv = None
+    if eval_csv is not None and eval_csv.is_file():
         eval_rows = []
         try:
             with open(eval_csv, "r", encoding="utf-8") as f:
@@ -170,17 +170,31 @@ def run_status(args: argparse.Namespace) -> int:
             logger.debug("eval_history read failed: %s", e)
 
         if eval_rows:
+            max_eval_rows = 20
+            displayed = eval_rows[-max_eval_rows:]
+            start_idx = max(0, len(eval_rows) - len(displayed))
             hist = [("evals_found", f"{len(eval_rows)} (M)")]
-            for j, r in enumerate(eval_rows):
-                elapsed_hrs = f"{float(r.get('elapsed_hours', 0)):.2f}h"
+            for j, r in enumerate(displayed, start=start_idx):
+                try:
+                    elapsed_hrs = f"{float(r.get('elapsed_hours', 0)):.2f}h"
+                except (ValueError, TypeError):
+                    elapsed_hrs = "?"
+                try:
+                    puz_pct = f"{float(r.get('puzzle_solve_rate', 0)) * 100:.1f}%"
+                except (ValueError, TypeError):
+                    puz_pct = "?"
+                try:
+                    score_pct = f"{float(r.get('match_score', 0)) * 100:.1f}%"
+                except (ValueError, TypeError):
+                    score_pct = "?"
                 hist.append(
                     (
                         f"eval_{j}",
                         f"elapsed={elapsed_hrs} step={r.get('step', '-')} "
                         f"ckpt={r.get('checkpoint_file', '-')} "
-                        f"puzzles={float(r.get('puzzle_solve_rate', 0)) * 100:.1f}% "
+                        f"puzzles={puz_pct} "
                         f"({r.get('puzzle_solved_count', 0)}/{r.get('puzzle_total_count', 0)}) "
-                        f"score={float(r.get('match_score', 0)) * 100:.1f}% "
+                        f"score={score_pct} "
                         f"W/D/L={r.get('match_engine_wins', 0)}/{r.get('match_engine_draws', 0)}/"
                         f"{r.get('match_engine_losses', 0)} (M)",
                     )
@@ -192,8 +206,8 @@ def run_status(args: argparse.Namespace) -> int:
         buf_dir = safe_resolve("runs/phase4_rl/buffer")
     except (ValueError, OSError) as e:
         logger.debug("buffer dir rejected: %s", e)
-        return 0
-    if buf_dir.is_dir():
+        buf_dir = None
+    if buf_dir is not None and buf_dir.is_dir():
         npz_files = list(buf_dir.glob("*.npz"))
         total_buf_mb = sum(f.stat().st_size for f in npz_files) / (1024 * 1024)
         emit_report(

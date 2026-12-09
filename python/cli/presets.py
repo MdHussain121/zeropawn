@@ -448,11 +448,17 @@ def delete_preset(preset_id: str) -> bool:
     return save_user_presets(user_presets)
 
 
-def duplicate_preset(source_id: str, new_id: str, new_name: str) -> bool:
+def duplicate_preset(source_id: str, new_id: str, new_name: str, force: bool = False) -> bool:
     """Duplicate any preset (built-in or user) into a new user preset."""
     src = get_preset_by_id(source_id)
     if not src:
         console.print(f"[bold red]Source preset '{source_id}' does not exist.[/bold red]")
+        return False
+
+    if not force and new_id in load_user_presets():
+        console.print(
+            f"[bold red]User preset '{new_id}' already exists (pass force=True to overwrite).[/bold red]"
+        )
         return False
 
     return save_preset(
@@ -485,7 +491,7 @@ def export_preset(preset_id: str, export_path: Union[str, Path]) -> bool:
         return False
 
 
-def import_preset(import_path: Union[str, Path]) -> bool:
+def import_preset(import_path: Union[str, Path], force: bool = False) -> bool:
     """Import a preset from an external JSON file with validation."""
     in_p = Path(import_path)
     if not in_p.is_file():
@@ -506,6 +512,12 @@ def import_preset(import_path: Union[str, Path]) -> bool:
     pid = str(data["id"])
     if pid in BUILTIN_PRESETS:
         pid = f"imported-{pid}"
+
+    if not force and pid in load_user_presets():
+        console.print(
+            f"[bold red]User preset '{pid}' already exists (pass force=True to overwrite).[/bold red]"
+        )
+        return False
 
     return save_preset(
         preset_id=pid,

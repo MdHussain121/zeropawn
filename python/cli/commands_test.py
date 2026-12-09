@@ -25,7 +25,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-DENIED_PYTEST_ARGS = {"-p", "--rootdir", "-c", "--config-file", "--rootdir="}
+DENIED_PYTEST_ARGS = {"-p", "--rootdir", "-c", "--config-file", "--rootdir=", "--override-ini"}
 
 SUITE_MAPPING = {
     "all": ["tests/"],
@@ -161,6 +161,11 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Specific operation to test parity for",
     )
     parser.add_argument(
+        "--check-terminal",
+        action="store_true",
+        help="Include terminal-state parity check (used with parity suite)",
+    )
+    parser.add_argument(
         "pytest_args",
         nargs="*",
         help="Additional raw arguments forwarded directly to pytest",
@@ -275,7 +280,18 @@ def run_tests(args: argparse.Namespace) -> int:
             return 1
         cmd.append(str(test_path))
     else:
-        suite_targets = SUITE_MAPPING.get(suite_name, ["tests/"])
+        if suite_name not in SUITE_MAPPING:
+            valid = ", ".join(sorted(SUITE_MAPPING.keys()))
+            emit_error(
+                error_block(
+                    f"Unknown test suite '{suite_name}'.",
+                    "positional argument is not a recognized suite name",
+                    f"pass --file <path> for a single file, or choose a valid suite ({valid})",
+                    "logs/zeropawn.log",
+                )
+            )
+            return 1
+        suite_targets = SUITE_MAPPING[suite_name]
         for target in suite_targets:
             cmd.append(str(REPO_ROOT / target))
 
@@ -294,6 +310,7 @@ def run_tests(args: argparse.Namespace) -> int:
                         f"Denied pytest arg: {a} (allows only safe flags).",
                         "unsafe pytest passthrough",
                         "use an allowed flag, then see LOG",
+                        "logs/zeropawn.log",
                     )
                 )
                 return 1

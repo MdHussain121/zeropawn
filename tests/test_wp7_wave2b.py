@@ -359,3 +359,237 @@ def test_s04_f24_import_headerless_source_and_tmp_cleanup(tmp_path, monkeypatch)
     with open(dst, "r", encoding="utf-8") as f:
         rows = list(csv.reader(f))
     assert [r[0] for r in rows[1:]] == ["p1", "p2"]
+
+
+# ---------------------------------------------------------------------------
+# S06-F11: cleanup inspect rejects archive paths escaping quarantine_dir
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f11_cleanup_inspect_rejects_traversal(tmp_path, monkeypatch):
+    from python.cli import commands_cleanup
+
+    q_dir = tmp_path / "quarantine"
+    q_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manifest.json").write_text('{"items": []}', encoding="utf-8")
+
+    fake_mgr = SimpleNamespace(quarantine_dir=q_dir)
+    monkeypatch.setattr(commands_cleanup, "QuarantineManager", lambda *a, **kw: fake_mgr)
+    args = argparse.Namespace(archive="../outside")
+    assert commands_cleanup.run_inspect_quarantine(args) == 1
+
+
+# ---------------------------------------------------------------------------
+# S06-F12: logs tail rejects non-positive --lines and uses bounded deque
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f12_logs_tail_rejects_nonpositive_and_tails_last_n(tmp_path):
+    from python.cli import commands_logs
+
+    log_f = tmp_path / "test.log"
+    log_f.write_text("\n".join(f"line-{i}" for i in range(100)) + "\n", encoding="utf-8")
+
+    assert commands_logs.run_logs_tail(argparse.Namespace(file=str(log_f), lines=0)) == 1
+    assert commands_logs.run_logs_tail(argparse.Namespace(file=str(log_f), lines=-5)) == 1
+    assert commands_logs.run_logs_tail(argparse.Namespace(file=str(log_f), lines=5)) == 0
+
+
+# ---------------------------------------------------------------------------
+# S06-F13: discovery.get_command resolves group-level aliases
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f13_discovery_resolves_group_aliases():
+    from python.cli.discovery import CommandCatalog
+
+    reg = CommandCatalog()
+    reg.build_from_parser()
+    # "benchmark" is an alias for "bench"; "benchmark selfplay" should resolve to "bench selfplay"
+    node = reg.get_command("benchmark selfplay")
+    assert node is not None
+    assert node.path == ["bench", "selfplay"]
+
+
+# ---------------------------------------------------------------------------
+# S06-F14 & S06-F15: commands_test rejects unknown suites, supports --check-terminal,
+#                    and denies --override-ini=foo
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f14_and_f15_test_command_suite_validation_and_denied_override_ini(monkeypatch):
+    from python.cli import commands_test
+
+    monkeypatch.setattr(commands_test, "emit_error", lambda *a, **kw: None)
+
+    # Unknown positional suite rejected instead of running all tests/
+    bad_suite = argparse.Namespace(
+        suite_pos="tests/test_board.py",
+        suite="all",
+        file=None,
+        pytest_args=[],
+        list=False,
+        quiet=False,
+        verbose=False,
+        capture=False,
+        show_output=False,
+        failfast=False,
+        lf=False,
+        cov=False,
+        filter=None,
+    )
+    assert commands_test.run_tests(bad_suite) == 1
+
+    # --override-ini=addopts=... denied
+    bad_ini = argparse.Namespace(
+        suite_pos=None,
+        suite="fast",
+        file=None,
+        pytest_args=["--override-ini=addopts=-x"],
+        list=False,
+        quiet=False,
+        verbose=False,
+        capture=False,
+        show_output=False,
+        failfast=False,
+        lf=False,
+        cov=False,
+        filter=None,
+    )
+    assert commands_test.run_tests(bad_ini) == 1
+
+    # --check-terminal flag registered on test parser
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    commands_test.register_parser(sub)
+    parsed = parser.parse_args(["test", "parity", "--check-terminal"])
+    assert parsed.check_terminal is True
+
+
+# ---------------------------------------------------------------------------
+# S06-F17 & S06-F18: status caps eval rows, survives malformed cells, prints sf_path;
+#                    diagnose uses REPO_ROOT
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f17_and_f18_status_eval_history_resilience_and_sf_path(tmp_path, monkeypatch):
+    from python.cli import commands_status
+
+    eval_csv = tmp_path / "runs" / "phase4_rl" / "eval_history.csv"
+    eval_csv.parent.mkdir(parents=True)
+    with open(eval_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["elapsed_hours", "step", "checkpoint_file", "puzzle_solve_rate", "match_score"])
+        for i in range(25):
+            w.writerow(["bad_float" if i == 24 else "1.0", str(i), "c.pt", "0.5", "0.5"])
+
+    monkeypatch.setattr(
+        commands_status,
+        "safe_resolve",
+        lambda p: eval_csv if "eval_history" in p else tmp_path / p,
+    )
+    monkeypatch.setattr(commands_status, "get_default_stockfish_path", lambda: Path("custom/sf"))
+    monkeypatch.setattr(commands_status, "get_available_checkpoints", lambda: [])
+    monkeypatch.setattr(commands_status, "emit_report", lambda *a, **kw: None)
+
+    assert commands_status.run_status(argparse.Namespace()) == 0
+
+
+# ---------------------------------------------------------------------------
+# S06-F19: ui.py does not fabricate Active/Idle or Directory / Created
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f19_ui_honest_missing_artifact_and_gpu_util(tmp_path, capsys, monkeypatch):
+    from python.cli import ui
+
+    missing = tmp_path / "does_not_exist.pt"
+    captured_rows = []
+    orig_add_row = ui.Table.add_row
+
+    def spy_add_row(self, *cells, **kw):
+        captured_rows.append(cells)
+        return orig_add_row(self, *cells, **kw)
+
+    monkeypatch.setattr(ui.Table, "add_row", spy_add_row)
+    ui.render_operation_summary("op", "SUCCESS", 0.1, artifacts=[str(missing)])
+    assert any(len(r) == 2 and r[1] == "not found" for r in captured_rows)
+
+
+# ---------------------------------------------------------------------------
+# S06-F24: commands_runs _dir_size_fast skips buffer/ subtree
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f24_runs_dir_size_fast_skips_buffer(tmp_path):
+    from python.cli.commands_runs import _dir_size_fast
+
+    run_dir = tmp_path / "run1"
+    run_dir.mkdir()
+    (run_dir / "telemetry.csv").write_bytes(b"a" * 100)
+    buf_dir = run_dir / "buffer"
+    buf_dir.mkdir()
+    (buf_dir / "chunk_0.npz").write_bytes(b"b" * 10000)
+
+    assert _dir_size_fast(run_dir) == 100
+
+
+# ---------------------------------------------------------------------------
+# S06-F25: uci --device accepts cuda:1 without argparse choice rejection
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f25_uci_device_accepts_cuda_index():
+    from python.cli import commands_uci
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    commands_uci.register_parser(sub)
+    parsed = parser.parse_args(["uci", "--device", "cuda:1"])
+    assert parsed.device == "cuda:1"
+
+
+# ---------------------------------------------------------------------------
+# S06-F28: presets duplicate_preset/import_preset refuse silent overwrite
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f28_presets_refuse_overwrite_without_force(tmp_path, monkeypatch):
+    from python.cli import presets
+
+    user_file = tmp_path / "user_presets.json"
+    monkeypatch.setattr(presets, "PRESETS_FILE", user_file)
+    assert presets.save_preset("my_p", "My P", "desc", "status", []) is True
+    assert presets.duplicate_preset("my_p", "my_p", "Dup") is False
+    assert presets.duplicate_preset("my_p", "my_p", "Dup", force=True) is True
+
+
+# ---------------------------------------------------------------------------
+# S06-F29: combinations.get_paginated_combinations caches across page turns
+# ---------------------------------------------------------------------------
+
+
+def test_s06_f29_combinations_paginated_caches_enumeration(monkeypatch):
+    from python.cli.combinations import CombinationEngine
+    from python.cli.discovery import CommandCatalog
+
+    reg = CommandCatalog()
+    reg.build_from_parser()
+    node = reg.get_command("status")
+    assert node is not None
+
+    engine = CombinationEngine()
+    calls = {"n": 0}
+    orig_enum = engine.enumerate_combinations
+
+    def counted_enum(*a, **kw):
+        calls["n"] += 1
+        return orig_enum(*a, **kw)
+
+    monkeypatch.setattr(engine, "enumerate_combinations", counted_enum)
+    engine.get_paginated_combinations(node, page=1, page_size=5)
+    engine.get_paginated_combinations(node, page=2, page_size=5)
+    assert calls["n"] == 1
+

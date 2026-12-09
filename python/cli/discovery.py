@@ -333,6 +333,7 @@ class CommandCatalog:
 
     def __init__(self) -> None:
         self.commands: Dict[str, CommandNode] = {}
+        self.group_aliases: Dict[str, List[str]] = {}
         self.root_arguments: List[ArgumentMetadata] = []
         self._initialized: bool = False
 
@@ -459,6 +460,9 @@ class CommandCatalog:
                     # This is an alias for an already processed subparser
                     primary_name = seen_parsers[p_id]
                     primary_path_str = " ".join(parent_path + [primary_name])
+                    aliases_list = self.group_aliases.setdefault(primary_path_str, [])
+                    if choice_name not in aliases_list:
+                        aliases_list.append(choice_name)
                     if primary_path_str in self.commands:
                         if choice_name not in self.commands[primary_path_str].aliases:
                             self.commands[primary_path_str].aliases.append(choice_name)
@@ -483,12 +487,30 @@ class CommandCatalog:
         if path_str in self.commands:
             return self.commands[path_str]
 
+        # Canonicalize any group-level aliases in multi-segment paths (e.g. "benchmark selfplay" -> "bench selfplay")
+        parts = path_str.split()
+        if len(parts) > 1:
+            canonical_parts = list(parts)
+            for idx in range(len(canonical_parts) - 1):
+                prefix_try = " ".join(canonical_parts[: idx + 1])
+                for primary_path, aliases in self.group_aliases.items():
+                    if prefix_try == primary_path or (
+                        len(primary_path.split()) == idx + 1
+                        and canonical_parts[:idx] == primary_path.split()[:-1]
+                        and canonical_parts[idx] in aliases
+                    ):
+                        canonical_parts[idx] = primary_path.split()[-1]
+                        break
+            canonical_str = " ".join(canonical_parts)
+            if canonical_str in self.commands:
+                return self.commands[canonical_str]
+            parts = canonical_parts
+
         # Check aliases
         for node in self.commands.values():
             if path_str in node.aliases:
                 return node
             # Check prefix + alias
-            parts = path_str.split()
             if len(parts) == len(node.path):
                 if parts[:-1] == node.path[:-1] and parts[-1] in node.aliases:
                     return node
