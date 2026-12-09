@@ -115,3 +115,39 @@ jobs:
           # intentionally excluded from CI (audit S6-04). The former "not
           # soak" term matched zero tests and was pruned as inert.
           python -m pytest tests/ -k "not test_correctness_replay_200_games" -v --durations=10
+
+  build-dist:
+    name: Build & Smoke-Test Wheel / Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Ninja & Build Tools
+        uses: ashutoshvarma/setup-ninja@v1.1
+        with:
+          version: 1.11.1
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+
+      - name: Build Sdist and Wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Install Wheel in Fresh Venv & Smoke Test
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install --upgrade pip
+          /tmp/wheel-venv/bin/pip install dist/*.whl
+          /tmp/wheel-venv/bin/zeropawn --help
+          /tmp/wheel-venv/bin/python -m zeropawn --help
+          /tmp/wheel-venv/bin/python -c "import zeropawn_cpp; print(zeropawn_cpp.version())"
