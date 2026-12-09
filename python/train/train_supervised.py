@@ -286,12 +286,18 @@ class WarmupCosineScheduler:
         cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
         return self.min_lr + (self.base_lr - self.min_lr) * cosine_decay
 
-    def load_state_dict(self, state: dict, override_lr: bool = False) -> None:
-        self.warmup_steps = state["warmup_steps"]
-        self.total_steps = state["total_steps"]
-        if not override_lr:
-            self.base_lr = state["base_lr"]
-            self.min_lr = state["min_lr"]
+    def load_state_dict(
+        self,
+        state: dict,
+        override_lr: bool = False,
+        override_geometry: bool = False,
+    ) -> None:
+        if not override_geometry:
+            self.warmup_steps = state.get("warmup_steps", self.warmup_steps)
+            self.total_steps = state.get("total_steps", self.total_steps)
+            if not override_lr:
+                self.base_lr = state.get("base_lr", self.base_lr)
+                self.min_lr = state.get("min_lr", self.min_lr)
         # Legacy checkpoints (pre shared-scheduler) may not carry current_step.
         self.current_step = state.get("current_step", self.current_step)
 
@@ -787,10 +793,7 @@ def save_checkpoint(
         print(f"\n[CHECKPOINT] Saved step {step} state to {checkpoint_path}")
         if keep_last_n >= 0:
             try:
-                try:
-                    from python.common.artifacts import prune_checkpoints
-                except ImportError:
-                    from python.common.cleanup import prune_checkpoints
+                from python.common.artifacts import prune_checkpoints
 
                 parent = Path(checkpoint_path).parent
                 # Only prune periodic step checkpoints, never best/latest.
@@ -1056,7 +1059,6 @@ def train_supervised(
     policy_target_temp: float = 0.5,
     label_smoothing: float = 0.05,
     value_loss_weight: float = 0.5,
-    **kwargs: Any,
 ) -> dict[str, float]:
     """Execute supervised training loop.
 
@@ -1069,13 +1071,6 @@ def train_supervised(
     ``label_smoothing`` and ``value_loss_weight`` are threaded into
     :func:`train_step` (defaults mirror the documented CLI defaults).
     """
-    if kwargs:
-        # Fail loudly on unknown kwargs instead of silently ignoring them
-        # (audit S04-F02: four CLI flags were lost exactly this way).
-        raise TypeError(
-            "train_supervised() got unexpected keyword argument(s): "
-            + ", ".join(sorted(kwargs))
-        )
     if artifact_ticket is None:
         from python.common.artifacts import ProductionWriteTicket, is_production_artifact
 
@@ -1511,6 +1506,12 @@ def train_supervised(
     start_batch_idx = 0
     best_val_loss = float("inf")
 
+    from python.model.checkpoint_schema import (
+        advance_run_state_inplace,
+        build_provenance,
+        checkpoint_identity as _ckpt_identity,
+    )
+
     if resume_path and Path(resume_path).exists():
         mode_label = "weights-only warm start" if resume_weights_only else "full resume"
         print(f"[MODE] {mode_label} from {resume_path}...")
@@ -1594,8 +1595,6 @@ def train_supervised(
                 resume_path,
                 predecessor_ledger.get("failure_reason"),
             )
-        from python.model.checkpoint_schema import checkpoint_identity as _ckpt_identity
-
         run_metadata["parent_checkpoint"] = _ckpt_identity(resume_path, hash_file=True)
         run_metadata["predecessor_run"] = predecessor_ledger
         run_metadata["run_type"] = (
@@ -1704,11 +1703,7 @@ def train_supervised(
                                 f"CLI values differ: {diffs}. Pass --override-schedule to "
                                 "adopt the CLI geometry deliberately."
                             )
-                        scheduler.warmup_steps = stored["warmup_steps"]
-                        scheduler.total_steps = stored["total_steps"]
-                        scheduler.base_lr = stored["base_lr"]
-                        scheduler.min_lr = stored["min_lr"]
-                        scheduler.current_step = saved_current_step
+                        scheduler.load_state_dict(saved_scheduler, override_geometry=False)
                 except (KeyError, ValueError, TypeError) as e:
                     logger.debug(
                         "Ignoring incompatible scheduler state in '%s': %s", resume_path, e
@@ -1811,12 +1806,6 @@ def train_supervised(
 
     # The run is now unmistakably RUNNING inside every artifact it writes
     # (CKP-01): a checkpoint taken from here on can never be read as CREATED.
-    from python.model.checkpoint_schema import (
-        advance_run_state_inplace,
-        build_provenance,
-        checkpoint_identity as _ckpt_identity,
-    )
-
     advance_run_state_inplace(run_metadata, "running", step=global_step, epoch=start_epoch)
     provenance = build_provenance(
         run_id=run_metadata.get("run_id"),
