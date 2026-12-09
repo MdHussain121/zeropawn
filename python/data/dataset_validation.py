@@ -351,20 +351,30 @@ def validate_split(
     moves = np.fromfile(split_dir / "moves.bin", dtype=np.int16)
     plies = np.fromfile(split_dir / "plies.bin", dtype=np.int16)
 
-    valid_outcomes = resolved_role.valid_outcomes if resolved_role else tuple(range(256))
-    bad_outcomes = np.sort(np.unique(outcomes[~np.isin(outcomes, valid_outcomes)]))
-    report.add(
-        CheckResult(
-            "outcome_domain",
-            CheckStatus.PASS if bad_outcomes.size == 0 else CheckStatus.FAIL,
-            (
-                "all outcomes within role domain"
-                if bad_outcomes.size == 0
-                else f"invalid outcome values {bad_outcomes.tolist()} not in role domain {valid_outcomes}"
-            ),
-            data={"histogram": _value_histogram(outcomes)},
+    if resolved_role is None:
+        report.add(
+            CheckResult(
+                "outcome_domain",
+                CheckStatus.NOT_APPLICABLE,
+                "role unresolved; outcome domain check not applicable",
+                data={"histogram": _value_histogram(outcomes)},
+            )
         )
-    )
+    else:
+        valid_outcomes = resolved_role.valid_outcomes
+        bad_outcomes = np.sort(np.unique(outcomes[~np.isin(outcomes, valid_outcomes)]))
+        report.add(
+            CheckResult(
+                "outcome_domain",
+                CheckStatus.PASS if bad_outcomes.size == 0 else CheckStatus.FAIL,
+                (
+                    "all outcomes within role domain"
+                    if bad_outcomes.size == 0
+                    else f"invalid outcome values {bad_outcomes.tolist()} not in role domain {valid_outcomes}"
+                ),
+                data={"histogram": _value_histogram(outcomes)},
+            )
+        )
 
     out_of_range_moves = int(((moves < 0) | (moves >= NUM_ACTIONS)).sum())
     report.add(
@@ -437,6 +447,14 @@ def validate_split(
                 "role_label_availability",
                 CheckStatus.PASS,
                 "empty split, no labels required",
+            )
+        )
+    elif resolved_role is None:
+        report.add(
+            CheckResult(
+                "role_label_availability",
+                CheckStatus.NOT_APPLICABLE,
+                f"role unresolved; masked_fraction={masked_frac:.4f} ({n_masked} masked / {n_wdl} WDL-labelled)",
             )
         )
     else:
@@ -812,7 +830,9 @@ def _check_pair_integrity(
     for key in shared_keys:
         a_rows = a_hashes[key]
         b_rows = b_hashes[key]
-        if int(a_moves[a_rows[0]]) == int(b_moves[b_rows[0]]):
+        a_targets = {int(a_moves[r]) for r in a_rows}
+        b_targets = {int(b_moves[r]) for r in b_rows}
+        if len(a_targets) == 1 and a_targets == b_targets:
             same_target += 1
         else:
             conflicts.append(
@@ -822,6 +842,8 @@ def _check_pair_integrity(
                     "b_rows": b_rows[:4],
                     "a_move": int(a_moves[a_rows[0]]),
                     "b_move": int(b_moves[b_rows[0]]),
+                    "a_moves_set": sorted(a_targets),
+                    "b_moves_set": sorted(b_targets),
                 }
             )
     within_a_dupes = sum(len(v) - 1 for v in a_hashes.values() if len(v) > 1)
@@ -955,10 +977,15 @@ def verify_receipt(
     is_empty_split = False
     meta_path = dataset_dir / "metadata.json"
     if meta_path.is_file():
-        with open(meta_path, "r", encoding="utf-8") as f:
-            metadata = json.load(f)
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                metadata = json.load(f)
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata.json root must be a JSON object")
             if int(metadata.get("num_samples", 0)) == 0:
                 is_empty_split = True
+        except Exception as exc:
+            reasons.append(f"metadata.json unreadable or invalid: {exc}")
 
     # Always verify against the candidate dataset root. Falling back to the
     # receipt's recorded directory verified the ORIGINAL bytes and certified a
@@ -1072,8 +1099,16 @@ def require_validated_dataset(
     meta_path = data_dir / "metadata.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"Dataset metadata not found at {meta_path}")
-    with open(meta_path, "r", encoding="utf-8") as f:
-        metadata = json.load(f)
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            metadata = json.load(f)
+        if not isinstance(metadata, dict):
+            raise ValueError("metadata.json root must be a JSON object")
+        num_samples = int(metadata.get("num_samples", 0))
+    except Exception as exc:
+        raise DatasetContractError(
+            f"{consumer}: invalid metadata.json at {meta_path}: {exc}"
+        ) from exc
 
     role: Optional[DatasetRole]
     if expected_role:
@@ -1086,7 +1121,6 @@ def require_validated_dataset(
     else:
         role = _classify(metadata)
 
-    num_samples = int(metadata.get("num_samples", 0))
     outcomes_path = data_dir / "outcomes.bin"
     if not outcomes_path.is_file():
         raise FileNotFoundError(f"outcomes.bin missing in {data_dir}")

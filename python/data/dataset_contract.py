@@ -57,8 +57,9 @@ MASK_PACKED_BYTES: int = (NUM_ACTIONS + 7) // 8  # 4672 actions -> 584 bytes
 # Side-to-move sidecar (audit ZC-005): 1 byte uint8 per sample (1=white, 0=black).
 STM_BYTES_PER_SAMPLE: int = 1
 
-# Required array files for every split (the loader memory-maps all of these
-# unconditionally, so any loadable dataset must carry them).
+# Required array files for every validated split (BinaryChessDataset maps all
+# except stm.bin, which is optional if absent; GpuResidentDataLoader stat-checks
+# game_ids.bin and treats stm.bin as optional).
 REQUIRED_ARRAYS: tuple[str, ...] = (
     "planes.bin",
     "moves.bin",

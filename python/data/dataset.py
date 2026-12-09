@@ -360,6 +360,7 @@ class BinaryChessDataset(Dataset):
                 stm_path,
                 self.num_samples * np.dtype(np.uint8).itemsize,
                 sample_stride=np.dtype(np.uint8).itemsize,
+                exact=True,
             )
             if self.num_samples > 0:
                 self.stm: Optional[Union[np.memmap, np.ndarray]] = np.memmap(
@@ -376,7 +377,9 @@ class BinaryChessDataset(Dataset):
         # Optional Stockfish blended value targets: (N, 3) float32
         val_targets_path = self.data_dir / "value_targets.bin"
         if val_targets_path.exists() and self.num_samples > 0:
-            _check_st_size(val_targets_path, self.num_samples * 3 * 4, sample_stride=3 * 4)
+            _check_st_size(
+                val_targets_path, self.num_samples * 3 * 4, sample_stride=3 * 4, exact=True
+            )
             self.value_targets = np.memmap(
                 val_targets_path,
                 dtype=np.float32,
@@ -392,7 +395,10 @@ class BinaryChessDataset(Dataset):
                     raise ValueError(
                         f"Non-finite or negative values in value_targets.bin in {self.data_dir}"
                     )
-                valid_outcomes = (sample_outcomes != OUTCOME_UNAVAILABLE) & (sample_outcomes <= 2)
+                max_valid_outcome = 4 if getattr(self, "is_syzygy", False) else 2
+                valid_outcomes = (sample_outcomes != OUTCOME_UNAVAILABLE) & (
+                    sample_outcomes <= max_valid_outcome
+                )
                 if np.any(valid_outcomes):
                     vt_sums = sample_vt[valid_outcomes].sum(axis=-1)
                     if np.any(vt_sums <= 0.0):
@@ -406,7 +412,10 @@ class BinaryChessDataset(Dataset):
         policy_targets_path = self.data_dir / "policy_targets.bin"
         if policy_targets_path.exists() and self.num_samples > 0:
             _check_st_size(
-                policy_targets_path, self.num_samples * NUM_ACTIONS * 4, sample_stride=NUM_ACTIONS * 4
+                policy_targets_path,
+                self.num_samples * NUM_ACTIONS * 4,
+                sample_stride=NUM_ACTIONS * 4,
+                exact=True,
             )
             self.policy_targets = np.memmap(
                 policy_targets_path,
@@ -450,7 +459,10 @@ class BinaryChessDataset(Dataset):
         masks_path = self.data_dir / "masks.bin"
         if masks_path.exists() and self.num_samples > 0:
             _check_st_size(
-                masks_path, self.num_samples * MASK_PACKED_BYTES, sample_stride=MASK_PACKED_BYTES
+                masks_path,
+                self.num_samples * MASK_PACKED_BYTES,
+                sample_stride=MASK_PACKED_BYTES,
+                exact=True,
             )
             self.masks = np.memmap(
                 masks_path,
@@ -624,7 +636,10 @@ class SourceAwareCombinedDataset(Dataset):
         # marker is enforced here.
         sample = self.tactics_ds[idx - self.n_master]
         is_syzygy = getattr(self.tactics_ds, "is_syzygy", False)
-        sample["is_tactical"] = torch.tensor(not is_syzygy, dtype=torch.bool)
+        sample["is_tactical"] = torch.tensor(
+            bool(getattr(self.tactics_ds, "is_tactical", False)) or not is_syzygy,
+            dtype=torch.bool,
+        )
         return sample
 
     def get_sampler(
@@ -845,6 +860,13 @@ class GpuResidentDataLoader:
                 shape=(self.num_samples,),
             )
             self._memmaps.extend([planes_m, moves_m, plies_m])
+            # Contract parity (S11-F11): stat-check game_ids.bin when present
+            # so a truncated/corrupt shard fails on the GPU loader just like
+            # BinaryChessDataset. (GpuResidentDataLoader does not emit "game_id"
+            # or "is_tactical" batch keys — no trainer/eval consumer reads them.)
+            game_ids_path = self.data_dir / "game_ids.bin"
+            if game_ids_path.exists():
+                _check_st_size(game_ids_path, self.num_samples * 8, sample_stride=8, exact=True)
             # Optional ADP-13 stream: carried into batches as "plies_left" so the
             # MLH auxiliary loss fires on the GPU-resident path exactly as on the
             # disk-backed path. Absent stream => key absent => MLH off (legacy).
@@ -1267,6 +1289,15 @@ class GpuResidentDataLoader:
                     w_master = (1.0 - tactics_ratio) / n_master
                     w_np = np.where(tactics_mask, w_tactics, w_master).astype(np.float32)
                     self.sample_weights = torch.from_numpy(w_np).to(self.device)
+                else:
+                    logger.warning(
+                        "Requested tactics_ratio=%.3f on single-source dataset "
+                        "(n_master=%d, n_tactics=%d) in %s; using uniform sampling.",
+                        tactics_ratio,
+                        n_master,
+                        n_tactics,
+                        self.data_dir,
+                    )
 
         # Segment layout for the (possibly combined) dataset. Planes and masks
         # are read segment-aware so no full-size copy is ever materialized in
@@ -1712,75 +1743,38 @@ class GpuResidentDataLoader:
             else self.epoch_num_samples
         )
 
-        # Reusable mixed-tier staging buffers (avoid per-batch allocation).
-        _buf: Dict[str, Optional[torch.Tensor]] = {
-            "planes": None,
-            "moves": None,
-            "targets": None,
-            "plies": None,
-            "masks": None,
-            "policy_targets": None,
-        }
-
+        # Direct per-batch allocation for mixed-tier spillover batches (avoids
+        # allocating a separate staging buffer + cloning every tensor).
         def _staging(curr_bs: int) -> tuple[torch.Tensor, ...]:
-            bp = _buf["planes"]
-            if bp is None or bp.shape[0] < curr_bs:
-                bp = torch.empty(
-                    (self.batch_size, *self.planes_shape),
-                    dtype=self.storage_dtype,
-                    device=self.device,
-                    memory_format=torch.channels_last,
-                )
-                bm = torch.empty((self.batch_size,), dtype=torch.long, device=self.device)
-                bt = torch.empty((self.batch_size, 3), dtype=self.storage_dtype, device=self.device)
-                bl = torch.empty((self.batch_size,), dtype=torch.long, device=self.device)
-                bpl = (
-                    torch.empty((self.batch_size,), dtype=torch.long, device=self.device)
-                    if self.has_plies_left
-                    else None
-                )
-                bmk = (
-                    torch.empty(
-                        (self.batch_size, MASK_PACKED_BYTES), dtype=torch.uint8, device=self.device
-                    )
-                    if self.has_masks
-                    else None
-                )
-                bpt = (
-                    torch.empty(
-                        (self.batch_size, NUM_ACTIONS), dtype=self.storage_dtype, device=self.device
-                    )
-                    if self.has_policy_targets
-                    else None
-                )
-                _buf.update(
-                    {
-                        "planes": bp,
-                        "moves": bm,
-                        "targets": bt,
-                        "plies": bl,
-                        "plies_left": bpl,
-                        "masks": bmk,
-                        "policy_targets": bpt,
-                    }
-                )
-            assert (
-                _buf["moves"] is not None
-                and _buf["targets"] is not None
-                and _buf["plies"] is not None
+            bp = torch.empty(
+                (curr_bs, *self.planes_shape),
+                dtype=self.storage_dtype,
+                device=self.device,
+                memory_format=torch.channels_last,
             )
-            # Return CLONED slices to prevent staging-buffer aliasing across batches.
-            return (
-                bp[:curr_bs].clone(),
-                _buf["moves"][:curr_bs].clone(),
-                _buf["targets"][:curr_bs].clone(),
-                _buf["plies"][:curr_bs].clone(),
-                _buf["masks"][:curr_bs].clone() if _buf["masks"] is not None else None,
-                _buf["policy_targets"][:curr_bs].clone()
-                if _buf["policy_targets"] is not None
-                else None,
-                _buf["plies_left"][:curr_bs].clone() if _buf["plies_left"] is not None else None,
+            bm = torch.empty((curr_bs,), dtype=torch.long, device=self.device)
+            bt = torch.empty((curr_bs, 3), dtype=self.storage_dtype, device=self.device)
+            bl = torch.empty((curr_bs,), dtype=torch.long, device=self.device)
+            bmk = (
+                torch.empty(
+                    (curr_bs, MASK_PACKED_BYTES), dtype=torch.uint8, device=self.device
+                )
+                if self.has_masks
+                else None
             )
+            bpt = (
+                torch.empty(
+                    (curr_bs, NUM_ACTIONS), dtype=self.storage_dtype, device=self.device
+                )
+                if self.has_policy_targets
+                else None
+            )
+            bpl = (
+                torch.empty((curr_bs,), dtype=torch.long, device=self.device)
+                if self.has_plies_left
+                else None
+            )
+            return bp, bm, bt, bl, bmk, bpt, bpl
 
         for start in range(0, limit, self.batch_size):
             end = min(start + self.batch_size, self.epoch_num_samples)

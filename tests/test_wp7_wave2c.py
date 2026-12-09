@@ -368,3 +368,159 @@ def test_s08_f22_worker_runner_loop_backs_off_on_inference_error(
 
     assert len(sleeps) >= 2
     assert sleeps[1] > sleeps[0]
+
+
+# ============================================================================
+# S11 regression tests
+# ============================================================================
+
+
+def _write_minimal_split(split_dir: Path, num_samples: int = 2, outcomes=None, moves=None, role: str = "games_wdl") -> None:
+    import json
+    from python.data.dataset_contract import SCHEMA_VERSION
+
+    split_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "num_samples": num_samples,
+        "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
+        "schema_version": SCHEMA_VERSION,
+        "role": role,
+    }
+    (split_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    np.zeros((num_samples, NUM_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32).tofile(
+        split_dir / "planes.bin"
+    )
+    mv = np.zeros((num_samples,), dtype=np.int16) if moves is None else np.asarray(moves, dtype=np.int16)
+    mv.tofile(split_dir / "moves.bin")
+    oc = np.zeros((num_samples,), dtype=np.uint8) if outcomes is None else np.asarray(outcomes, dtype=np.uint8)
+    oc.tofile(split_dir / "outcomes.bin")
+    np.arange(1, num_samples + 1, dtype=np.uint64).tofile(split_dir / "game_ids.bin")
+    np.full((num_samples,), 10, dtype=np.int16).tofile(split_dir / "plies.bin")
+    np.ones((num_samples,), dtype=np.uint8).tofile(split_dir / "stm.bin")
+
+
+def test_s11_f06_disk_space_check_raises_outside_try(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from types import SimpleNamespace
+    from python.data.build_dataset import build_binary_dataset
+
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _p: SimpleNamespace(free=10 * 1024 * 1024)
+    )
+    pgn = tmp_path / "empty.pgn"
+    pgn.write_text("", encoding="utf-8")
+    with pytest.raises(OSError, match="Insufficient disk space"):
+        build_binary_dataset(pgn, output_dir=tmp_path / "out")
+
+
+def test_s11_f07_cross_split_conflict_compares_full_target_sets(tmp_path: Path) -> None:
+    from python.data.dataset_validation import _check_pair_integrity
+
+    a_dir = tmp_path / "train"
+    b_dir = tmp_path / "val"
+    # Identical planes on all rows: a has moves [1, 1], b has moves [1, 2]
+    _write_minimal_split(a_dir, num_samples=2, moves=[1, 1])
+    _write_minimal_split(b_dir, num_samples=2, moves=[1, 2])
+    np.arange(10, 12, dtype=np.uint64).tofile(b_dir / "game_ids.bin")
+
+    results = _check_pair_integrity(a_dir, b_dir, exhaustive_states=True, max_bounded_rows=100)
+    overlap = next(r for r in results if r.name == "encoded_state_overlap")
+    assert "conflicting-target: 1" in overlap.detail
+
+
+def test_s11_f08_unresolved_role_emits_not_applicable(tmp_path: Path) -> None:
+    import json
+    from python.data.dataset_validation import CheckStatus, validate_split
+
+    split_dir = tmp_path / "train"
+    _write_minimal_split(split_dir, num_samples=2)
+    meta = json.loads((split_dir / "metadata.json").read_text(encoding="utf-8"))
+    del meta["role"]
+    (split_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    rep = validate_split(split_dir, role=None)
+    by_name = {c.name: c for c in rep.results}
+    assert by_name["outcome_domain"].status == CheckStatus.NOT_APPLICABLE
+    assert by_name["role_label_availability"].status == CheckStatus.NOT_APPLICABLE
+
+
+def test_s11_f09_corrupt_metadata_handled_by_verify_and_gate(tmp_path: Path) -> None:
+    from python.data.dataset_contract import DatasetContractError
+    from python.data.dataset_validation import (
+        RECEIPT_NAME,
+        require_validated_dataset,
+        verify_receipt,
+    )
+
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir()
+    (ds_dir / "metadata.json").write_text("{corrupt json", encoding="utf-8")
+    (ds_dir / RECEIPT_NAME).write_text('{"files": {}}', encoding="utf-8")
+
+    ok, reasons, _ = verify_receipt(ds_dir, deep=False)
+    assert ok is False
+    assert any("metadata.json" in r for r in reasons)
+
+    with pytest.raises(DatasetContractError, match="invalid metadata.json"):
+        require_validated_dataset(ds_dir)
+
+
+def test_s11_f11_f17_loader_strict_size_and_syzygy_value_targets(tmp_path: Path) -> None:
+    from python.data.dataset import BinaryChessDataset, GpuResidentDataLoader
+
+    split_dir = tmp_path / "train"
+    _write_minimal_split(split_dir, num_samples=2, outcomes=[0, 4], role="endgame_syzygy")
+
+    # S11-F17: value_targets.bin with syzygy outcomes {0, 4} and exact size
+    vt = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    vt.tofile(split_dir / "value_targets.bin")
+    ds = BinaryChessDataset(split_dir)
+    assert ds.value_targets is not None
+    ds.close()
+
+    # S11-F17: trailing bytes on stm.bin rejected with exact=True
+    (split_dir / "stm.bin").write_bytes(b"\x01\x00\x00")
+    with pytest.raises(ValueError, match="trailing data"):
+        BinaryChessDataset(split_dir)
+    np.ones((2,), dtype=np.uint8).tofile(split_dir / "stm.bin")
+
+    # S11-F11: GpuResidentDataLoader rejects truncated game_ids.bin
+    (split_dir / "game_ids.bin").write_bytes(b"\x01\x02\x03")
+    with pytest.raises(ValueError, match="game_ids.bin"):
+        GpuResidentDataLoader(split_dir, batch_size=2, device="cpu")
+
+
+def test_s11_f14_f15_combined_is_tactical_and_single_source_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from python.data.dataset import (
+        BinaryChessDataset,
+        GpuResidentDataLoader,
+        SourceAwareCombinedDataset,
+    )
+
+    m_dir = tmp_path / "master"
+    t_dir = tmp_path / "tactics"
+    _write_minimal_split(m_dir, num_samples=2, outcomes=[0, 1])
+    _write_minimal_split(t_dir, num_samples=2, outcomes=[0, 1], role="endgame_syzygy")
+
+    m_ds = BinaryChessDataset(m_dir, is_tactical=False)
+    t_ds = BinaryChessDataset(t_dir, is_tactical=True)
+    try:
+        comb = SourceAwareCombinedDataset(m_ds, t_ds, tactics_ratio=0.5)
+        assert bool(comb[2]["is_tactical"].item()) is True
+    finally:
+        m_ds.close()
+        t_ds.close()
+
+    # S11-F15: all-tactical dataset with 0 < tactics_ratio < 1 logs warning
+    all_tac = tmp_path / "all_tac"
+    _write_minimal_split(all_tac, num_samples=2, outcomes=[255, 255], role="policy_tactics")
+    with caplog.at_level(logging.WARNING):
+        loader = GpuResidentDataLoader(
+            all_tac, batch_size=2, device="cpu", tactics_ratio=0.25
+        )
+        loader.close()
+    assert any("single-source dataset" in r.message for r in caplog.records)

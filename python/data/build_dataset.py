@@ -534,15 +534,17 @@ def build_binary_dataset(
     val_dir.mkdir(parents=True, exist_ok=True)
     test_dir.mkdir(parents=True, exist_ok=True)
 
-    # Pre-check disk space (at least 200 MB free)
+    # Pre-check disk space (at least 200 MB free). Only catch platform errors
+    # from disk_usage(); an actual low-disk condition must fail the build.
+    free_bytes: Optional[int] = None
     try:
         free_bytes = shutil.disk_usage(out_dir if out_dir.exists() else out_dir.parent).free
-        if free_bytes < 200 * 1024 * 1024:
-            raise OSError(
-                f"Insufficient disk space ({free_bytes / 1e6:.1f} MB available, need >= 200 MB)"
-            )
     except Exception as e:
         logger.debug("Disk usage check warning: %s", e)
+    if free_bytes is not None and free_bytes < 200 * 1024 * 1024:
+        raise OSError(
+            f"Insufficient disk space ({free_bytes / 1e6:.1f} MB available, need >= 200 MB)"
+        )
 
     def _part_paths(split_dir: Path) -> dict[str, Path]:
         return {
