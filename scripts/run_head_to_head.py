@@ -375,10 +375,10 @@ def main() -> int:
         "capped_games": tally["capped"],
         "engine_failures": tally["failures"],
         "a_score": round(score, 4),
-        "elo_diff": round(elo_diff, 1) if not math.isinf(elo_diff) else None,
+        "elo_diff": round(elo_diff, 1) if (elo_diff is not None and not math.isinf(elo_diff)) else None,
         "elo_diff_a_minus_b_95ci": [
-            round(lo, 1) if not math.isinf(lo) else None,
-            round(hi, 1) if not math.isinf(hi) else None,
+            round(lo, 1) if (lo is not None and not math.isinf(lo)) else None,
+            round(hi, 1) if (hi is not None and not math.isinf(hi)) else None,
         ],
         "pairing_analysis": paired_analysis,
         "games_csv": str(games_csv),

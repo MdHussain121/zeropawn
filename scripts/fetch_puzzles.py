@@ -95,7 +95,7 @@ def fetch_puzzles(
     req = urllib.request.Request(PUZZLE_URL, headers={"User-Agent": "ZeroPawn/1.0"})
     selected_rows = []
 
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=120) as resp:
         dctx = zstandard.ZstdDecompressor()
         stream_reader = dctx.stream_reader(resp)
         text_stream = io.TextIOWrapper(stream_reader, encoding="utf-8")

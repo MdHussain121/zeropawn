@@ -506,7 +506,7 @@ def run_capture(argv, stdin_bytes=None, timeout=300):
     return proc.returncode, "OK", out, err
 
 
-def check_op(op, keep=False):
+def check_op(op):
     name, direct, cmd_args, stdin, timeout = op[0], op[1], op[2], op[3], op[4]
     sections = op[5] if len(op) > 5 else None
     loose_facts = op[6] if len(op) > 6 else None
@@ -568,8 +568,19 @@ def main() -> int:
         print(f"unknown op: {args.op}")
         return 1
     failures: list[str] = []
-    for op in ops:
-        failures.extend(check_op(op, keep=args.keep))
+    try:
+        for op in ops:
+            failures.extend(check_op(op))
+    finally:
+        if not args.keep:
+            import shutil
+            tmp_dir = REPO_ROOT / "tmp"
+            if tmp_dir.is_dir():
+                for p in tmp_dir.glob("parity_*"):
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        p.unlink(missing_ok=True)
     if failures:
         print("\nPARITY FAILURES:")
         for failure in failures:

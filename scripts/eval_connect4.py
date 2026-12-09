@@ -47,7 +47,7 @@ def load_connect4_state_dict(model_path, device="cpu"):
     return checkpoint
 
 
-def evaluate_vs_random(model_path="models/connect4_model.pt", num_games=100, sims=50):
+def evaluate_vs_random(model_path="models/connect4_model.pt", num_games=100, sims=50, seed=42):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = Connect4Net().to(device)
 
@@ -71,6 +71,8 @@ def evaluate_vs_random(model_path="models/connect4_model.pt", num_games=100, sim
     cfg = zeropawn_cpp.MCTSConfig()
     cfg.c_puct = 2.0
     cfg.add_noise = False
+    cfg.seed = int(seed)
+    rng = random.Random(int(seed))
     mcts = zeropawn_cpp.MCTS(cfg)
 
     wins = 0
@@ -90,7 +92,7 @@ def evaluate_vs_random(model_path="models/connect4_model.pt", num_games=100, sim
                 res = mcts.search(game, sims, eval_fn)
                 action = res.best_action
             else:
-                action = random.choice(legal)
+                action = rng.choice(legal)
 
             game.apply_action(action)
 
@@ -128,5 +130,6 @@ if __name__ == "__main__":
         help="Path to Connect 4 model.",
     )
     parser.add_argument("--sims", type=int, default=50, help="MCTS simulations per move.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility.")
     args = parser.parse_args()
-    evaluate_vs_random(model_path=args.model_path, num_games=args.games, sims=args.sims)
+    evaluate_vs_random(model_path=args.model_path, num_games=args.games, sims=args.sims, seed=args.seed)

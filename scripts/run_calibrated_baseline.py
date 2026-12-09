@@ -35,7 +35,12 @@ def git_head() -> str:
 
 def stockfish_version(sf_path: str | Path) -> str:
     p = subprocess.Popen([str(sf_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    out, _ = p.communicate("uci\nquit\n", timeout=30)
+    try:
+        out, _ = p.communicate("uci\nquit\n", timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        p.kill()
+        p.wait()
+        return "?"
     name = next((l for l in out.splitlines() if l.startswith("id name")), "?")
     return name
 

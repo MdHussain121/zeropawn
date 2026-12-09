@@ -230,14 +230,13 @@ def _select_build_tree(repo_root: Path, artifact_name: str) -> Path | None:
 
 def _source_hashes(repo_root: Path) -> dict[str, str]:
     hashes: dict[str, str] = {}
-    for path in sorted(repo_root.rglob("*")):
-        rel = path.relative_to(repo_root)
-        parts = rel.parts
-        if not parts or parts[0] != "cpp":
-            continue
-        if path.suffix.lower() not in SOURCE_SUFFIXES or not path.is_file():
-            continue
-        hashes[rel.as_posix()] = _sha256(path)
+    cpp_dir = repo_root / "cpp"
+    if cpp_dir.is_dir():
+        for path in sorted(cpp_dir.rglob("*")):
+            if path.suffix.lower() not in SOURCE_SUFFIXES or not path.is_file():
+                continue
+            rel = path.relative_to(repo_root)
+            hashes[rel.as_posix()] = _sha256(path)
     for extra in ("CMakeLists.txt", "cpp/CMakeLists.txt"):
         if (repo_root / extra).is_file():
             hashes[extra] = _sha256(repo_root / extra)

@@ -296,10 +296,10 @@ def main() -> None:
                     loc.parent.mkdir(parents=True, exist_ok=True)
                     loc.write_text(content, encoding="utf-8")
                     loc.with_suffix(".epd").write_text(epd_content, encoding="utf-8")
-            except Exception:
-                pass
-    except Exception:
-        pass
+            except Exception as exc:
+                print(f"WARNING: failed to sync canonical book {loc}: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARNING: failed to sync canonical opening book: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

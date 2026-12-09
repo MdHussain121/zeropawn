@@ -263,7 +263,7 @@ def evaluate_heldout(
                 ("masked_top3", f"{masked_top3:.2f}% (M, gate >= 60.0%)"),
                 ("raw_top1", f"{raw_top1:.2f}% (M)"),
                 ("raw_top3", f"{raw_top3:.2f}% (M)"),
-                ("pct_legal_top1", f"{pct_legal:.2f}% (M, required 100.0%)"),
+                ("pct_legal_top1", f"{pct_legal:.2f}% (M, post-mask check)"),
                 ("policy_loss", f"{policy_loss:.4f} (M)"),
                 ("wdl_loss", f"{wdl_loss:.4f} (M)"),
                 ("entropy_nats", f"{entropy:.4f} (M)"),

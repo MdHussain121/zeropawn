@@ -46,6 +46,7 @@ from typing import Any, Optional, Union
 
 import psutil
 import torch
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -435,8 +436,6 @@ class SprtMatchRunner:
                 probs = torch.softmax(p_logits.float(), dim=-1).squeeze(0).cpu().numpy()
                 v_probs = torch.softmax(v_wdl.float(), dim=-1).squeeze(0).cpu().numpy()
                 scalar_val = float(v_probs[0] - v_probs[2])
-            import numpy as np
-
             return np.ascontiguousarray(probs, dtype=np.float32), scalar_val
 
         return eval_fn
@@ -774,18 +773,6 @@ class SprtMatchRunner:
             games_played.extend(batch_results)
             dt = time.time() - t0
 
-            with open(pgn_file, "a", encoding="utf-8") as pf:
-                for gr in batch_results:
-                    white_name = f"{name}" if gr["cand_white"] else "Base"
-                    black_name = "Base" if gr["cand_white"] else f"{name}"
-                    pf.write(f'[Event "SPRT: {name} vs Base"]\n')
-                    pf.write(f'[White "{white_name}"]\n')
-                    pf.write(f'[Black "{black_name}"]\n')
-                    pf.write(f'[Result "{gr["board_result"]}"]\n')
-                    pf.write(f'[FEN "{gr["opening_fen"]}"]\n')
-                    pf.write(f'[CandidateWhite "{gr["cand_white"]}"]\n\n')
-                    pf.write(" ".join(gr["moves"]) + f" {gr['board_result']}\n\n")
-
             counts = _tally()
             cand_wins, cand_draws, cand_losses = counts["wins"], counts["draws"], counts["losses"]
             sprt = primary_sprt(games_played, elo0=elo0, elo1=elo1, variance=variance_mode)
@@ -826,12 +813,26 @@ class SprtMatchRunner:
                 "uncounted_games": counts["uncounted_games"],
                 "games": games_played,
             }
+            # Persist authoritative state BEFORE appending PGN so a crash
+            # between writes never duplicates PGN games on resume (S18-F20).
             tmp_state_file = state_file.with_name(f"{state_file.name}.tmp.{os.getpid()}")
             with open(tmp_state_file, "w", encoding="utf-8") as sf:
                 json.dump(state_data, sf, indent=2)
                 sf.flush()
                 os.fsync(sf.fileno())
             os.replace(tmp_state_file, state_file)
+
+            with open(pgn_file, "a", encoding="utf-8") as pf:
+                for gr in batch_results:
+                    white_name = f"{name}" if gr["cand_white"] else "Base"
+                    black_name = "Base" if gr["cand_white"] else f"{name}"
+                    pf.write(f'[Event "SPRT: {name} vs Base"]\n')
+                    pf.write(f'[White "{white_name}"]\n')
+                    pf.write(f'[Black "{black_name}"]\n')
+                    pf.write(f'[Result "{gr["board_result"]}"]\n')
+                    pf.write(f'[FEN "{gr["opening_fen"]}"]\n')
+                    pf.write(f'[CandidateWhite "{gr["cand_white"]}"]\n\n')
+                    pf.write(" ".join(gr["moves"]) + f" {gr['board_result']}\n\n")
 
             if sprt["decision"] != "CONTINUE":
                 lb_str = (

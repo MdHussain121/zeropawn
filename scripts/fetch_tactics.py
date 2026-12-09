@@ -8,8 +8,9 @@ quality-gated, rating-spread training set in ONE streaming pass using quotas:
 - Rating spread quotas: uniform-ish coverage 1100-2400 so the net learns
   basic motifs AND hard tactics (NOT just the 1200-1600 eval band, which would
   leak the benchmark into training).
-- Theme caps: no single theme (e.g. mateIn1) may exceed its share, forcing
-  motif diversity (pins, forks, skewers, deflections, endgames...).
+- Theme caps: no single-theme puzzle (e.g. mateIn1) may exceed its share, forcing
+  motif diversity (pins, forks, skewers, deflections, endgames...). Multi-theme
+  puzzles are exempt so compound tags (e.g. mateIn2 + short) are not starved.
 - Dedupe by PuzzleId.
 
 Output CSV keeps the official header:
@@ -120,7 +121,7 @@ def fetch_tactics(
     )
 
     req = urllib.request.Request(PUZZLE_URL, headers={"User-Agent": "ZeroPawn/1.0"})
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=120) as resp:
         dctx = zstandard.ZstdDecompressor()
         reader = csv.reader(io.TextIOWrapper(dctx.stream_reader(resp), encoding="utf-8"))
         header = next(reader)
@@ -148,11 +149,9 @@ def fetch_tactics(
             b = bin_index(rating, min_rating, max_rating, bins=bins)
             if b is None or filled[b] >= quotas[b]:
                 continue
-            # theme diversity cap (checked against dominant theme)
-            if themes:
-                top = max(themes, key=lambda t: theme_counts[t])
-                if theme_counts[top] >= int(target_count * MAX_THEME_SHARE) and len(themes) == 1:
-                    continue
+            # theme diversity cap for single-theme puzzles
+            if len(themes) == 1 and theme_counts[themes[0]] >= int(target_count * MAX_THEME_SHARE):
+                continue
             seen.add(pid)
             selected.append(row)
             filled[b] += 1

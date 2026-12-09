@@ -139,8 +139,6 @@ def run_memory_diagnostic(
     client = DirectInferenceClient(server)
 
     # Harness position/summary tracking
-    harness_positions_list: List[Any] = []
-    harness_summaries_list: List[Any] = []
     positions_generated = [0]
     games_completed = [0]
 
@@ -278,8 +276,6 @@ def run_memory_diagnostic(
                     "mean_game_cache": round(cache_stats["mean_game_cache_entries"], 1),
                     "games_completed": games_completed[0],
                     "positions_generated": positions_generated[0],
-                    "harness_held_positions": len(harness_positions_list),
-                    "harness_held_summaries": len(harness_summaries_list),
                     "tracemalloc_top10": tm_top10,
                 }
                 snapshots.append(snap)

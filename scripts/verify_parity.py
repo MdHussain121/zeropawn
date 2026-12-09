@@ -6,8 +6,9 @@ Compares:
 3. Checkpoint hashes, metadata, and forward pass outputs
 4. Scripted UCI session protocol responses
 5. 10-Puzzle evaluation metrics
-6. CLI help texts diff (verifying only name updates occurred)
-7. Launcher execution (zeropawn.cmd and chess.cmd forwarding shim)
+6. 2-Game Self-Play Parity (Seed Contract)
+7. CLI help texts & Windows launchers (zeropawn.cmd and chess.cmd forwarding shim)
+8. Unwanted legacy token scan
 
 Outputs results to docs/rename/after/ and generates docs/rename/PARITY_REPORT.md.
 """
@@ -119,7 +120,7 @@ CANONICAL_PERFT = {
 
 
 def verify_perft() -> tuple[bool, str]:
-    print("\n--- [1/7] Verifying Perft Parity ---")
+    print("\n--- [1/8] Verifying Perft Parity ---")
     before_file = BEFORE_DIR / "perft_values.json"
     if before_file.is_file():
         ref_data = json.loads(before_file.read_text(encoding="utf-8"))
@@ -152,7 +153,7 @@ def verify_perft() -> tuple[bool, str]:
 
 
 def verify_cpp_golden() -> tuple[bool, str]:
-    print("\n--- [2/7] Verifying C++ Golden MCTS Parity ---")
+    print("\n--- [2/8] Verifying C++ Golden MCTS Parity ---")
     before_file = BEFORE_DIR / "cpp_golden.json"
     before_data = json.loads(before_file.read_text(encoding="utf-8")) if before_file.is_file() else None
 
@@ -249,7 +250,7 @@ def verify_cpp_golden() -> tuple[bool, str]:
 
 
 def verify_checkpoints() -> tuple[bool, str]:
-    print("\n--- [3/7] Verifying Checkpoint Loading Integrity ---")
+    print("\n--- [3/8] Verifying Checkpoint Loading Integrity ---")
     before_file = BEFORE_DIR / "checkpoints_info.json"
     if not before_file.is_file():
         return False, "Missing before snapshot checkpoints_info.json"
@@ -328,7 +329,7 @@ def verify_checkpoints() -> tuple[bool, str]:
 
 
 def verify_uci() -> tuple[bool, str]:
-    print("\n--- [4/7] Verifying UCI Protocol Session ---")
+    print("\n--- [4/8] Verifying UCI Protocol Session ---")
     before_file = BEFORE_DIR / "uci_transcript.txt"
     before_lines = (
         [l.strip() for l in before_file.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -376,7 +377,7 @@ def verify_uci() -> tuple[bool, str]:
 
 
 def verify_puzzles() -> tuple[bool, str]:
-    print("\n--- [5/7] Verifying 10-Puzzle Evaluation ---")
+    print("\n--- [5/8] Verifying 10-Puzzle Evaluation ---")
     before_file = BEFORE_DIR / "puzzles_10eval.json"
     before_data = (
         json.loads(before_file.read_text(encoding="utf-8")) if before_file.is_file() else None

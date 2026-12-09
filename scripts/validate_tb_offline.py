@@ -220,6 +220,7 @@ def audit_dataset(
             )
         )
 
+    denom = max(1, total_games)
     subset_note = "" if max_games is None else f" (subset {total_games} of {total_available} (D))"
     emit_report(
         results_table(
@@ -229,7 +230,7 @@ def audit_dataset(
                 (
                     "adjudicated",
                     f"{len(adjudicated_games)}/{total_games} "
-                    f"({len(adjudicated_games) / total_games * 100:.1f}%) (M)",
+                    f"({len(adjudicated_games) / denom * 100:.1f}%) (M)",
                 ),
                 (
                     "sf_agreement",
@@ -239,19 +240,19 @@ def audit_dataset(
                 ("conversion_failures", f"{conversion_failures} (M)"),
                 ("conversion_blunders", f"{conversion_blunders} (M)"),
                 ("playout_blunders", f"{opponent_blunders} (M)"),
-                ("avg_plies_orig", f"{sum(orig_lengths) / total_games:.1f} (M)"),
-                ("avg_plies_adj", f"{sum(adj_lengths) / total_games:.1f} (M)"),
+                ("avg_plies_orig", f"{sum(orig_lengths) / denom:.1f} (M)"),
+                ("avg_plies_adj", f"{sum(adj_lengths) / denom:.1f} (M)"),
                 (
                     "plies_saved_per_adj",
                     f"{sum(orig_len_by_id[g['game_id']] - g['cut_ply'] for g in adjudicated_games) / max(1, len(adjudicated_games)):.1f} (M)",
                 ),
                 (
                     "draw_rate_orig",
-                    f"{orig_draws}/{total_games} ({orig_draws / total_games * 100:.1f}%) (M)",
+                    f"{orig_draws}/{total_games} ({orig_draws / denom * 100:.1f}%) (M)",
                 ),
                 (
                     "draw_rate_adj",
-                    f"{adj_draws}/{total_games} ({adj_draws / total_games * 100:.1f}%) (M)",
+                    f"{adj_draws}/{total_games} ({adj_draws / denom * 100:.1f}%) (M)",
                 ),
             ]
         )
@@ -283,10 +284,10 @@ def audit_dataset(
         "conversion_failures": conversion_failures,
         "conversion_blunders": conversion_blunders,
         "opponent_blunders": opponent_blunders,
-        "orig_avg_plies": sum(orig_lengths) / total_games,
-        "adj_avg_plies": sum(adj_lengths) / total_games,
-        "orig_draw_rate": orig_draws / total_games,
-        "adj_draw_rate": adj_draws / total_games,
+        "orig_avg_plies": sum(orig_lengths) / denom,
+        "adj_avg_plies": sum(adj_lengths) / denom,
+        "orig_draw_rate": orig_draws / denom,
+        "adj_draw_rate": adj_draws / denom,
         "records": agreement_records,
     }
 

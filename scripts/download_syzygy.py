@@ -70,25 +70,8 @@ def load_manifest(manifest_path: Optional[Path | str] = None) -> dict[str, dict[
 
 def get_expected_checksums(manifest_path: Optional[Path | str] = None) -> dict[str, str]:
     """Return authoritative checksums from repository manifest without unauthenticated fetches (ZC-261)."""
-    try:
-        records = load_manifest(manifest_path)
-        return {fn: rec["sha256"] for fn, rec in records.items()}
-    except Exception as e:
-        print(f"Failed to load authoritative manifest ({e}); fallback to server checksums...")
-        try:
-            req = urllib.request.Request(MD5_URL_LICHESS, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                content = resp.read().decode("utf-8")
-            hashes = {}
-            for line in content.splitlines():
-                line = line.strip()
-                if line.endswith(".rtbw"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        hashes[parts[1]] = parts[0]
-            return hashes
-        except Exception:
-            return {}
+    records = load_manifest(manifest_path)
+    return {fn: rec["sha256"] for fn, rec in records.items()}
 
 
 def get_dtz_checksums() -> dict[str, str]:

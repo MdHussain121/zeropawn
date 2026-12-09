@@ -115,13 +115,19 @@ def evaluate_val_set(
                 outcomes_batch == 0, 1.0, np.where(outcomes_batch == 1, 0.5, 0.0)
             )
 
-            for v, s in zip(values, actual_scores):
-                for b_idx, (b_low, b_high) in enumerate(bins):
-                    if b_low <= v < b_high or (b_idx == len(bins) - 1 and b_low <= v <= b_high):
-                        bin_counts[b_idx] += 1
-                        bin_values[b_idx] += float(v)
-                        bin_scores[b_idx] += float(s)
-                        break
+            valid = (values >= bins[0][0]) & (values <= bins[-1][1])
+            if np.any(valid):
+                v_sub = values[valid].astype(np.float64)
+                s_sub = actual_scores[valid].astype(np.float64)
+                edges = np.array([b[1] for b in bins], dtype=np.float64)
+                b_idx = np.clip(np.searchsorted(edges, v_sub, side="right"), 0, len(bins) - 1)
+                counts = np.bincount(b_idx, minlength=len(bins))
+                v_sums = np.bincount(b_idx, weights=v_sub, minlength=len(bins))
+                s_sums = np.bincount(b_idx, weights=s_sub, minlength=len(bins))
+                for i_b in range(len(bins)):
+                    bin_counts[i_b] += int(counts[i_b])
+                    bin_values[i_b] += float(v_sums[i_b])
+                    bin_scores[i_b] += float(s_sums[i_b])
 
     import math
 

@@ -232,7 +232,7 @@ def inject_root_extension(wheel_path: Path) -> None:
         for p in NATIVE_DIR.iterdir()
         if p.is_file()
         and p.name.startswith("zeropawn_cpp")
-        and (p.suffix in {".pyd", ".so", ".dylib"} or any(p.name.endswith(s) for s in [".pyd", ".so", ".dylib"]))
+        and p.suffix in {".pyd", ".so", ".dylib"}
     ]
     abi_matches = [
         p for p in staged_extensions if ABI_TAG in p.name or CPYTHON_TAG in p.name
