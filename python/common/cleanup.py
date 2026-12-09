@@ -66,6 +66,14 @@ def is_file_locked_or_in_use(path: Path) -> bool:
     lock_path = path.with_name(path.name + ".lock")
     if lock_path.is_file() and _is_lock_held(lock_path, "a+b"):
         return True
+    try:
+        with open(path, "r+b"):
+            pass
+    except PermissionError:
+        logger.info("is_file_locked_or_in_use: write-open permission denied on %s; probing read-only", path)
+        return _is_lock_held(path, "rb")
+    except OSError:
+        return True
     return _is_lock_held(path, "r+b")
 
 
@@ -143,6 +151,13 @@ def prune_checkpoints(
     return _prune_checkpoints(checkpoint_dir, keep_last_n=keep_last_n, extra_keep=extra_keep)
 
 
+def _safe_mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def prune_tfevents(log_dir: str | Path, keep_last_n: int = 1) -> dict[str, int]:
     """Keep newest N TensorBoard event files under log_dir, delete the rest."""
     log_path = Path(log_dir)
@@ -151,7 +166,7 @@ def prune_tfevents(log_dir: str | Path, keep_last_n: int = 1) -> dict[str, int]:
         return stats
     events = sorted(
         log_path.glob("events.out.tfevents.*"),
-        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        key=_safe_mtime,
         reverse=True,
     )
     for p in events[keep_last_n:]:

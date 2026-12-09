@@ -39,16 +39,18 @@ def format_progress_line(
     gpu_util: float,
     model_version: int,
     timestamp: Optional[float] = None,
+    resign_enabled: bool = False,
 ) -> str:
     """Format a single time-based training progress line.
 
     Format:
-    [HH:MM:SS] step=... policy_loss=... wdl_loss=... buffer=... games=... resign=off would_resign_rate=... draw_rate=... cap_rate=... avg_plies=... sims_per_sec=... gpu=... model_version=...
+    [HH:MM:SS] step=... policy_loss=... wdl_loss=... buffer=... games=... resign=on|off would_resign_rate=... draw_rate=... cap_rate=... avg_plies=... sims_per_sec=... gpu=... model_version=...
 
     NOTE: resign_mode, resign_t, and false_resign_ub are explicitly removed.
     """
     ts = datetime.now() if timestamp is None else datetime.fromtimestamp(timestamp)
     time_str = ts.strftime("%H:%M:%S")
+    resign_str = "on" if resign_enabled else "off"
 
     return ascii_safe(
         f"[{time_str}] "
@@ -57,7 +59,7 @@ def format_progress_line(
         f"wdl_loss={wdl_loss:.4f} "
         f"buffer={buffer_size} "
         f"games={games_count} "
-        f"resign=off "
+        f"resign={resign_str} "
         f"would_resign_rate={would_resign_rate:.3f} "
         f"draw_rate={draw_rate:.3f} "
         f"cap_rate={cap_rate:.3f} "
@@ -434,9 +436,11 @@ class ProgressReporter:
         self,
         interval_sec: float = 10.0,
         output_fn: Callable[[str], None] = _flush_print,
+        resign_enabled: bool = False,
     ) -> None:
         self.interval_sec = interval_sec
         self.output_fn = output_fn
+        self.resign_enabled = resign_enabled
         self.last_sims_count: int = 0
         self.last_sims_time: float = 0.0
         self._limiter = RateLimiter(interval_sec)
@@ -475,6 +479,7 @@ class ProgressReporter:
         model_version: int,
         force: bool = False,
         current_time: Optional[float] = None,
+        resign_enabled: Optional[bool] = None,
     ) -> Optional[str]:
         """Emit a progress line if interval_sec has elapsed since last report, or if force is True."""
         now = time.time() if current_time is None else current_time
@@ -496,6 +501,7 @@ class ProgressReporter:
             gpu_util=gpu_util,
             model_version=model_version,
             timestamp=now,
+            resign_enabled=self.resign_enabled if resign_enabled is None else resign_enabled,
         )
         self._limiter.notify(current_time=now)
         try:

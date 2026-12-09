@@ -22,9 +22,20 @@ import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+def format_bytes(n: int) -> str:
+    """Format a byte count into a human-readable string (B / KB / MB / GB)."""
+    if n >= 1024**3:
+        return f"{n / (1024**3):.2f} GB"
+    if n >= 1024**2:
+        return f"{n / (1024**2):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
 
 # SHA-256 of the certified supervised baseline checkpoint (docs/checkpoint_registry.json,
 # "ckpt-10-supervised_baseline_20261031").
@@ -163,6 +174,8 @@ class QuarantineManager:
         self.expected_baseline_prefix = EXPECTED_BASELINE_HASH_PREFIX
         self.registered_checkpoints: Set[str] = set()
         self.disqualified_hashes: Set[str] = set()
+        self._disqualified_prefixes_16: FrozenSet[str] = frozenset()
+        self._disqualified_prefix_buckets: Dict[str, List[str]] = {}
         try:
             from python.model.checkpoint_registry import load_registry
             reg = load_registry(self.repo_root)
@@ -220,6 +233,15 @@ class QuarantineManager:
                             pass
             except Exception:
                 pass
+        self._rebuild_disqualified_index()
+
+    def _rebuild_disqualified_index(self) -> None:
+        buckets: Dict[str, List[str]] = {}
+        for h in self.disqualified_hashes:
+            if len(h) >= 16:
+                buckets.setdefault(h[:16], []).append(h)
+        self._disqualified_prefix_buckets = buckets
+        self._disqualified_prefixes_16 = frozenset(buckets.keys())
 
     def is_disqualified_hash(self, sha: Optional[str]) -> bool:
         """True if the given SHA-256 matches any known quarantined or disqualified checkpoint (ZC-095)."""
@@ -228,9 +250,16 @@ class QuarantineManager:
         s = str(sha).lower()
         if s in self.disqualified_hashes:
             return True
-        # Also check 16-char prefix matches if full hash is compared
+        if len(s) >= 16:
+            prefix = s[:16]
+            if prefix not in self._disqualified_prefixes_16:
+                return False
+            for h in self._disqualified_prefix_buckets.get(prefix, ()):
+                if s.startswith(h) or h.startswith(s):
+                    return True
+            return False
         for h in self.disqualified_hashes:
-            if len(h) >= 16 and (s.startswith(h) or h.startswith(s)):
+            if len(h) >= 16 and h.startswith(s):
                 return True
         return False
 
@@ -319,14 +348,12 @@ class QuarantineManager:
                     pass
         return total_bytes, count
 
+    def format_bytes(self, n: int) -> str:
+        """Public wrapper for human-readable byte formatting."""
+        return format_bytes(n)
+
     def _format_bytes(self, n: int) -> str:
-        if n >= 1024**3:
-            return f"{n / (1024**3):.2f} GB"
-        if n >= 1024**2:
-            return f"{n / (1024**2):.1f} MB"
-        if n >= 1024:
-            return f"{n / 1024:.1f} KB"
-        return f"{n} B"
+        return format_bytes(n)
 
     def inventory_candidates(self) -> List[QuarantineItem]:
         """Discover all legitimate cleanup and quarantine candidates in the workspace."""
@@ -402,6 +429,13 @@ class QuarantineManager:
                 for f in files:
                     file_path = root_path / f
                     if is_buffer:
+                        if file_path.suffix == ".bin":
+                            try:
+                                should_hash = file_path.stat().st_size <= 1024**3
+                            except OSError:
+                                should_hash = True
+                        else:
+                            should_hash = True
                         _add_candidate(
                             file_path,
                             category="replay_buffer",
@@ -409,9 +443,7 @@ class QuarantineManager:
                             run_ownership=rel_root.split("/")[1]
                             if len(rel_root.split("/")) > 1
                             else "phase4_rl",
-                            compute_hash=not (
-                                file_path.suffix == ".bin" and file_path.stat().st_size > 1024**3
-                            ),
+                            compute_hash=should_hash,
                         )
                     elif f.startswith("events.out.tfevents."):
                         _add_candidate(
@@ -728,6 +760,9 @@ class QuarantineManager:
                             continue
 
                         dest = (archive_dir / rel_path).resolve()
+                        if not dest.is_relative_to(archive_dir.resolve()):
+                            ops_log.append(f"[SKIPPED_TRAVERSAL] {rel_path}")
+                            continue
                         dest.parent.mkdir(parents=True, exist_ok=True)
 
                         sz = src.stat().st_size
@@ -925,6 +960,43 @@ class QuarantineManager:
         }
 
 
+_ORIGINAL_QUARANTINE_MANAGER = QuarantineManager
+_QUARANTINE_MANAGER_CACHE: Dict[Tuple[Path, Tuple[Tuple[str, Optional[float]], ...]], QuarantineManager] = {}
+
+
+def _quarantine_cache_key(root: Path) -> Tuple[Path, Tuple[Tuple[str, Optional[float]], ...]]:
+    resolved_root = root.resolve()
+    probe_paths = (
+        resolved_root / "docs" / "checkpoint_registry.json",
+        resolved_root / "python" / "_data" / "checkpoint_registry.json",
+        resolved_root / "quarantine" / "quarantine_ledger.json",
+        resolved_root / "quarantine_ledger.json",
+        resolved_root / "docs" / "quarantine_ledger.json",
+        resolved_root / "quarantine",
+    )
+    mtimes: List[Tuple[str, Optional[float]]] = []
+    for p in probe_paths:
+        try:
+            mtimes.append((str(p), p.stat().st_mtime))
+        except OSError:
+            mtimes.append((str(p), None))
+    return (resolved_root, tuple(mtimes))
+
+
+def _get_cached_quarantine_manager(repo_root: Optional[Path] = None) -> QuarantineManager:
+    if QuarantineManager is not _ORIGINAL_QUARANTINE_MANAGER:
+        return QuarantineManager(repo_root=repo_root)
+    root = Path(__file__).resolve().parent.parent.parent if repo_root is None else Path(repo_root)
+    key = _quarantine_cache_key(root)
+    mgr = _QUARANTINE_MANAGER_CACHE.get(key)
+    if mgr is None:
+        if len(_QUARANTINE_MANAGER_CACHE) >= 16:
+            _QUARANTINE_MANAGER_CACHE.clear()
+        mgr = QuarantineManager(repo_root=root)
+        _QUARANTINE_MANAGER_CACHE[key] = mgr
+    return mgr
+
+
 def is_checkpoint_disqualified(path, *, repo_root=None) -> bool:
     """True when *path*'s content matches a quarantined/disqualified artifact (ZC-010).
 
@@ -949,7 +1021,7 @@ def is_checkpoint_disqualified(path, *, repo_root=None) -> bool:
         )
         return False
     try:
-        manager = QuarantineManager(repo_root=repo_root)
+        manager = _get_cached_quarantine_manager(repo_root=repo_root)
     except Exception as e:  # pragma: no cover - unreadable registry must not block loads
         logger.warning(
             "Checkpoint disqualification screen skipped for %s: quarantine "

@@ -162,7 +162,7 @@ def to_repo_relative(path: Union[str, Path]) -> str:
 def is_production_artifact(path: Union[str, Path]) -> bool:
     """True when ``path`` lies inside the production artifact root."""
     try:
-        resolved = Path(path).resolve()
+        resolved = resolve_artifact_path(path).resolve()
         root = production_artifact_root().resolve()
     except OSError:
         return False
@@ -385,6 +385,13 @@ PRUNING_GLOB_PATTERNS: tuple[str, ...] = (
 )
 
 
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def prune_checkpoints(
     checkpoint_dir: Union[str, Path],
     keep_last_n: int = 3,
@@ -424,7 +431,7 @@ def prune_checkpoints(
         )
     ]
     # Newest first by mtime; keep the head, delete the tail.
-    candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+    candidates.sort(key=_safe_mtime, reverse=True)
     for p in candidates[keep_last_n:]:
         try:
             sz = p.stat().st_size

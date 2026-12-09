@@ -29,7 +29,7 @@ FULL_SEARCH_PROB: float = 0.25
 
 RESIGN_THRESHOLD: float = -0.95
 
-# WDL (win/draw/loss) labels in value-head convention.
+# WDL (win/draw/loss) labels in value-head convention (pinned by parity tests).
 WDL_WIN: float = 1.0
 WDL_DRAW: float = 0.0
 WDL_LOSS: float = -1.0
@@ -37,7 +37,8 @@ WDL_LABELS: tuple = ("win", "draw", "loss")
 
 # Canonical sample size across all required dataset arrays (ZC-268):
 # planes (32*8*8*4=8192) + moves (2) + outcomes (1) + game_ids (8) + plies (2) + stm (1) = 8206 bytes
-BYTES_PER_SAMPLE: int = 8206
+BYTES_PER_SAMPLE: int = STATE_SIZE * 4 + 2 + 1 + 8 + 2 + 1
+# Legacy lowercase alias pinned by test_wp_l02_remediation.py (ZC-268).
 bytes_per_sample: int = BYTES_PER_SAMPLE
 
 # Canonical dataset schema version (ZC-271)

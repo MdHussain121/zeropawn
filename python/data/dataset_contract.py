@@ -248,7 +248,9 @@ def identity_matches(path: Path, identity: Dict[str, Any]) -> bool:
 
 def bytes_per_sample() -> int:
     """Exact byte size of one record across all required arrays."""
-    return (
+    from python.constants import BYTES_PER_SAMPLE
+
+    computed = (
         PLANES_SHAPE[0] * PLANES_SHAPE[1] * PLANES_SHAPE[2] * 4  # float32 planes
         + 2  # int16 move
         + 1  # uint8 outcome
@@ -256,6 +258,8 @@ def bytes_per_sample() -> int:
         + 2  # int16 ply
         + STM_BYTES_PER_SAMPLE  # uint8 side to move (ZC-268)
     )
+    assert computed == BYTES_PER_SAMPLE, f"Schema drift: {computed} != {BYTES_PER_SAMPLE}"
+    return BYTES_PER_SAMPLE
 
 
 def remap_syzygy_outcomes(outcomes: Any) -> Any:
