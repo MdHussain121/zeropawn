@@ -99,9 +99,7 @@ def parse_result(result_str: str) -> int | None:
     return None
 
 
-OUTCOME_UNAVAILABLE: int = (
-    255  # Sentinel for unlabelled/tactical positions with masked value target
-)
+from python.data.dataset_contract import OUTCOME_UNAVAILABLE  # noqa: E402
 VALID_OUTCOMES: tuple[int, ...] = (0, 1, 2, OUTCOME_UNAVAILABLE)
 DEFAULT_VAL_RATIO: float = 0.02
 DEFAULT_TEST_RATIO: float = 0.01
@@ -514,9 +512,10 @@ def build_binary_dataset(
 ) -> tuple[int, int, int]:
     """Parse PGN, split 97/2/1 by game hash, deduplicate val/test positions, and save.
 
-    Uses a streaming bounded-chunk pipeline to keep memory strictly bounded
-    regardless of input PGN size. Writes partial files (.part) and atomically
-    promotes them only after all splits are written.
+    Streams the train split in bounded chunks to ``.part`` files and atomically
+    promotes all splits only after they are written. Note: val/test candidate
+    positions (~3% of the corpus) are buffered in RAM for cross-split and
+    within-split deduplication alongside ``train_state_keys`` and ``seen_games``.
     """
     import shutil
 

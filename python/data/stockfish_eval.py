@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Optional
 import numpy as np
 
-from python.data.build_dataset import OUTCOME_UNAVAILABLE
+from python.data.dataset_contract import OUTCOME_UNAVAILABLE
 
 logger = logging.getLogger(__name__)
 

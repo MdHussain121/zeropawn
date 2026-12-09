@@ -55,11 +55,13 @@ def build_puzzle_dataset(
     that duplicated an example across splits are removed — a build that
     cannot produce train and val splits fails explicitly.
     """
-    from python.data.build_dataset import (
+    from python.data.build_dataset import hash_game_id
+    from python.data.dataset_contract import (
         OUTCOME_UNAVAILABLE,
-        hash_game_id,
+        BuildRecord,
+        detect_git_commit,
+        sha256_file,
     )
-    from python.data.dataset_contract import BuildRecord, detect_git_commit, sha256_file
 
     csv_path = Path(csv_path)
     output_dir = Path(output_dir)

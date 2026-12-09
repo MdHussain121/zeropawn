@@ -18,8 +18,13 @@ import torch
 from torch.utils.data import Dataset
 
 from python.constants import NUM_ACTIONS, PLANES_SHAPE
-from python.data.build_dataset import OUTCOME_UNAVAILABLE
-from python.data.dataset_contract import MASK_PACKED_BYTES, ROLE_SYZYGY, SCHEMA_VERSION, classify_role
+from python.data.dataset_contract import (
+    MASK_PACKED_BYTES,
+    OUTCOME_UNAVAILABLE,
+    ROLE_SYZYGY,
+    SCHEMA_VERSION,
+    classify_role,
+)
 
 logger = logging.getLogger(__name__)
 

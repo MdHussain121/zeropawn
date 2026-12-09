@@ -50,12 +50,12 @@ from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
 from python.data.build_dataset import (
     DEFAULT_TEST_RATIO,
     DEFAULT_VAL_RATIO,
-    OUTCOME_UNAVAILABLE,
     PositionData,
     hash_game_id,
     _flush_positions_chunk,
 )
 from python.data.dataset_contract import (
+    OUTCOME_UNAVAILABLE,
     SCHEMA_VERSION,
     BuildRecord,
     detect_git_commit,

@@ -25,7 +25,8 @@ import python  # noqa: F401  (ensures zeropawn_cpp + DLL paths)
 import zeropawn_cpp
 from python.data.opening_corpus import OpeningCorpus
 import python.data.fen_utils  # noqa: F401
-from python.data.build_dataset import OUTCOME_UNAVAILABLE, hash_game_id
+from python.data.build_dataset import hash_game_id
+from python.data.dataset_contract import OUTCOME_UNAVAILABLE
 from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
 
 logger = logging.getLogger(__name__)
