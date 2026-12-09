@@ -232,8 +232,10 @@ def test_zc122_bench_forwards_kwargs():
 # =====================================================================
 def test_zc123_finetune_cleanup_and_receipt(tmp_path):
     """Multi-dataset finetuning cleans up temporary merge dir and certifies receipt."""
+    from python.cli import commands_finetune
     from python.cli.commands_finetune import run_finetune
 
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
     ds1_dir = tmp_path / "ds1"
     ds2_dir = tmp_path / "ds2"
     for d in (ds1_dir, ds2_dir):
@@ -263,14 +265,61 @@ def test_zc123_finetune_cleanup_and_receipt(tmp_path):
     ]
     mock_ckpts = [{"name": "ckpt1", "path": tmp_path / "ckpt.pt"}]
 
-    with patch("python.cli.commands_finetune.scan_datasets", return_value=mock_datasets), \
-         patch("python.cli.commands_finetune.scan_checkpoints", return_value=mock_ckpts), \
-         patch("python.cli.commands_finetune.merge_datasets", return_value=(tmp_path / "tr", tmp_path / "va")), \
-         patch("python.data.dataset_validation.verify_receipt", return_value=(True, [], {})), \
-         patch("python.train.train_supervised.train_supervised", return_value={}):
+    seen_merge_dirs: list[Path] = []
+    seen_verify_dirs: list[Path] = []
+    merge_dir_existed_during_train: list[bool] = []
 
+    def fake_merge(picked, merge_dir: Path):
+        seen_merge_dirs.append(merge_dir)
+        tr = merge_dir / "train"
+        va = merge_dir / "val"
+        tr.mkdir(parents=True, exist_ok=True)
+        va.mkdir(parents=True, exist_ok=True)
+        return tr, va
+
+    def fake_train(**kwargs):
+        merge_dir_existed_during_train.append(seen_merge_dirs[-1].exists())
+        return {}
+
+    def fake_verify_ok(merge_dir: Path):
+        seen_verify_dirs.append(merge_dir)
+        return (True, [], {})
+
+    with patch.object(commands_finetune, "REPO_ROOT", tmp_path), \
+         patch("python.cli.commands_finetune.scan_datasets", return_value=mock_datasets), \
+         patch("python.cli.commands_finetune.scan_checkpoints", return_value=mock_ckpts), \
+         patch("python.cli.commands_finetune.merge_datasets", side_effect=fake_merge), \
+         patch("python.data.dataset_validation.verify_receipt", side_effect=fake_verify_ok), \
+         patch("python.train.train_supervised.train_supervised", side_effect=fake_train) as mock_train:
         exit_code = run_finetune(args)
-        assert exit_code == 0
+
+    assert exit_code == 0
+    assert len(seen_merge_dirs) == 1
+    assert seen_verify_dirs == seen_merge_dirs
+    assert merge_dir_existed_during_train == [True]
+    assert mock_train.call_count == 1
+    assert not seen_merge_dirs[0].exists(), "temporary merge dir must be cleaned up after run_finetune"
+
+    # Fail-closed receipt check: verify_receipt failure aborts before training and still cleans up
+    seen_merge_dirs.clear()
+    seen_verify_dirs.clear()
+
+    def fake_verify_fail(merge_dir: Path):
+        seen_verify_dirs.append(merge_dir)
+        return (False, ["tampered"], {})
+
+    with patch.object(commands_finetune, "REPO_ROOT", tmp_path), \
+         patch("python.cli.commands_finetune.scan_datasets", return_value=mock_datasets), \
+         patch("python.cli.commands_finetune.scan_checkpoints", return_value=mock_ckpts), \
+         patch("python.cli.commands_finetune.merge_datasets", side_effect=fake_merge), \
+         patch("python.data.dataset_validation.verify_receipt", side_effect=fake_verify_fail), \
+         patch("python.train.train_supervised.train_supervised") as mock_train_fail:
+        fail_rc = run_finetune(args)
+
+    assert fail_rc == 1
+    assert seen_verify_dirs == seen_merge_dirs
+    assert mock_train_fail.call_count == 0
+    assert not seen_merge_dirs[0].exists(), "temporary merge dir must be cleaned up even on receipt failure"
 
 
 # =====================================================================
