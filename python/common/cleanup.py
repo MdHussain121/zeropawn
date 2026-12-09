@@ -32,22 +32,6 @@ BUFFER_FILES = (
     "meta.tmp",
 )
 
-# Checkpoints that are always kept (resume chain + live serving).
-PROTECTED_CHECKPOINTS = frozenset(
-    {
-        "best_model.pt",
-        "best_eval.pt",
-        "best_eval.pt.tmp",
-        "latest_checkpoint.pt",
-        "live_weights.pt",
-        "live_weights.pt.tmp",
-        "phase4_final_checkpoint.pt",
-        # Curriculum weights container (audit CKP-09 moved it out of the RL tree;
-        # protected here so no future pattern ever matches it).
-        "curriculum_final_latest.pt",
-    }
-)
-
 
 def _rm_file(path: Path) -> bool:
     try:
@@ -223,7 +207,7 @@ def sweep_stale_lock_files(target: str | Path, *, min_age_sec: float = 600.0) ->
     # Stale lock cleanup must NOT unlink .lock files: doing so creates a race condition
     # breaking mutual exclusion for active processes (ZC-129). Leave .lock in place and
     # rely purely on flock/locking acquisition status. Only unheld owner sidecars are cleaned.
-    removed = 1 if had_owner else 0
+    removed = 0
     try:
         if owner_path.is_file() and _rm_file(owner_path):
             removed = 1

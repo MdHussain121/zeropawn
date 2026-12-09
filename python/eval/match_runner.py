@@ -950,7 +950,6 @@ class MatchRunner:
             is_adjudicated = reason in (
                 "value_cutoff_loss",
                 "value_cutoff_win",
-                "fifty_move_countdown",
                 "max_plies_cap",
             )
             adjudication_info["adjudicated"] = is_adjudicated

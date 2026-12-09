@@ -65,7 +65,6 @@ _ALLOCATION_MARGINS: dict[str, float] = {
 # Default move overhead (ms) reserved to accommodate leaf evaluation latency,
 # IPC transmission, and move selection before deadline expiration (ZC-116).
 DEFAULT_MOVE_OVERHEAD_MS = 50.0
-move_overhead = DEFAULT_MOVE_OVERHEAD_MS
 
 # EWMA smoothing factor for observed throughput.
 _EWMA_ALPHA = 0.3

@@ -5,7 +5,7 @@ Provides canonical, statistically rigorous implementations of:
 - Agresti-Caffo, Wald, and Delta-method Elo confidence intervals
 - Paired-observation (cluster-robust) variance and confidence intervals
 - Proportional Wilson score intervals
-- Fixed-variance (sigma^2 = 0.25) GSPRT / Fishtest-family Sequential Probability Ratio Test (SPRT)
+- Empirical-variance GSPRT / Fishtest-family Sequential Probability Ratio Test (SPRT) by default, with optional fixed-variance (sigma^2 = 0.25) mode
 - Backward-compatible adapters for existing evaluators
 
 Addresses Audit Findings:

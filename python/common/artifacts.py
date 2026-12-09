@@ -44,8 +44,8 @@ from typing import Any, Iterator, Optional, Sequence, Union
 
 logger = logging.getLogger(__name__)
 
-# Artifact names that are never silently replaced (mirrors
-# python.common.cleanup.PROTECTED_CHECKPOINTS plus the governance records).
+# Artifact names that are never silently replaced (resume chain, live serving,
+# curriculum weights, and governance records).
 PROTECTED_ARTIFACT_NAMES = frozenset(
     {
         "best_model.pt",
@@ -56,6 +56,7 @@ PROTECTED_ARTIFACT_NAMES = frozenset(
         "live_weights.pt",
         "live_weights.pt.tmp",
         "phase4_final_checkpoint.pt",
+        "curriculum_final_latest.pt",
         "checkpoint_registry.json",
         "manifest.json",
         "run_manifest.json",
