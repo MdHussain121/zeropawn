@@ -5,7 +5,7 @@ Serial search, fixed sims, no noise/temperature, no tablebase/book for engine.
 Saves PGNs + independent python-chess rescore + full provenance row.
 
 Usage:
-  python scripts/run_calibrated_baseline.py --ckpt data/models/checkpoints_finetune/best_model.pt
+  python scripts/run_calibrated_baseline.py --ckpt models/checkpoints_finetune/best_model.pt
       --elo 1500 --openings 50 --outdir runs/baseline [--smoke] [--workers 8]
 Smoke: first 5 openings (10 games).
 """

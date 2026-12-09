@@ -275,6 +275,31 @@ def test_s18_f13_setup_env_ps1_parses_and_builds_candidate_dirs() -> None:
     assert proc.returncode == 0, f"PowerShell error:\n{proc.stderr}"
 
 
+def test_s18_f16_run_all_baseline_uses_models_tree_and_fails_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S18-F16: run_all_baseline must use models/ paths and fail fast if checkpoints are missing."""
+    rab_src = Path("scripts/run_all_baseline.py").read_text(encoding="utf-8")
+    rcb_src = Path("scripts/run_calibrated_baseline.py").read_text(encoding="utf-8")
+    assert "data/models/" not in rab_src
+    assert "data/models/" not in rcb_src
+
+    import scripts.run_all_baseline as rab
+
+    assert all(ckpt.startswith("models/checkpoints_") for ckpt, _ in rab.JOBS)
+    monkeypatch.setattr(rab, "ROOT", tmp_path)
+    log_path = tmp_path / "runs" / "baseline" / "chain.log"
+    monkeypatch.setattr(rab, "LOG", log_path)
+    called = []
+    monkeypatch.setattr(rab.subprocess, "run", lambda *a, **kw: called.append(a))
+
+    rc = rab.main()
+    assert rc != 0
+    assert called == []
+    assert "CHAIN_DONE" not in log_path.read_text(encoding="utf-8")
+
+
+
 
 
 
