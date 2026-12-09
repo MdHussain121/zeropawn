@@ -1160,11 +1160,23 @@ def load_config_file(
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return (
-                data.get("settings", {})
-                if isinstance(data, dict) and "settings" in data
-                else (data if isinstance(data, dict) else {})
-            )
+            if not isinstance(data, dict):
+                emit_config_warning(
+                    f"Configuration file {p} must contain a JSON object — "
+                    f"ignoring it and continuing with lower-precedence tiers."
+                )
+                return {}
+            if "settings" in data:
+                settings = data["settings"]
+                if not isinstance(settings, dict):
+                    emit_config_warning(
+                        f"Configuration file {p} has non-object 'settings' "
+                        f"({type(settings).__name__}) — ignoring it and continuing "
+                        f"with lower-precedence tiers."
+                    )
+                    return {}
+                return settings
+            return data
     except (OSError, json.JSONDecodeError) as e:
         emit_config_warning(
             f"Configuration file {p} could not be read ({e.__class__.__name__}: {e}) — "
