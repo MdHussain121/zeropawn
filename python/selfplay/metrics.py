@@ -417,6 +417,10 @@ class MetricsTracker:
         model_version: Optional[int] = None,
     ) -> Dict[str, float]:
         """Compute the full set of 12 required metrics."""
+        # Query GPU telemetry outside self._lock so a slow/failing nvidia-smi
+        # subprocess never stalls game threads calling record_game().
+        gpu_util, vram_used, _ = query_gpu_metrics()
+
         with self._lock:
             now = time.perf_counter()
             elapsed_total = max(1e-5, now - self.start_time)
@@ -432,8 +436,7 @@ class MetricsTracker:
             # 2. games_per_hour
             games_per_hour = (float(self.total_games) / elapsed_total) * 3600.0
 
-            # 3. gpu_utilization
-            gpu_util, vram_used, _ = query_gpu_metrics()
+            # 3. gpu_utilization (sampled above outside self._lock)
 
             # 4. batch_fill_rate (instrumented from inference server, non-destructive)
             batch_fill = 0.0
