@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import time
 from pathlib import Path
 
 import torch
@@ -331,7 +332,7 @@ def run_models_export(args: argparse.Namespace) -> int:
             "best_val_loss": loss,
             "val_loss": loss,
             "source_checkpoint": str(src_p),
-            "exported_at": __import__("time").time(),
+            "exported_at": time.time(),
         }
     else:
         export_payload = raw
@@ -549,6 +550,23 @@ def build_model_catalog() -> dict[str, dict]:
                 f"({rel_file}). Not published as a release asset; no download URL "
                 "exists. Restore it from the deployment, or designate a verified "
                 "checkpoint in docs/checkpoint_registry.json."
+            ),
+        }
+    else:
+        catalog["baseline"] = {
+            "key": "baseline",
+            "name": "Designated Baseline (none designated)",
+            "dest": REPO_ROOT / "models",
+            "sha256": "",
+            "available": False,
+            "local_artifact": True,
+            "registry_id": None,
+            "registry_status": "unregistered",
+            "designated": False,
+            "lineage_note": (
+                "No designated verified checkpoint is currently registered in "
+                "docs/checkpoint_registry.json. No download URL exists; train "
+                "or designate a verified checkpoint locally."
             ),
         }
 

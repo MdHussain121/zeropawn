@@ -136,7 +136,15 @@ def _supervised_artifact_ticket(
     """
     from python.common.artifacts import ProductionWriteTicket
 
-    explicit = bool(raw_ckpt_dir) or bool(raw_log_dir)
+    _default_ckpt_dirs = {"", "models/checkpoints_scaled", "models/checkpoints_rl"}
+    _default_log_dirs = {"", "runs/supervised", "runs/phase4_rl"}
+    explicit = (
+        raw_ckpt_dir is not None
+        and str(raw_ckpt_dir).replace("\\", "/") not in _default_ckpt_dirs
+    ) or (
+        raw_log_dir is not None
+        and str(raw_log_dir).replace("\\", "/") not in _default_log_dirs
+    )
     return ProductionWriteTicket.issue_for_launcher(
         "zeropawn train --mode supervised",
         reason=(
@@ -1067,6 +1075,18 @@ def run_supervised_training(args: argparse.Namespace) -> int:
         )
     num_blocks = getattr(args, "num_blocks", 12)
     num_filters = getattr(args, "num_filters", 128)
+    if num_blocks < 1:
+        return _fail(
+            f"--num-blocks must be >= 1, got {num_blocks}.",
+            "non-positive num_blocks",
+            "pass --num-blocks 1 or larger, then see LOG",
+        )
+    if num_filters < 1:
+        return _fail(
+            f"--num-filters must be >= 1, got {num_filters}.",
+            "non-positive num_filters",
+            "pass --num-filters 1 or larger, then see LOG",
+        )
 
     # 4. Resolve checkpoint_dir and log_dir
     iso_tmp_dir: Optional[Path] = None
@@ -1091,10 +1111,10 @@ def run_supervised_training(args: argparse.Namespace) -> int:
                     "path escapes repo or is malformed",
                     "pass a repo-relative dir, then see LOG",
                 )
-            if ckpt_dir_path.is_file() or str(ckpt_dir_path).endswith(".pt"):
+            if ckpt_dir_path.is_file():
                 return _fail(
-                    f"--checkpoint-dir expects a directory, got file/checkpoint path: {ckpt_dir_path}",
-                    "a .pt file or regular file was passed to --checkpoint-dir",
+                    f"--checkpoint-dir expects a directory, got file path: {ckpt_dir_path}",
+                    "a regular file was passed to --checkpoint-dir",
                     "pass a directory to --checkpoint-dir and use --checkpoint/-c for a .pt file, then see LOG",
                 )
 
@@ -1247,6 +1267,12 @@ def run_supervised_training(args: argparse.Namespace) -> int:
         workers = getattr(args, "workers", None)
         if workers is None:
             workers = 0 if sys.platform == "win32" else 2
+        elif workers < 0:
+            return _fail(
+                f"--workers must be >= 0, got {workers}.",
+                "negative DataLoader worker count",
+                "pass --workers 0 or larger, then see LOG",
+            )
 
     # 9. Effective parameters (ASCII table replaces the Rich summary panel)
     seed = getattr(args, "seed", None)
@@ -1815,10 +1841,24 @@ def run_training(args: argparse.Namespace) -> int:
             "puzzle dataset missing",
             "run the CLI 'Add More Puzzles' option to download puzzles",
         )
-    openings_path = str(safe_resolve("data/openings/eval_openings_50.epd"))
+    openings_resolved = safe_resolve("data/openings/eval_openings_50.epd")
+    if not openings_resolved.is_file():
+        return _fail(
+            f"Eval openings file not found: {openings_resolved}",
+            "eval openings file missing",
+            "ensure data/openings/eval_openings_50.epd exists before starting RL training",
+        )
+    openings_path = str(openings_resolved)
     canonical_human = safe_resolve("data/dataset_training/train")
     scaled_human = safe_resolve("data/dataset_scaled/train")
-    human_dir = str(canonical_human if canonical_human.is_dir() else scaled_human)
+    human_resolved = canonical_human if canonical_human.is_dir() else scaled_human
+    if not human_resolved.is_dir():
+        return _fail(
+            f"Human training dataset directory not found (checked {canonical_human} and {scaled_human})",
+            "human training dataset missing",
+            "run data-convert first to build data/dataset_training/train or data/dataset_scaled/train",
+        )
+    human_dir = str(human_resolved)
 
     try:
         if is_verify:

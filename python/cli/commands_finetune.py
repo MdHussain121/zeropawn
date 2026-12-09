@@ -2,7 +2,8 @@
 
 Datasets are listed with numbers (scanning data/dataset_*), checkpoints too.
 Enter one number for a single dataset, or comma-separated numbers (e.g. "1,2")
-to train on a merged mix (bins are concatenated into data/_mix_tmp).
+to train on a merged mix (bins are merged into a temporary directory under
+data/ that is removed when the run finishes).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from python.cli.common import (
     print_error,
     print_info,
     print_success,
+    safe_resolve,
 )
 from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
 
@@ -357,9 +359,11 @@ def run_finetune(args: argparse.Namespace) -> int:
                 return 1
             resume_path = ckpts[idx - 1]["path"]
         else:
-            p = Path(args.resume)
-            if not p.is_file() and (REPO_ROOT / args.resume).is_file():
-                p = REPO_ROOT / args.resume
+            try:
+                p = safe_resolve(args.resume)
+            except (ValueError, OSError) as exc:
+                print_error(f"Invalid --resume path: {exc}")
+                return 1
             if not p.is_file():
                 print_error(f"--resume not found: {args.resume}")
                 return 1
@@ -408,6 +412,19 @@ def run_finetune(args: argparse.Namespace) -> int:
                     print_error(f"Dataset validation failed for {split_dir}: {exc}")
                     return 1
 
+        if int(args.batch_size) <= 0:
+            print_error(f"--batch-size must be > 0, got {args.batch_size}")
+            return 1
+        if float(args.lr) <= 0:
+            print_error(f"--lr must be > 0, got {args.lr}")
+            return 1
+        if int(args.epochs) <= 0:
+            print_error(f"--epochs must be > 0, got {args.epochs}")
+            return 1
+        if int(args.warmup_steps) < 0:
+            print_error(f"--warmup-steps must be >= 0, got {args.warmup_steps}")
+            return 1
+
         # --- train ---
         from python.train.train_supervised import train_supervised
 
@@ -420,26 +437,34 @@ def run_finetune(args: argparse.Namespace) -> int:
         ticket = ProductionWriteTicket.issue_for_launcher(
             "zeropawn finetune", reason=f"checkpoint_dir={ckpt_dir}"
         )
-        metrics = train_supervised(
-            train_dir=str(tr_dir),
-            val_dir=str(va_dir),
-            batch_size=int(args.batch_size),
-            base_lr=float(args.lr),
-            warmup_steps=int(args.warmup_steps),
-            epochs=int(args.epochs),
-            max_steps=args.steps,
-            checkpoint_dir=str(ckpt_dir),
-            log_dir=str(REPO_ROOT / "runs" / "finetune"),
-            resume_path=str(resume_path) if resume_path else None,
-            resume_weights_only=True,
-            gpu_budget_gb=args.gpu_budget,
-            num_workers=int(args.workers),
-            gpu_resident=not args.no_gpu_resident,
-            # SA5-03: forward the seed so the finetune path's DataLoader shuffle
-            # and weighted samplers are reproducible (None = unseeded, legacy).
-            seed=getattr(args, "seed", None),
-            artifact_ticket=ticket,
-        )
+        try:
+            metrics = train_supervised(
+                train_dir=str(tr_dir),
+                val_dir=str(va_dir),
+                batch_size=int(args.batch_size),
+                base_lr=float(args.lr),
+                warmup_steps=int(args.warmup_steps),
+                epochs=int(args.epochs),
+                max_steps=args.steps,
+                checkpoint_dir=str(ckpt_dir),
+                log_dir=str(REPO_ROOT / "runs" / "finetune"),
+                resume_path=str(resume_path) if resume_path else None,
+                resume_weights_only=True,
+                gpu_budget_gb=args.gpu_budget,
+                num_workers=int(args.workers),
+                gpu_resident=not args.no_gpu_resident,
+                # SA5-03: forward the seed so the finetune path's DataLoader shuffle
+                # and weighted samplers are reproducible (None = unseeded, legacy).
+                seed=getattr(args, "seed", None),
+                artifact_ticket=ticket,
+            )
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
+            print_error(
+                f"Fine-tune failed: {exc}\n"
+                "  Likely cause: invalid checkpoint, OOM, or incompatible dataset.\n"
+                "  Try: lower --batch-size, verify --resume checkpoint, or pass --no-gpu-resident."
+            )
+            return 1
         print_success(
             f"Fine-tune done. val_loss={metrics.get('total_loss', float('nan')):.4f} "
             f"-> checkpoints in {ckpt_dir}"
@@ -468,7 +493,7 @@ def register_parser(subparsers) -> None:
         "-r",
         type=str,
         default=None,
-        help="Checkpoint number (from the numbered list) or path.",
+        help="Checkpoint number (from the numbered list) or path (all-digit values are treated as list indices).",
     )
     parser.add_argument(
         "--no-resume",

@@ -22,6 +22,15 @@ from python.cli.ui import COLOR_BORDER, console
 logger = logging.getLogger(__name__)
 
 
+def _first_not_none(d: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """Return the first value in ``d`` for ``keys`` that is not ``None`` (preserving 0.0)."""
+    for k in keys:
+        v = d.get(k)
+        if v is not None:
+            return v
+    return default
+
+
 def get_checkpoint_directories() -> List[Path]:
     """Return all standard model and checkpoint search locations.
 
@@ -102,7 +111,7 @@ def discover_checkpoints() -> List[Dict[str, Any]]:
             elif meta:
                 ckpt_info["step"] = meta.get("step")
                 ckpt_info["epoch"] = meta.get("epoch")
-                val_loss = meta.get("best_val_loss") or meta.get("val_loss") or meta.get("loss")
+                val_loss = _first_not_none(meta, "best_val_loss", "val_loss", "loss")
                 if val_loss is not None:
                     try:
                         ckpt_info["val_loss"] = float(val_loss)
@@ -303,7 +312,7 @@ def inspect_model(checkpoint_path: Union[str, Path]) -> int:
     meta_table.add_row("Training Step", str(data.get("step", "N/A")))
     meta_table.add_row("Epoch", str(data.get("epoch", "N/A")))
     meta_table.add_row(
-        "Validation Loss", str(data.get("best_val_loss") or data.get("val_loss", "N/A"))
+        "Validation Loss", str(_first_not_none(data, "best_val_loss", "val_loss", default="N/A"))
     )
     meta_table.add_row("Residual Blocks", str(data.get("num_blocks", "N/A")))
     meta_table.add_row("Filter Channels", str(data.get("num_filters", "N/A")))
@@ -368,8 +377,8 @@ def compare_models(path_a: Union[str, Path], path_b: Union[str, Path]) -> int:
     )
     comp_table.add_row("Step", str(step_a), str(step_b), step_diff)
 
-    loss_a = d_a.get("best_val_loss") or d_a.get("val_loss", "N/A")
-    loss_b = d_b.get("best_val_loss") or d_b.get("val_loss", "N/A")
+    loss_a = _first_not_none(d_a, "best_val_loss", "val_loss", default="N/A")
+    loss_b = _first_not_none(d_b, "best_val_loss", "val_loss", default="N/A")
     comp_table.add_row("Validation Loss", str(loss_a), str(loss_b), "Lower is better")
 
     blocks_a = str(d_a.get("num_blocks", "N/A"))

@@ -297,7 +297,7 @@ def run_fetch_puzzles(args: argparse.Namespace) -> int:
     req = urllib.request.Request(LICHESS_PUZZLE_URL, headers={"User-Agent": "ZeroPawn/1.0"})
 
     collected_rows = []
-    target_count = args.count
+    target_count = args.count if args.append else max(0, args.count - len(existing_rows))
 
     try:
         # NOTE: single-attempt fetch; retry the command on transient network errors.
@@ -366,14 +366,17 @@ def run_fetch_puzzles(args: argparse.Namespace) -> int:
         emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))
         return 0
 
-    all_to_write = existing_rows + collected_rows if args.append else collected_rows
+    all_to_write = existing_rows + collected_rows
 
     tmp_path = out_path.with_name(out_path.name + ".tmp")
-    with open(tmp_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        writer.writerows(all_to_write)
-    tmp_path.replace(out_path)
+    try:
+        with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(header)
+            writer.writerows(all_to_write)
+        tmp_path.replace(out_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
     emit_report(results_table([("saved", f"{len(all_to_write):,} puzzles in {out_path} (M)")]))
     emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))
@@ -628,12 +631,16 @@ def run_import_puzzles(args: argparse.Namespace) -> int:
         ) as df:
             s_reader = csv.reader(sf)
             d_writer = csv.writer(df)
-            if not dst.exists() or dst.stat().st_size == 0:
-                header = next(s_reader, None)
-                if header:
-                    d_writer.writerow(header)
-            else:
-                next(s_reader, None)
+            first_row = next(s_reader, None)
+            if first_row is not None:
+                is_header = first_row[0].strip().lower() in ("puzzleid", "id", "puzzle_id")
+                if not dst.exists() or dst.stat().st_size == 0:
+                    d_writer.writerow(first_row)
+                elif not is_header:
+                    if first_row and first_row[0] not in existing_ids:
+                        d_writer.writerow(first_row)
+                        existing_ids.add(first_row[0])
+                        imported_count += 1
 
             for row in s_reader:
                 if not row or row[0] in existing_ids:
@@ -643,14 +650,11 @@ def run_import_puzzles(args: argparse.Namespace) -> int:
                 imported_count += 1
         tmp_dst.replace(dst)
     except KeyboardInterrupt:
-        if tmp_dst.exists():
-            try:
-                tmp_dst.unlink()
-            except OSError:
-                pass
         emit_report(event_line("INTERRUPTED", "puzzle import interrupted by user"))
         emit_report(summary_block("CANCELLED", time.time() - t0, 0, 130))
         return 130
+    finally:
+        tmp_dst.unlink(missing_ok=True)
 
     emit_report(results_table([("imported", f"{imported_count} new puzzles in {dst} (M)")]))
     emit_report(summary_block("SUCCESS", time.time() - t0, 0, 0))
