@@ -62,7 +62,19 @@ def run_tb_download(args: argparse.Namespace) -> int:
     )
 
 
+def _validate_max_games(max_games: int) -> int | None:
+    if max_games < 1:
+        from python.cli.common import print_error
+
+        print_error(f"--max-games must be >= 1 (got {max_games})")
+        return 1
+    return None
+
+
 def run_tb_validate(args: argparse.Namespace) -> int:
+    err_rc = _validate_max_games(args.max_games)
+    if err_rc is not None:
+        return err_rc
     cmd_args = ["--max-games", str(args.max_games)]
     return execute_script_with_monitoring(
         script_rel_path="scripts/validate_tb_offline.py",
@@ -74,6 +86,9 @@ def run_tb_validate(args: argparse.Namespace) -> int:
 
 
 def run_tb_feasibility(args: argparse.Namespace) -> int:
+    err_rc = _validate_max_games(args.max_games)
+    if err_rc is not None:
+        return err_rc
     cmd_args = ["--max-games", str(args.max_games)]
     return execute_script_with_monitoring(
         script_rel_path="scripts/tb_feasibility.py",

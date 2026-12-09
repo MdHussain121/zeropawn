@@ -18,6 +18,7 @@ from python.cli.common import (
     print_success,
     print_warning,
     setup_environment,
+    validate_fen_or_raise,
 )
 from python.data.opening_book import OpeningBook
 from python.data.opening_corpus import OpeningCorpus
@@ -197,6 +198,9 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p_puz.add_argument("--min-rating", type=int, default=2000, help="Minimum puzzle rating filter")
     p_puz.add_argument("--max-positions", type=int, default=5000, help="Maximum puzzle positions")
+    p_puz.add_argument(
+        "--force", action="store_true", help="Overwrite an existing non-empty output directory"
+    )
     p_puz.set_defaults(func=run_book_build_puzzles)
 
 
@@ -271,20 +275,20 @@ def run_book_build(args: argparse.Namespace) -> int:
     # Ingest EPD
     if epd_path and epd_path.is_file():
         print_info(f"Ingesting EPD: {epd_path}")
-        n_epd = corpus.ingest_epd(epd_path, source_name="eval_50_epd")
+        n_epd = corpus.ingest_epd(epd_path, source_name=epd_path.name)
         print_info(f"Ingested {n_epd} positions from EPD.")
 
     # Ingest JSON catalog
     if catalog_path and catalog_path.is_file():
         print_info(f"Ingesting JSON catalog: {catalog_path}")
-        n_cat = corpus.ingest_json_catalog(catalog_path, source_name="catalog_json")
+        n_cat = corpus.ingest_json_catalog(catalog_path, source_name=catalog_path.name)
         print_info(f"Ingested {n_cat} lines from JSON catalog.")
 
     # Ingest PGN master games
     if pgn_path and pgn_path.is_file():
         print_info(f"Ingesting PGN master games: {pgn_path} (max={args.max_pgn_games})")
         n_pgn = corpus.ingest_pgn(
-            pgn_path, max_games=args.max_pgn_games, source_name="elite_2500_pgn"
+            pgn_path, max_games=args.max_pgn_games, source_name=pgn_path.name
         )
         print_info(f"Ingested {n_pgn} games from PGN.")
 
@@ -351,54 +355,71 @@ def run_book_evaluate(args: argparse.Namespace) -> int:
         print_error(f"Opening book not found at {book_path}")
         return 1
 
-    with open(book_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(book_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top-level JSON must be an object")
+    except (json.JSONDecodeError, OSError, ValueError) as e:
+        print_error(f"Corrupt opening book file {book_path}: {e}")
+        return 1
 
     corpus = OpeningCorpus()
     # Reconstruct positions from book JSON
-    for key, pos_dict in data.get("positions", {}).items():
-        board = chess.Board(pos_dict["fen"])
-        corpus.get_or_create_position(
-            board,
-            ply=pos_dict.get("ply", 0),
-            eco=pos_dict.get("eco"),
-            name=pos_dict.get("opening_name"),
-        )
-        for uci, ev_dict in pos_dict.get("moves", {}).items():
-            if chess.Move.from_uci(uci) in board.legal_moves:
-                corpus.add_position_move(board, chess.Move.from_uci(uci), source="curated_book")
-                # Preserve original frequency weights from the curated book.
-                ev = corpus.get_or_create_position(board).moves.get(uci)
-                if ev is not None and ev_dict is not None:
-                    original_freq = ev_dict.get("frequency")
-                    if original_freq is not None:
-                        ev.frequency = max(ev.frequency, int(original_freq))
-                        # Approximate distinct game count to match frequency.
-                        needed = max(0, int(original_freq) - len(ev.distinct_game_ids))
-                        for i in range(needed):
-                            ev.distinct_game_ids.add(f"reconstructed_{uci}_{i}")
-                    # Preserve previously recorded Stockfish soundness evidence
-                    # (S05-F20). Dropping it re-qualifies stockfish-qualified
-                    # moves (freq < min_game_frequency) as "pending", and the
-                    # include_all=False re-export then silently deletes them
-                    # from the canonical book.
-                    if ev_dict.get("stockfish_evaluated"):
-                        ev.stockfish_evaluated = True
-                        if ev.stockfish_cp is None:
-                            ev.stockfish_cp = ev_dict.get("stockfish_cp")
-                        if ev.stockfish_mate is None:
-                            ev.stockfish_mate = ev_dict.get("stockfish_mate")
-                        if ev.stockfish_sound is None:
-                            ev.stockfish_sound = ev_dict.get("stockfish_sound")
+    try:
+        positions_map = data.get("positions", {})
+        if not isinstance(positions_map, dict):
+            raise TypeError("'positions' must be a JSON object")
+        for key, pos_dict in positions_map.items():
+            if not isinstance(pos_dict, dict) or "fen" not in pos_dict:
+                raise KeyError(f"missing 'fen' in book position {key!r}")
+            board = chess.Board(pos_dict["fen"])
+            corpus.get_or_create_position(
+                board,
+                ply=pos_dict.get("ply", 0),
+                eco=pos_dict.get("eco"),
+                name=pos_dict.get("opening_name"),
+            )
+            for uci, ev_dict in pos_dict.get("moves", {}).items():
+                if chess.Move.from_uci(uci) in board.legal_moves:
+                    corpus.add_position_move(board, chess.Move.from_uci(uci), source="curated_book")
+                    # Preserve original frequency weights from the curated book.
+                    ev = corpus.get_or_create_position(board).moves.get(uci)
+                    if ev is not None and ev_dict is not None:
+                        original_freq = ev_dict.get("frequency")
+                        if original_freq is not None:
+                            ev.frequency = max(ev.frequency, int(original_freq))
+                            # Approximate distinct game count to match frequency.
+                            needed = max(0, int(original_freq) - len(ev.distinct_game_ids))
+                            for i in range(needed):
+                                ev.distinct_game_ids.add(f"reconstructed_{uci}_{i}")
+                        # Preserve previously recorded Stockfish soundness evidence
+                        # (S05-F20). Dropping it re-qualifies stockfish-qualified
+                        # moves (freq < min_game_frequency) as "pending", and the
+                        # include_all=False re-export then silently deletes them
+                        # from the canonical book.
+                        if ev_dict.get("stockfish_evaluated"):
+                            ev.stockfish_evaluated = True
+                            if ev.stockfish_cp is None:
+                                ev.stockfish_cp = ev_dict.get("stockfish_cp")
+                            if ev.stockfish_mate is None:
+                                ev.stockfish_mate = ev_dict.get("stockfish_mate")
+                            if ev.stockfish_sound is None:
+                                ev.stockfish_sound = ev_dict.get("stockfish_sound")
+    except (KeyError, TypeError, ValueError) as e:
+        print_error(f"Corrupt opening book file {book_path}: {e}")
+        return 1
 
     evaluator = StockfishSoundnessEvaluator(nodes=args.nodes)
     print_info(
         f"Evaluating candidate moves with Stockfish (max_positions={args.max_positions}, nodes={args.nodes})..."
     )
-    res = evaluator.evaluate_corpus_positions(
-        corpus, max_positions=args.max_positions, nodes=args.nodes
-    )
-    evaluator.close()
+    try:
+        res = evaluator.evaluate_corpus_positions(
+            corpus, max_positions=args.max_positions, nodes=args.nodes
+        )
+    finally:
+        evaluator.close()
 
     print_success(
         f"Stockfish evaluation finished: {res['moves_evaluated']} moves evaluated, {res['sound_moves_found']} sound moves found (cache size={res['cache_size']})."
@@ -433,7 +454,12 @@ def run_book_inspect(args: argparse.Namespace) -> int:
         return 1
 
     book = OpeningBook(book_path=book_path, policy=args.policy)
-    board = chess.Board(args.fen)
+    try:
+        canonical_fen = validate_fen_or_raise(args.fen)
+    except ValueError as e:
+        print_error(f"Invalid FEN: {e}")
+        return 1
+    board = chess.Board(canonical_fen)
     res = book.lookup(board)
 
     console.print(f"\n[bold green]Inspecting Position:[/bold green] {board.fen()}")
@@ -484,8 +510,15 @@ def run_book_train(args: argparse.Namespace) -> int:
         d for d in [getattr(args, "puzzle_data", None), getattr(args, "syzygy_data", None)] if d
     ]
 
-    resume_ckpt = getattr(args, "warm_start", None) or args.resume
-    is_warm_start = bool(getattr(args, "warm_start", None))
+    warm_start_arg = getattr(args, "warm_start", None)
+    resume_arg = getattr(args, "resume", None)
+    if warm_start_arg and resume_arg:
+        print_warning(
+            "Both --warm-start and --resume were supplied; --warm-start takes precedence "
+            "and --resume will be ignored."
+        )
+    resume_ckpt = warm_start_arg or resume_arg
+    is_warm_start = bool(warm_start_arg)
 
     try:
         res = train_opening_policy(
@@ -521,21 +554,34 @@ def run_book_train(args: argparse.Namespace) -> int:
 
 def run_book_build_puzzles(args: argparse.Namespace) -> int:
     setup_environment()
+    from python.cli.common import REPO_ROOT
     from python.data.build_puzzle_dataset import build_puzzle_dataset
 
     print_banner("Compiling Tactical Puzzle Dataset")
     csv_path = Path(args.csv)
+    if not csv_path.is_file() and not csv_path.is_absolute() and (REPO_ROOT / csv_path).is_file():
+        csv_path = REPO_ROOT / csv_path
     if not csv_path.is_file():
         print_error(f"Puzzle CSV file not found at {csv_path}")
         return 1
 
+    out_dir = Path(args.output)
+    if not out_dir.is_absolute():
+        out_dir = REPO_ROOT / out_dir
+    if out_dir.exists() and any(out_dir.iterdir()) and not getattr(args, "force", False):
+        print_error(
+            f"Target directory '{out_dir}' already exists and is non-empty. "
+            "Pass --force to overwrite."
+        )
+        return 1
+
     summary = build_puzzle_dataset(
         csv_path=csv_path,
-        output_dir=args.output,
+        output_dir=out_dir,
         min_rating=args.min_rating,
         max_positions=args.max_positions,
     )
     print_success(
-        f"Built puzzle dataset: {summary['total_samples']} samples ({summary['train_samples']} train, {summary['val_samples']} val) saved to {args.output}"
+        f"Built puzzle dataset: {summary['total_samples']} samples ({summary['train_samples']} train, {summary['val_samples']} val) saved to {out_dir}"
     )
     return 0

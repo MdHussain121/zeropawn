@@ -1005,7 +1005,13 @@ def run_data_list(args: argparse.Namespace) -> int:
                 pass
 
         # Calculate disk usage
-        total_bytes = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+        def _safe_file_size(p: Path) -> int:
+            try:
+                return p.stat().st_size
+            except OSError:
+                return 0
+
+        total_bytes = sum(_safe_file_size(f) for f in d.rglob("*") if f.is_file())
         size_mb = total_bytes / (1024 * 1024)
 
         train_has_all = all((d / "train" / f).is_file() for f in _BIN_FILES)
@@ -1361,6 +1367,10 @@ def run_data_check_leakage(args: argparse.Namespace) -> int:
         )
         return 2
 
+    if args.max_positions is not None and args.max_positions < 1:
+        console.print(f"[bold red]--max-positions must be >= 1 (got {args.max_positions})[/bold red]")
+        return 2
+
     exhaustive = args.max_positions is None
     console.print(
         f"[bold cyan]Checking Data Leakage between:[/] [white]{train_dir}[/] and [white]{val_dir}[/] "
@@ -1373,7 +1383,7 @@ def run_data_check_leakage(args: argparse.Namespace) -> int:
             train_dir,
             val_dir,
             exhaustive_states=exhaustive,
-            max_bounded_rows=args.max_positions or 2000,
+            max_bounded_rows=args.max_positions if args.max_positions is not None else 2000,
             test_dir=test_dir,
         )
     except Exception as e:
@@ -1526,10 +1536,15 @@ def run_data_build_syzygy(args: argparse.Namespace) -> int:
         print_error(f"Cannot open tablebase at {args.tb_dir}")
         return 1
 
-    res = gen.build_endgame_dataset(output_dir=args.output_dir, synthetic_count=args.count)
-    gen.close()
+    try:
+        res = gen.build_endgame_dataset(output_dir=args.output_dir, synthetic_count=args.count)
+    finally:
+        gen.close()
+    res = res if isinstance(res, dict) else {}
     print_success(
-        f"Built Syzygy endgame dataset: {res['total_samples']} samples ({res['train_samples']} train, {res['val_samples']} val) in {res['output_dir']}"
+        f"Built Syzygy endgame dataset: {res.get('total_samples', 0)} samples "
+        f"({res.get('train_samples', 0)} train, {res.get('val_samples', 0)} val) "
+        f"in {res.get('output_dir', args.output_dir)}"
     )
     return 0
 

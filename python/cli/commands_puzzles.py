@@ -351,8 +351,8 @@ def _add_learn_args(parser: argparse.ArgumentParser) -> None:
         "--output",
         "-o",
         type=str,
-        default="models/checkpoints_rl/mistake_learned_latest.pt",
-        help="Path to save improved checkpoint",
+        default=None,
+        help="Path to save improved checkpoint (default: models/checkpoints_rl/mistake_learned_latest.pt, or models/checkpoints_curriculum/curriculum_final_latest.pt in --curriculum mode)",
     )
     parser.add_argument(
         "--benchmark",
@@ -466,10 +466,10 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
         print_error(f"Invalid arguments: {err}")
         return 1
 
-    device = resolve_device(args.device)
     try:
+        device = resolve_device(args.device)
         ckpt_path = args.checkpoint or get_default_checkpoint_path()
-    except DefaultCheckpointError as e:
+    except (DefaultCheckpointError, ValueError) as e:
         print_error(str(e))
         return 1
 
@@ -483,7 +483,13 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
     console.print(
         f"[cyan]Loading model from:[/cyan] [bold]{Path(ckpt_path).name}[/bold] on [bold]{device}[/bold]..."
     )
-    model, info = load_engine_model(ckpt_path, device=device)
+    try:
+        model, info = load_engine_model(ckpt_path, device=device)
+    except (FileNotFoundError, RuntimeError, OSError, ValueError) as e:
+        if type(e) is not RuntimeError and isinstance(e, RuntimeError) and not str(e):
+            raise
+        print_error(f"Failed to load engine model: {e}")
+        return 1
     print_success(
         f"Model loaded: {info.get('num_blocks', 12)} blocks, {info.get('num_filters', 128)} filters."
     )
@@ -587,12 +593,12 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
         # points) and must be written atomically with a declared type.
         from python.train.train_supervised import _atomic_torch_save
 
-        default_out = "models/checkpoints_rl/mistake_learned_latest.pt"
         requested_out = getattr(args, "output", None)
-        if requested_out and str(requested_out) != default_out:
-            final_ckpt = Path(requested_out)
-        else:
-            final_ckpt = Path("models/checkpoints_curriculum/curriculum_final_latest.pt")
+        final_ckpt = (
+            Path(requested_out)
+            if requested_out
+            else Path("models/checkpoints_curriculum/curriculum_final_latest.pt")
+        )
         final_ckpt.parent.mkdir(parents=True, exist_ok=True)
         _atomic_torch_save(
             {
@@ -734,7 +740,9 @@ def run_learn_puzzles(args: argparse.Namespace) -> int:
         )
         post_bench = evaluator.evaluate_policy(batch_size=128)
 
-    out_file = safe_resolve(args.output)
+    out_file = safe_resolve(
+        getattr(args, "output", None) or "models/checkpoints_rl/mistake_learned_latest.pt"
+    )
     out_file.parent.mkdir(parents=True, exist_ok=True)
     checkpoint_payload = {
         # One shared payload contract with scripts/learn_from_mistakes.py
@@ -966,7 +974,14 @@ def run_eval_puzzles(args: argparse.Namespace) -> int:
     # 1. Policy Top-1 Evaluation
     emit_report(event_line("PHASE", f"policy top-1 over {len(filtered)} puzzles"))
     t_phase = time.perf_counter()
-    policy_res = evaluator.evaluate_policy(batch_size=args.batch_size)
+    try:
+        policy_res = evaluator.evaluate_policy(batch_size=args.batch_size)
+    except Exception as e:
+        return _fail(
+            f"Policy puzzle evaluation failed: {e}",
+            "engine or inference error during policy evaluation",
+            "check model/device compatibility and puzzle dataset, then see LOG",
+        )
     t_policy = time.perf_counter() - t_phase
 
     solved_policy = policy_res["solved"]
@@ -983,7 +998,16 @@ def run_eval_puzzles(args: argparse.Namespace) -> int:
         num_mcts = min(args.mcts_puzzles, len(filtered))
         emit_report(event_line("PHASE", f"MCTS {args.mcts_sims} sims over {num_mcts} puzzles"))
         t_phase = time.perf_counter()
-        mcts_res = evaluator.evaluate_mcts(num_simulations=args.mcts_sims, max_puzzles=num_mcts)
+        try:
+            mcts_res = evaluator.evaluate_mcts(
+                num_simulations=args.mcts_sims, max_puzzles=num_mcts
+            )
+        except Exception as e:
+            return _fail(
+                f"MCTS puzzle evaluation failed: {e}",
+                "engine or MCTS search error during evaluation",
+                "check native C++ extension and model/device, then see LOG",
+            )
         t_mcts = time.perf_counter() - t_phase
         mcts_rate = mcts_res["solve_rate"] * 100.0
         mcts_solved = mcts_res["solved"]

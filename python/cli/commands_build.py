@@ -73,13 +73,17 @@ def run_build_status(args: argparse.Namespace) -> int:
         REPO_ROOT / "build_zeropawn" / "cpp",
         REPO_ROOT / "python",
         REPO_ROOT / "build" / "cpp",
+        REPO_ROOT / "build" / "cmake" / "cpp",
     ]
     for c_dir in search_dirs:
         if c_dir.is_dir():
-            for cand in sorted(c_dir.glob("zeropawn_cpp*.pyd")):
-                if cand.is_file():
-                    ext_found = True
-                    ext_path = str(cand)
+            for pattern in ("zeropawn_cpp*.pyd", "zeropawn_cpp*.so"):
+                for cand in sorted(c_dir.glob(pattern)):
+                    if cand.is_file():
+                        ext_found = True
+                        ext_path = str(cand)
+                        break
+                if ext_found:
                     break
         if ext_found:
             break
@@ -105,19 +109,7 @@ def run_build_status(args: argparse.Namespace) -> int:
     )
 
     # Native test executable
-    tests_candidates = [
-        REPO_ROOT / "build_zeropawn" / "cpp" / "zeropawn_tests.exe",
-        REPO_ROOT / "build" / "cpp" / "zeropawn_tests.exe",
-        REPO_ROOT / "build" / "cmake" / "cpp" / "zeropawn_tests.exe",
-        REPO_ROOT / "build" / "cmake" / "cpp" / "zeropawn_tests",
-        REPO_ROOT / "build_zeropawn" / "cpp" / "zeropawn_tests",
-        REPO_ROOT / "build" / "cpp" / "zeropawn_tests",
-    ]
-    tests_exe = None
-    for cand in tests_candidates:
-        if cand.is_file():
-            tests_exe = cand
-            break
+    tests_exe = _find_tests_executable()
 
     table.add_row(
         "zeropawn_tests.exe",
@@ -175,22 +167,27 @@ def run_build_compat(args: argparse.Namespace) -> int:
     try:
         g = cpp_mod.ChessGame()
         moves = g.legal_moves_uci()
-        assert len(moves) == 20, f"Expected 20 starting moves, got {len(moves)}"
-        console.print("  [green]✓[/green] ChessGame startpos legal moves verified (20 moves)")
+        if len(moves) != 20:
+            errors.append(f"ChessGame legal_moves failed: Expected 20 starting moves, got {len(moves)}")
+        else:
+            console.print("  [green]✓[/green] ChessGame startpos legal moves verified (20 moves)")
     except Exception as e:
         errors.append(f"ChessGame legal_moves failed: {e}")
 
     # 3. State encoder
     try:
         planes = cpp_mod.encode_state(g)
-        assert planes.shape == (NUM_PLANES, BOARD_SIZE, BOARD_SIZE), (
-            f"Expected ({NUM_PLANES}, {BOARD_SIZE}, {BOARD_SIZE}), got {planes.shape}"
-        )
-        assert planes.dtype.name == "float32"
-        console.print(
-            f"  [green]✓[/green] encode_state tensor shape verified: "
-            f"({NUM_PLANES}, {BOARD_SIZE}, {BOARD_SIZE}) float32"
-        )
+        if planes.shape != (NUM_PLANES, BOARD_SIZE, BOARD_SIZE):
+            errors.append(
+                f"encode_state failed: Expected ({NUM_PLANES}, {BOARD_SIZE}, {BOARD_SIZE}), got {planes.shape}"
+            )
+        elif planes.dtype.name != "float32":
+            errors.append(f"encode_state failed: Expected float32 dtype, got {planes.dtype.name}")
+        else:
+            console.print(
+                f"  [green]✓[/green] encode_state tensor shape verified: "
+                f"({NUM_PLANES}, {BOARD_SIZE}, {BOARD_SIZE}) float32"
+            )
     except Exception as e:
         errors.append(f"encode_state failed: {e}")
 
@@ -198,10 +195,12 @@ def run_build_compat(args: argparse.Namespace) -> int:
     try:
         idx = cpp_mod.move_to_index(g, "e2e4")
         uci = cpp_mod.index_to_move(g, idx)
-        assert uci == "e2e4", f"Roundtrip failed: expected 'e2e4', got '{uci}'"
-        console.print(
-            "  [green]✓[/green] Action encoder roundtrip verified (move_to_index <-> index_to_move)"
-        )
+        if uci != "e2e4":
+            errors.append(f"Action encoder roundtrip failed: expected 'e2e4', got '{uci}'")
+        else:
+            console.print(
+                "  [green]✓[/green] Action encoder roundtrip verified (move_to_index <-> index_to_move)"
+            )
     except Exception as e:
         errors.append(f"Action encoder roundtrip failed: {e}")
 
@@ -219,17 +218,22 @@ def run_build_compat(args: argparse.Namespace) -> int:
             return (policy, 0.0)
 
         res = mcts.search(g, 10, mock_eval)
-        assert res.best_action >= 0
-        console.print("  [green]✓[/green] MCTS zero-copy NumPy array callback verified (10 sims)")
+        if res.best_action < 0:
+            errors.append(f"MCTS NumPy callback search failed: best_action={res.best_action}")
+        else:
+            console.print("  [green]✓[/green] MCTS zero-copy NumPy array callback verified (10 sims)")
     except Exception as e:
         errors.append(f"MCTS NumPy callback search failed: {e}")
 
     # 6. Connect4
     try:
         c4 = cpp_mod.Connect4()
-        assert c4.num_actions() == 7
-        assert len(c4.legal_actions()) == 7
-        console.print("  [green]✓[/green] Connect4 C++ binding verified (7 action columns)")
+        if c4.num_actions() != 7 or len(c4.legal_actions()) != 7:
+            errors.append(
+                f"Connect4 binding failed: num_actions={c4.num_actions()}, legal={len(c4.legal_actions())}"
+            )
+        else:
+            console.print("  [green]✓[/green] Connect4 C++ binding verified (7 action columns)")
     except Exception as e:
         errors.append(f"Connect4 binding failed: {e}")
 
@@ -245,7 +249,7 @@ def run_build_compat(args: argparse.Namespace) -> int:
         return 1
 
 
-def run_build_test(args: argparse.Namespace) -> int:
+def _find_tests_executable() -> Path | None:
     tests_candidates = [
         REPO_ROOT / "build_zeropawn" / "cpp" / "zeropawn_tests.exe",
         REPO_ROOT / "build" / "cpp" / "zeropawn_tests.exe",
@@ -254,11 +258,14 @@ def run_build_test(args: argparse.Namespace) -> int:
         REPO_ROOT / "build_zeropawn" / "cpp" / "zeropawn_tests",
         REPO_ROOT / "build" / "cpp" / "zeropawn_tests",
     ]
-    tests_exe = None
     for cand in tests_candidates:
         if cand.is_file():
-            tests_exe = cand
-            break
+            return cand
+    return None
+
+
+def run_build_test(args: argparse.Namespace) -> int:
+    tests_exe = _find_tests_executable()
 
     if not tests_exe:
         console.print(

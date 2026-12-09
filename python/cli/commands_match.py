@@ -529,6 +529,13 @@ def run_batch_match(args: argparse.Namespace) -> int:
     # Number of openings = games // 2 (since each opening played twice)
     num_openings = max(1, args.games // 2)
     total_games = num_openings * 2
+    if args.games != total_games:
+        emit_report(
+            event_line(
+                "NOTICE",
+                f"rounding --games {args.games} -> {total_games} (paired color-swap openings)",
+            )
+        )
 
     timestamp_str = time.strftime("%Y%m%d_%H%M%S")
     runs_dir = Path("runs/matches")
@@ -713,7 +720,7 @@ def run_batch_match(args: argparse.Namespace) -> int:
             "engine_score": 0.0,
             "draw_rate": 0.0,
             "elo_diff": 0.0,
-            "elo_ci_95": [-math.inf, math.inf],
+            "elo_ci_95": None,
             "interrupted": True,
         }
 
@@ -748,7 +755,7 @@ def run_batch_match(args: argparse.Namespace) -> int:
     }
     try:
         with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(summary_record, f, indent=2)
+            json.dump(summary_record, f, indent=2, allow_nan=False)
     except Exception as e:
         logger.warning("Failed to write JSON summary %s: %s", json_path, e)
 
