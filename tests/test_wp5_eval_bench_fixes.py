@@ -57,3 +57,52 @@ def test_s17_f02_measure_model_lag_seed_replay_buffer_preserves_uint8_and_skips_
     assert [p.outcome for p in buf.positions] == [0, 1, 2]
     assert [int(np.argmax(p.visits)) for p in buf.positions] == [12, 34, 56]
     assert all(p.visits[0] == 0.0 for p in buf.positions)
+
+
+def test_s17_f03_ab_bench_does_not_mark_failed_or_timeout_as_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S17-F03: failed or timed-out runs must not write AB_DONE.json and must be retried."""
+    import scripts.ab_bench as ab
+
+    out_dir = tmp_path / "ab"
+    calls = {"n": 0}
+
+    def fake_run_fail(*args, **kwargs):
+        calls["n"] += 1
+        return subprocess.CompletedProcess(args=args[0], returncode=1, stdout="", stderr="boom")
+
+    monkeypatch.setattr(ab.subprocess, "run", fake_run_fail)
+    rec1 = ab.run_one(out_dir, "pair-A1", {})
+    assert "summary_error" in rec1
+    assert not (out_dir / "pair-A1" / "AB_DONE.json").exists()
+    assert (out_dir / "pair-A1" / "AB_FAILED.json").exists()
+
+    # Subsequent call must retry and succeed once subprocess succeeds
+    def fake_run_ok(*args, **kwargs):
+        calls["n"] += 1
+        rundir = out_dir / "pair-A1"
+        (rundir / "selfplay_summary.json").write_text(
+            json.dumps({"trial_summaries": [{"sims_per_sec": 123.4}]}), encoding="utf-8"
+        )
+        (rundir / "selfplay_trial_1.csv").write_text("phase,val\ncounted,1\n", encoding="utf-8")
+        return subprocess.CompletedProcess(args=args[0], returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(ab.subprocess, "run", fake_run_ok)
+    rec2 = ab.run_one(out_dir, "pair-A1", {})
+    assert calls["n"] == 2
+    assert rec2["summary"]["sims_per_sec"] == 123.4
+    assert (out_dir / "pair-A1" / "AB_DONE.json").exists()
+
+    # Timeout in main() must also not write AB_DONE.json
+    monkeypatch.setattr(ab, "plan", lambda: [("timeout-A1", {})])
+    monkeypatch.setattr(
+        ab.subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd="x", timeout=1)),
+    )
+    monkeypatch.setattr(sys, "argv", ["ab_bench.py", "--out-dir", str(out_dir), "--chunk", "all"])
+    ab.main()
+    assert not (out_dir / "timeout-A1" / "AB_DONE.json").exists()
+    assert (out_dir / "timeout-A1" / "AB_FAILED.json").exists()
+

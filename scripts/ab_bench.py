@@ -65,8 +65,11 @@ def plan():
 def run_one(out_dir: Path, tag: str, extra: dict) -> dict:
     rundir = out_dir / tag
     done_marker = rundir / "AB_DONE.json"
+    failed_marker = rundir / "AB_FAILED.json"
     if done_marker.exists():
-        return json.loads(done_marker.read_text())
+        cached = json.loads(done_marker.read_text())
+        if "summary" in cached and "summary_error" not in cached and not cached.get("timeout"):
+            return cached
     rundir.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "scripts/bench_selfplay.py", *BASE_ARGS, "--output-dir", str(rundir)]
     for k, v in extra.items():
@@ -104,11 +107,16 @@ def run_one(out_dir: Path, tag: str, extra: dict) -> dict:
                     "free_ram_mb",
                 )
             }
-            rows = list(__import__("csv").DictReader(open(rundir / "selfplay_trial_1.csv")))
+            with open(rundir / "selfplay_trial_1.csv") as csv_f:
+                rows = list(__import__("csv").DictReader(csv_f))
             rec["counted_rows"] = sum(1 for r in rows if r["phase"] == "counted")
         except Exception as e:
             rec["summary_error"] = str(e)
-    done_marker.write_text(json.dumps(rec, indent=1))
+    if "summary" in rec and "summary_error" not in rec:
+        done_marker.write_text(json.dumps(rec, indent=1))
+        failed_marker.unlink(missing_ok=True)
+    else:
+        failed_marker.write_text(json.dumps(rec, indent=1))
     return rec
 
 
@@ -130,7 +138,7 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             rec = {"tag": tag, "extra": extra, "timeout": True}
             (out_dir / tag).mkdir(parents=True, exist_ok=True)
-            (out_dir / tag / "AB_DONE.json").write_text(json.dumps(rec))
+            (out_dir / tag / "AB_FAILED.json").write_text(json.dumps(rec))
         s = (rec.get("summary") or {}).get("sims_per_sec", "NA")
         print(f"[{time.strftime('%H:%M:%S')}] DONE {tag}: sims/s={s}", flush=True)
         results.append(rec)
