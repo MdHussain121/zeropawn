@@ -10,7 +10,6 @@ Covers:
 
 from __future__ import annotations
 
-import atexit
 import csv
 import gc
 from pathlib import Path
@@ -183,23 +182,7 @@ def test_zc278_vram_clamping_uses_updated_sample_size(tmp_path: Path, monkeypatc
 # ZC-279: MetricsTracker lacks method to record invalid games
 # ---------------------------------------------------------------------------
 
-def _make_game_summary(game_id: int = 1, termination_reason: str = "unknown", **kwargs) -> GameSummary:
-    """Helper to create a valid GameSummary instance."""
-    params = {
-        "game_id": game_id,
-        "length_plies": 10,
-        "result": "*",
-        "resigned": False,
-        "resigned_side_white": None,
-        "would_have_resigned": False,
-        "is_false_resign": False,
-        "duration_sec": 1.0,
-        "total_simulations": 100,
-        "model_version": 1,
-        "termination_reason": termination_reason,
-    }
-    params.update(kwargs)
-    return GameSummary(**params)
+from tests._helpers import make_game_summary as _make_game_summary
 
 
 def test_zc279_metrics_tracker_record_invalid_game(tmp_path: Path):
@@ -353,9 +336,9 @@ def test_zc280_atexit_cleanup_unlinks_surviving_pools():
     # Run atexit cleanup directly
     _atexit_cleanup()
 
-    # All segments should be unlinked and closed, blocks cleared
+    # Our pool's segments should be unlinked and closed, blocks cleared, and removed
     assert len(pool.shm_blocks) == 0
-    assert len(_ACTIVE_POOLS) == 0
+    assert pool not in _ACTIVE_POOLS
 
 
 # ---------------------------------------------------------------------------

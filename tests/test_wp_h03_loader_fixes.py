@@ -16,10 +16,9 @@ from pathlib import Path
 from unittest.mock import patch
 import chess
 import numpy as np
-import pytest
 import torch
 
-from python.constants import NUM_ACTIONS, NUM_PLANES, PLANES_SHAPE
+from python.constants import NUM_PLANES, PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE, hash_game_id
 from python.data.build_opening_dataset import build_opening_dataset
 from python.data.build_puzzle_dataset import build_puzzle_dataset

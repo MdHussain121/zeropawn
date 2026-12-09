@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ast
 import io
-import math
 import random
 import sys
 from pathlib import Path
@@ -210,30 +209,38 @@ def test_zc290_uci_engine_load_model_resets_throughput():
 
 def test_zc298_mistake_learner_seeds_both_numpy_and_torch():
     """MistakeLearner with seed must seed python, numpy, and torch RNGs."""
-    model = ChessNet(num_blocks=2, num_filters=32)
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    torch_state = torch.random.get_rng_state()
+    try:
+        model = ChessNet(num_blocks=2, num_filters=32)
 
-    # Initialize learner with seed 42
-    learner1 = MistakeLearner(model=model, seed=42, device="cpu")
-    py_rand1 = random.random()
-    np_rand1 = np.random.rand()
-    torch_rand1 = torch.rand(5)
+        # Initialize learner with seed 42
+        MistakeLearner(model=model, seed=42, device="cpu")
+        py_rand1 = random.random()
+        np_rand1 = np.random.rand()
+        torch_rand1 = torch.rand(5)
 
-    # Initialize learner with same seed 42
-    learner2 = MistakeLearner(model=model, seed=42, device="cpu")
-    py_rand2 = random.random()
-    np_rand2 = np.random.rand()
-    torch_rand2 = torch.rand(5)
+        # Initialize learner with same seed 42
+        MistakeLearner(model=model, seed=42, device="cpu")
+        py_rand2 = random.random()
+        np_rand2 = np.random.rand()
+        torch_rand2 = torch.rand(5)
 
-    assert py_rand1 == py_rand2
-    assert np_rand1 == np_rand2
-    assert torch.equal(torch_rand1, torch_rand2)
+        assert py_rand1 == py_rand2
+        assert np_rand1 == np_rand2
+        assert torch.equal(torch_rand1, torch_rand2)
 
-    # Initialize learner with different seed 999
-    learner3 = MistakeLearner(model=model, seed=999, device="cpu")
-    py_rand3 = random.random()
-    np_rand3 = np.random.rand()
-    torch_rand3 = torch.rand(5)
+        # Initialize learner with different seed 999
+        MistakeLearner(model=model, seed=999, device="cpu")
+        py_rand3 = random.random()
+        np_rand3 = np.random.rand()
+        torch_rand3 = torch.rand(5)
 
-    assert py_rand1 != py_rand3
-    assert np_rand1 != np_rand3
-    assert not torch.equal(torch_rand1, torch_rand3)
+        assert py_rand1 != py_rand3
+        assert np_rand1 != np_rand3
+        assert not torch.equal(torch_rand1, torch_rand3)
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.random.set_rng_state(torch_state)

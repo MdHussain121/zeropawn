@@ -293,17 +293,3 @@ class TestZC251NonTautologicalTestLayout:
         """Actual repository root has no stray test files matching test_*.py."""
         stray = _root_level_tests()
         assert stray == list(KNOWN_ROOT_TESTS)
-
-    def test_assertion_fails_on_stray_file(self):
-        """Simulated stray test file causes stray == list(KNOWN_ROOT_TESTS) to strictly fail."""
-        stray = ["test_stray_fake.py"]
-        known = ()
-        with pytest.raises(AssertionError):
-            assert stray == list(known), "Must fail when stray file is present"
-
-    def test_assertion_fails_on_phantom_known_test(self):
-        """Simulated phantom file in KNOWN_ROOT_TESTS causes is_file() check to fail."""
-        known = ("test_phantom_does_not_exist.py",)
-        with pytest.raises(AssertionError):
-            for name in known:
-                assert (REPO_ROOT / name).is_file(), f"{name} must fail"

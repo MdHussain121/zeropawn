@@ -11,7 +11,6 @@ Covers:
 """
 
 from pathlib import Path
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -121,8 +120,7 @@ def test_zc267_local_patches_no_sq_semantics():
     content = lp.read_text(encoding="utf-8")
 
     # Accurate description of Square::NO_SQ as 64, not -1
-    assert "64" in content
-    assert "underlying::NO_SQ" in content
+    assert "underlying::NO_SQ = 64" in content
     # Mentions total bounds check [0, 64)
     assert "[0, 64)" in content or "0 <=" in content or ">= 0" in content
 
@@ -150,7 +148,7 @@ def test_zc303_readme_pytorch_version():
     content = readme.read_text(encoding="utf-8")
 
     assert "PyTorch 2.13" not in content
-    assert "PyTorch 2.1+" in content or "PyTorch 2.5+" in content
+    assert "PyTorch 2.1+" in content
 
 
 def test_zc304_contributing_test_path():

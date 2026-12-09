@@ -16,8 +16,7 @@ import csv
 import threading
 import time
 from pathlib import Path
-from typing import Any, List, Tuple
-from unittest.mock import MagicMock
+from typing import Tuple
 
 import numpy as np
 import pytest

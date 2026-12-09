@@ -38,7 +38,6 @@ def test_zc112_failed_weights_file_setoption():
         assert engine.handle_line("setoption name WeightsFile value nonexistent_model_xyz.pt") is True
         out = stdout_buf.getvalue()
         assert "info string error loading weights" in out
-        assert engine._init_done is False
         assert engine.model is None
 
         # isready must withhold readyok

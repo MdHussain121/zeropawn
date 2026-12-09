@@ -3,18 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
-import shutil
 import sys
-import tempfile
-import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-
-import numpy as np
-import pytest
 
 from python.cli.common import REPO_ROOT
 from python.cli.config import (
@@ -117,12 +110,14 @@ def test_zc118_interactive_runner_precedence(tmp_path, monkeypatch):
 # =====================================================================
 def test_zc119_resume_registered_in_config_registry():
     """--resume must be registered in CONFIG_REGISTRY for model/checkpoint."""
-    # Check that model.checkpoint or training.resume includes --resume
-    assert "training.resume" in CONFIG_REGISTRY or "--resume" in CONFIG_REGISTRY["model.checkpoint"].cli_flags
-    if "training.resume" in CONFIG_REGISTRY:
-        assert "--resume" in CONFIG_REGISTRY["training.resume"].cli_flags
-    if "model.checkpoint" in CONFIG_REGISTRY:
-        assert "--resume" in CONFIG_REGISTRY["model.checkpoint"].cli_flags
+    resume_entry = CONFIG_REGISTRY.get("training.resume")
+    ckpt_entry = CONFIG_REGISTRY.get("model.checkpoint")
+    assert resume_entry is not None or ckpt_entry is not None
+    has_resume_flag = (
+        (resume_entry is not None and "--resume" in resume_entry.cli_flags)
+        or (ckpt_entry is not None and "--resume" in ckpt_entry.cli_flags)
+    )
+    assert has_resume_flag, "--resume must be registered in CONFIG_REGISTRY"
 
     # Test resolving --resume via CLI
     parser = argparse.ArgumentParser()
@@ -505,7 +500,7 @@ def test_zc129_sweep_stale_lock_files_preserves_locks(tmp_path):
     owner_file.write_text('{"pid": 999999, "time": 0}')
 
     # Stale sweep with min_age_sec=0.0
-    swept = sweep_stale_lock_files(resource, min_age_sec=0.0)
+    sweep_stale_lock_files(resource, min_age_sec=0.0)
 
     # Lock file must still exist to preserve mutual exclusion
     assert lock_file.exists(), ".lock file was erroneously unlinked!"

@@ -268,7 +268,7 @@ def test_zc299_soak_test_runner_teardown_closes_buffer(tmp_path):
 
 def test_zc300_performance_hardware_remediation_no_inspect_getsource():
     """Verify tests/test_performance_hardware_remediation.py does not use inspect.getsource."""
-    path = Path("tests/test_performance_hardware_remediation.py")
+    path = Path(__file__).resolve().parent / "test_performance_hardware_remediation.py"
     assert path.is_file()
     content = path.read_text(encoding="utf-8")
     assert "inspect.getsource" not in content, (
@@ -349,24 +349,7 @@ def _build_soak_orchestrator(tmp_path, mock_buf, mock_trainer):
     return orch, mock_worker_cls
 
 
-def _make_game_summary(**overrides):
-    from python.selfplay.worker import GameSummary
-
-    payload = dict(
-        game_id=1,
-        length_plies=42,
-        result="1/2-1/2",
-        resigned=False,
-        resigned_side_white=None,
-        would_have_resigned=False,
-        is_false_resign=False,
-        duration_sec=1.0,
-        total_simulations=100,
-        model_version=0,
-        aborted=False,
-    )
-    payload.update(overrides)
-    return GameSummary(**payload)
+from tests._helpers import make_game_summary as _make_game_summary
 
 
 def test_soak_sink_refuses_aborted_game(tmp_path):
