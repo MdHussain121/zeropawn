@@ -9,7 +9,8 @@ was read-modified; all row counts below were verified independently by
 byte-size arithmetic against the on-disk artifacts.**
 
 Row arithmetic authority: `planes.bin` is `rows × 19×8×8 × float32` =
-`rows × 1216 × 4` bytes; `outcomes.bin` is 1 byte/row; `game_ids.bin` is 8
+`rows × 1216 × 4` bytes for Generations 1–3, and `rows × 32×8×8 × float32` =
+`rows × 2048 × 4` bytes for Generation 4+; `outcomes.bin` is 1 byte/row; `game_ids.bin` is 8
 bytes/row. All three agree exactly for every generation below.
 
 ## Generation 1 — 2026-10-20 build (DI-01 failing; QUARANTINED)
@@ -34,7 +35,7 @@ bytes/row. All three agree exactly for every generation below.
 | Later disposition | quarantined as `data/QUARANTINE_dataset_training_unfiltered_bot_source_20261031/` (DI-08: BOT games present in the source PGN). The original receipt and `remediation_validation_20261031.json` are preserved inside that directory |
 | Consumed by today | nothing live; **ckpt-10 remains a trained-on-generation-2 artifact** |
 
-## Generation 3 — 2026-11-01 rebuild (CURRENT LIVE dataset; BOT-purged)
+## Generation 3 — 2026-11-01 rebuild (19-plane BOT-purged build; superseded by Generation 4)
 
 | Property | Value |
 |---|---|
@@ -42,15 +43,25 @@ bytes/row. All three agree exactly for every generation below.
 | Source | `data/filtered_elite_human_2500.pgn` (sha256 `87f77b11…`) — from `data/elite_2500.pgn` (20,980 games) with **16,269 BOT games purged**, 4,702 human games retained |
 | Build | 2026-11-01T12:32:08Z, build commit `61193202`, schema 1.1, `build_record.json` (builder/env/label_semantics/outputs recorded), dedup removed 967 val + 563 test |
 | Receipt | `validation_receipt.json` overall=**pass**, definitive=**true**, 39/39 checks pass (restored 2026-11-03 via a full-plane-scan `data validate --write-receipt` after the 2026-11-02 accidental bounded-scan rewrite documented in `docs/checkpoint_registry.json` history and the 2026-11-03 remediation; dataset bytes unchanged since 2026-11-01 18:02) |
-| Trained checkpoints | **none** — no production checkpoint has been trained on generation 3 |
+| Trained checkpoints | **none** — no production checkpoint was trained on generation 3 (see Generation 4 for `ckpt-12`) |
 | Provenance record | this document + `models/checkpoints_baseline_20261031/run_manifest.addendum_20261103.json` (addendum, not a rewrite of the historical manifest) |
 
-> The 2026-11-01 rebuild was performed correctly (best-certified generation so
-> far: genuine WDL labels, BOT-free source, dedup, definitive receipt) but was
+> The 2026-11-01 rebuild was performed correctly (best-certified 19-plane generation:
+> genuine WDL labels, BOT-free source, dedup, definitive receipt) but was
 > not recorded in the vault or repo docs at the time (audit S2-01). This
 > document is that missing record. Note the split-shrinkage caveat: val/test
 > draw from only 79/46 distinct games, so split-level metrics carry higher
 > game-level correlation than generation 2.
+
+## Generation 4 — 2026-12-04 32-plane Stockfish-WDL build (TRAINED ckpt-12)
+
+| Property | Value |
+|---|---|
+| Composition | train 4,262,658 / val 63,996 / test 31,339 (32-plane v2 format, 38.359 GB) |
+| Source | `elite_2400_40gb.pgn` (Stockfish-WDL labels: `nodes=2000`, `UCI_ShowWDL=True`, `blend_weight=0.5`) |
+| Receipts | `dataset_train_receipt`: `sha256:007735c83c6e3300`; `dataset_val_receipt`: `sha256:5e705a67f20cf75c` (certified 2026-12-04) |
+| Consumer | **designated warm-start `ckpt-12`** (`models/checkpoints_scaled_5ep/best_model.pt`, run `20261204-055504-f8475379`, commit `925e3faa45e7f730b90bd89aea3b70b21281a55b`, epoch 4, step 33304) |
+| Current state | `data/dataset_training/{train,val}` were certified on 2026-12-04 and are currently absent from the working tree; the receipts above are the rebuild target (per `docs/checkpoint_registry.json`). |
 
 ## Checkpoint ↔ dataset compatibility contract
 
