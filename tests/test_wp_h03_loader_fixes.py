@@ -232,23 +232,47 @@ def test_zc061_vram_headroom_requirement(tmp_path: Path):
     with open(d / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(meta, f)
 
-    # Mock CUDA device with 8 GB total, 3 GB free (headroom needed is 4.0 GB)
-    with patch("torch.cuda.mem_get_info", return_value=(int(3.0 * 1e9), int(8.0 * 1e9))):
-        with patch("torch.cuda.current_device", return_value=0):
-            # 3.0 GB free is less than 4.0 GB minimum headroom -> gpu_capacity must be 0
+    real_empty = torch.empty
+    cuda_alloc_calls = []
+
+    def cpu_backed_empty(*size, **kwargs):
+        dev = kwargs.get("device")
+        if dev is not None and torch.device(dev).type == "cuda":
+            cuda_alloc_calls.append(size)
+            kwargs["device"] = torch.device("cpu")
+        if kwargs.get("pin_memory"):
+            kwargs["pin_memory"] = False
+        return real_empty(*size, **kwargs)
+
+    with patch("torch.empty", side_effect=cpu_backed_empty), \
+         patch("torch.cuda.current_device", return_value=0):
+        # 3.0 GB free < 4.0 GB minimum headroom -> gpu_capacity must be 0
+        with patch("torch.cuda.mem_get_info", return_value=(int(3.0 * 1e9), int(8.0 * 1e9))):
             loader = GpuResidentDataLoader(
                 d, batch_size=2, device="cuda", model_vram_requirement=1.0
             )
             assert loader.gpu_capacity == 0
             assert loader.spillover_count == n
+            assert cuda_alloc_calls == []
 
-    # Mock CUDA device with 12 GB free (headroom needed is 4.0 GB -> 8 GB budget -> fits all n)
-    with patch("torch.cuda.mem_get_info", return_value=(int(12.0 * 1e9), int(16.0 * 1e9))):
-        with patch("torch.cuda.current_device", return_value=0):
+        # 4.5 GB free < 2.5 * 2.0 = 5.0 GB headroom -> gpu_capacity must be 0
+        with patch("torch.cuda.mem_get_info", return_value=(int(4.5 * 1e9), int(8.0 * 1e9))):
+            loader = GpuResidentDataLoader(
+                d, batch_size=2, device="cuda", model_vram_requirement=2.0
+            )
+            assert loader.gpu_capacity == 0
+            assert loader.spillover_count == n
+            assert cuda_alloc_calls == []
+
+        # 12.0 GB free >= 4.0 GB headroom -> 8 GB budget -> fits all n (CPU-backed, no VRAM touched)
+        with patch("torch.cuda.mem_get_info", return_value=(int(12.0 * 1e9), int(16.0 * 1e9))):
             loader = GpuResidentDataLoader(
                 d, batch_size=2, device="cuda", model_vram_requirement=1.0
             )
             assert loader.gpu_capacity == n
+            assert loader.spillover_count == 0
+            assert len(cuda_alloc_calls) >= 4
+            assert loader.gpu_planes.device.type == "cpu"
 
 
 # ---------------------------------------------------------------------------
