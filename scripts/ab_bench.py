@@ -1,25 +1,25 @@
 """Item 4: benchmark discipline — one session, interleaved pairs + bracketing refs.
 
-Session plan (concurrency 12, seed fixed):
+Session plan (concurrency 12, seed fixed, 14 runs total):
   REF, [change x {A,B,A,B,A,B} for each change], REF
 Changes (control -> variant):
-  flush-s0: --flush-slack unset      -> --flush-slack 0   (null control)
-  flush-s1: --flush-slack unset      -> --flush-slack 1
-  flush-s2: --flush-slack unset      -> --flush-slack 2
   time-05:  --max-wait-ms 1.5        -> --max-wait-ms 0.5
   time-30:  --max-wait-ms 1.5        -> --max-wait-ms 3.0
 Each run: 60 s warmup + 120 s counted (~3.5 min). Resume: completed run dirs are
 skipped. Win rule: variant wins >= 2 of 3 pairs by more than the session
 variance threshold = max(|ref_end - ref_start|, 2% of ref mean).
-Usage: python scripts/ab_bench.py --out-dir docs/perf2/ab --chunk "0:8"  (etc.)
+Usage: python scripts/ab_bench.py --out-dir docs/perf2/ab --chunk "0:5"  (etc.)
 """
 
 import argparse
+import csv
 import json
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 RUN_WARMUP = 60.0
 RUN_COUNTED = 120.0
@@ -71,11 +71,17 @@ def run_one(out_dir: Path, tag: str, extra: dict) -> dict:
         if "summary" in cached and "summary_error" not in cached and not cached.get("timeout"):
             return cached
     rundir.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "scripts/bench_selfplay.py", *BASE_ARGS, "--output-dir", str(rundir)]
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "bench_selfplay.py"),
+        *BASE_ARGS,
+        "--output-dir",
+        str(rundir),
+    ]
     for k, v in extra.items():
         cmd += [f"--{k}", v]
     t0 = time.perf_counter()
-    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=str(REPO_ROOT))
     wall = round(time.perf_counter() - t0, 1)
     rec = {
         "tag": tag,
@@ -107,8 +113,8 @@ def run_one(out_dir: Path, tag: str, extra: dict) -> dict:
                     "free_ram_mb",
                 )
             }
-            with open(rundir / "selfplay_trial_1.csv") as csv_f:
-                rows = list(__import__("csv").DictReader(csv_f))
+            with open(rundir / "selfplay_trial_1.csv", encoding="utf-8") as csv_f:
+                rows = list(csv.DictReader(csv_f))
             rec["counted_rows"] = sum(1 for r in rows if r["phase"] == "counted")
         except Exception as e:
             rec["summary_error"] = str(e)

@@ -89,7 +89,7 @@ class StubGameWorker:
                 t_done = time.perf_counter()
                 if t_done >= self.measure_from:
                     self.latencies_ms.append((t_done - t0) * 1000.0)
-            self.total_requests += k
+                    self.total_requests += 1
 
 
 def run_burst_trial(

@@ -46,15 +46,19 @@ _GPU_CACHE: Tuple[float, Tuple[float, float, float]] = (0.0, (0.0, 0.0, 0.0))
 _GPU_CACHE_TTL_SEC = 5.0
 
 
-def query_gpu_metrics() -> Tuple[float, float, float]:
+def query_gpu_metrics(max_age_sec: Optional[float] = None) -> Tuple[float, float, float]:
     """Query GPU utilization %, VRAM used (MB), and total VRAM (MB).
+
+    Args:
+        max_age_sec: Optional cache TTL override in seconds (0.0 bypasses cache).
 
     Returns:
         Tuple of (utilization_percent, vram_used_mb, vram_total_mb).
     """
     global _GPU_CACHE
+    ttl = _GPU_CACHE_TTL_SEC if max_age_sec is None else max(0.0, float(max_age_sec))
     now = time.monotonic()
-    if now - _GPU_CACHE[0] < _GPU_CACHE_TTL_SEC:
+    if ttl > 0.0 and _GPU_CACHE[0] > 0.0 and (now - _GPU_CACHE[0]) < ttl:
         return _GPU_CACHE[1]
     if not torch.cuda.is_available():
         return 0.0, 0.0, 0.0

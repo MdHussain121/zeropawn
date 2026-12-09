@@ -3,7 +3,7 @@
 Executes and verifies:
 1. Pure Neural Inference Latency & Throughput Scaling (CUDA BF16, FP32).
 2. Equal-Simulations Single-Tree MCTS (Serial vs Batched B=1..32 at 400 sims).
-3. Equal-Time Search Scaling (Simulations completed in 0.5s and 1.0s).
+3. Equal-Time Search Scaling (Simulations completed in 0.25s, 0.5s, and 1.0s).
 4. Puzzle Evaluation Solve Rate & Speed (Serial vs Batched B=16).
 5. Match Runner Head-to-Head Integrity (Batched MCTS vs Stockfish).
 6. Hardware Utilization & Telemetry (VRAM, RAM, CPU).

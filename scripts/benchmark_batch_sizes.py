@@ -148,7 +148,7 @@ def benchmark_single_config(
             time.sleep(0.5)
             now = time.perf_counter()
             if now >= next_sample_time:
-                gpu_util, _, _ = query_gpu_metrics()
+                gpu_util, _, _ = query_gpu_metrics(max_age_sec=0.0)
                 gpu_util_samples.append(gpu_util)
                 next_sample_time = now + 1.0
 

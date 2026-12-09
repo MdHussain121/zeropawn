@@ -1,9 +1,9 @@
 """Benchmark harness for self-play, training, and combined throughput.
 
-Executes the Task 1 measurement protocol:
-- Fixed configuration: 400 full / 80 fast sims, full_search_prob=0.35, concurrency=6,
+Executes the Task 1 measurement protocol (parameterized via CLI):
+- Default configuration: 400 full / 80 fast sims, full_search_prob=0.35, concurrency=24,
   tablebase on (Syzygy 3-4-5), resignation off.
-- 12-minute run per trial: 2 minutes warm-up (uncounted), 10 minutes counted.
+- Default run per trial: 120s warm-up (uncounted) + 600s counted (12 minutes total).
 - 3 trials per mode.
 - 10-second sampling of all required system and performance metrics.
 - Computes mean, standard deviation, and run-to-run variance across trials.
@@ -873,7 +873,7 @@ class BenchmarkRunner:
                 continue
             summary[key] = float(np.mean(vals))
             # Latency and wait-time distributions are skewed; report median, p90, p95, p99 percentiles alongside mean
-            if "latency" in key or "wait_time" in key or key in ("inference_latency_ms", "queue_wait_time_ms"):
+            if "latency" in key or "wait_time" in key:
                 summary[f"{key}_median"] = round(float(np.median(vals)), 2)
                 summary[f"{key}_p90"] = round(float(np.percentile(vals, 90)), 2)
                 summary[f"{key}_p95"] = round(float(np.percentile(vals, 95)), 2)
@@ -987,6 +987,14 @@ class BenchmarkRunner:
         print("=" * 90 + "\n")
 
 
+def _default_human_data_dir() -> str:
+    return (
+        "data/dataset_training/train"
+        if Path("data/dataset_training/train").is_dir()
+        else "data/dataset_scaled/train"
+    )
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Task 1 Benchmark Protocol")
     parser.add_argument(
@@ -1021,12 +1029,7 @@ def parse_args():
     parser.add_argument(
         "--output-dir", type=str, default="docs/perf/baseline", help="Directory for raw data"
     )
-    default_human_dir = (
-        "data/dataset_training/train"
-        if Path("data/dataset_training/train").is_dir()
-        else "data/dataset_scaled/train"
-    )
-    parser.add_argument("--human-data-dir", type=str, default=default_human_dir)
+    parser.add_argument("--human-data-dir", type=str, default=_default_human_data_dir())
     parser.add_argument(
         "--checkpoint-path",
         "--checkpoint",
@@ -1134,7 +1137,7 @@ def main():
                 (
                     "human_data_dir",
                     args.human_data_dir,
-                    "user" if args.human_data_dir != "data/dataset_scaled/train" else "default",
+                    "user" if args.human_data_dir != _default_human_data_dir() else "default",
                 ),
                 ("batch_size", args.batch_size, "user" if args.batch_size != 256 else "default"),
                 ("base_seed", args.base_seed, "user" if args.base_seed != 42 else "default"),
@@ -1182,11 +1185,16 @@ def main():
             f.write("# Task 1 Baseline Measurement Protocol Report\n\n")
             f.write(f"**Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"**Trials per mode:** {args.trials}\n")
+            total_min = (args.warmup_sec + args.counted_sec) / 60.0
+            tb_label = (
+                f"on ({args.tablebase_max_pieces}pc)" if args.tablebase_path else "off"
+            )
+            resign_label = "on" if args.allow_resignation else "off"
             f.write(
-                f"**Duration per trial:** {args.warmup_sec:.0f}s warm-up + {args.counted_sec:.0f}s counted (12 minutes total)\n"
+                f"**Duration per trial:** {args.warmup_sec:.0f}s warm-up + {args.counted_sec:.0f}s counted ({total_min:.1f} minutes total)\n"
             )
             f.write(
-                f"**Settings:** Concurrency={args.concurrency}, Sims={args.full_sims}/{args.fast_sims}, Full-search={args.full_search_prob}, Syzygy=on (5pc), Resignation=off\n\n"
+                f"**Settings:** Concurrency={args.concurrency}, Sims={args.full_sims}/{args.fast_sims}, Full-search={args.full_search_prob}, Syzygy={tb_label}, Resignation={resign_label}\n\n"
             )
             for m, res in all_results.items():
                 f.write(f"## Mode: {m.upper()}\n\n")

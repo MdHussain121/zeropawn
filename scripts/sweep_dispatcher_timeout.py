@@ -1,7 +1,7 @@
 """Item 3: Dispatcher Timeout Sweep at Concurrency 24.
 
 Screens timeout values: 0.25, 0.5, 1.0, 1.5, 3.0 ms with 1 run each.
-Window protocol: 3m warm-up (180s) + 6m counted (360s) = 540s max.
+Window protocol: 60s warm-up + 180s counted = 240s default (configurable via --warmup-sec / --counted-sec).
 Identifies top 2 configurations and re-runs each 3 times.
 Reports:
 - sims/s

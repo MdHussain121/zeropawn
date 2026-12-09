@@ -1,8 +1,5 @@
 """Profile full combined selfplay + training under cProfile to get exact wall-clock breakdown."""
 
-import cProfile
-import pstats
-import io
 import time
 from pathlib import Path
 import sys
@@ -62,7 +59,7 @@ class ThreadAwareProfiler:
             if stack is None:
                 stack = self._tls.stack = []
             stack.append((filename, lineno, fn, t0, 0.0))
-        elif event in ("return", "c_return"):
+        elif event in ("return", "c_return", "c_exception"):
             stack = getattr(self._tls, "stack", None)
             if stack:
                 filename, lineno, fn, t0, sub_time = stack.pop()
@@ -134,8 +131,9 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / "cprofile_combined.txt", "w", encoding="utf-8") as f:
         f.write(out_text)
-    print("\n--- TOP 25 CUMULATIVE TIME IN COMBINED RUN ---")
-    lines = out_text.splitlines()[:35]
+    top_n = 25
+    print(f"\n--- TOP {top_n} CUMULATIVE TIME IN COMBINED RUN ---")
+    lines = out_text.splitlines()[: top_n + 2]
     print("\n".join(lines))
 
 

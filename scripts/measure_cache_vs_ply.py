@@ -31,7 +31,7 @@ def main():
     print("=== MEASURING CACHE ENTRIES VS PLY FOR 20 GAMES (ITEM 1B) ===")
     tb_dir = REPO_ROOT / "data" / "syzygy"
     server = InferenceServer(
-        checkpoint_path="models/checkpoints_scaled/best_model.pt",
+        checkpoint_path=str(REPO_ROOT / "models" / "checkpoints_scaled" / "best_model.pt"),
         device="cuda" if torch.cuda.is_available() else "cpu",
         min_batch_size=20,
         max_batch_size=64,
@@ -92,13 +92,21 @@ def main():
     worker.start()
 
     # Wait until 20 games finish or timeout at 240s (4 minutes)
-    done_event.wait(timeout=240.0)
+    completed = done_event.wait(timeout=240.0)
     worker.stop()
     elapsed = time.time() - t0
-    print(f"\nAll 20 games completed in {elapsed:.1f}s!")
+    if completed:
+        print(f"\nAll {target_games} games completed in {elapsed:.1f}s!")
+    else:
+        print(
+            f"\nTimed out after {elapsed:.1f}s with {len(completed_summaries)}/{target_games} games completed."
+        )
 
     # Analysis
     summaries = completed_summaries[:target_games]
+    if not summaries:
+        print("No games completed before timeout; skipping length and cache statistics.")
+        return
     lengths = [s.length_plies for s in summaries]
     adjudicated_count = sum(
         1 for s in summaries if s.adjudicated or s.termination_reason == "tablebase_adjudication"

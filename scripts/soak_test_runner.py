@@ -38,7 +38,7 @@ from python.selfplay.replay_buffer import ReplayBuffer
 from python.selfplay.metrics import MetricsTracker, query_gpu_metrics, query_process_memory
 from python.train.train_rl import RLTrainer
 from python.cli.common import setup_logging
-from scripts.run_phase4_rl import pacing_target_step
+from python.selfplay.pacing_regulator import pacing_target_step
 from python.common.progress import (
     Heartbeat,
     banner,
@@ -402,15 +402,14 @@ class SoakTestOrchestrator:
         self._hb_thread = hb_thread
         hb_thread.start()
 
-        # Initial memory log at t=0
-        self.log_memory(step=0)
-
         # Summary status (audit 2026-11-28 w7 NEW-BUG-5): the finally block used
         # to emit summary_block("SUCCESS") unconditionally, so an unexpected
         # exception during the soak loop still printed SUCCESS before
         # propagating. The status now reflects how the run actually ended.
         run_status = "SUCCESS"
         try:
+            # Initial memory log at t=0
+            self.log_memory(step=0)
             # Seed initial buffer positions
             logger.info("Awaiting initial self-play buffer positions...")
             emit_report(event_line("BUFFER_WAIT", "need 256 positions before training"))
@@ -483,25 +482,29 @@ class SoakTestOrchestrator:
             if t is not None and t.is_alive():
                 t.join(timeout=5.0)
         self.worker.stop()
-        final_ckpt = self.trainer.save_checkpoint(self.checkpoint_dir / "soak_final_checkpoint.pt")
-        # Final memory log before closing SummaryWriter/CSV (ZC-159)
-        self.log_memory(step=self.trainer.step_num)
-        with self._telemetry_lock:
-            self._telemetry_closed = True
-            self.metrics_tracker.close()
-        # Explicitly close buffer memory-mapped files (ZC-299)
-        if hasattr(self, "buffer") and self.buffer is not None:
-            try:
-                self.buffer.close()
-                logger.info("Replay buffer memory-mapped files closed successfully.")
-            except Exception as e:
-                logger.warning(f"Error closing replay buffer: {e}")
-        logger.info(f"Soak test completed cleanly. Final checkpoint saved to {final_ckpt}")
-        emit_report(
-            event_line(
-                "CHECKPOINT", f"saved {final_ckpt} sha={short_hash(str(final_ckpt))} (final)"
+        final_ckpt = None
+        try:
+            final_ckpt = self.trainer.save_checkpoint(self.checkpoint_dir / "soak_final_checkpoint.pt")
+            # Final memory log before closing SummaryWriter/CSV (ZC-159)
+            self.log_memory(step=self.trainer.step_num)
+        finally:
+            with self._telemetry_lock:
+                self._telemetry_closed = True
+                self.metrics_tracker.close()
+            # Explicitly close buffer memory-mapped files (ZC-299)
+            if hasattr(self, "buffer") and self.buffer is not None:
+                try:
+                    self.buffer.close()
+                    logger.info("Replay buffer memory-mapped files closed successfully.")
+                except Exception as e:
+                    logger.warning(f"Error closing replay buffer: {e}")
+        if final_ckpt is not None:
+            logger.info(f"Soak test completed cleanly. Final checkpoint saved to {final_ckpt}")
+            emit_report(
+                event_line(
+                    "CHECKPOINT", f"saved {final_ckpt} sha={short_hash(str(final_ckpt))} (final)"
+                )
             )
-        )
 
     def teardown(self, cleanup_buffer_dir: bool = False) -> None:
         """Teardown orchestrator resources, ensuring buffer files are closed before directory removal (ZC-299)."""

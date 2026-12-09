@@ -3,7 +3,7 @@
 Contract Specifications:
 - Measures aggregate simulations/sec on chess.
 - Measures GPU utilization and VRAM usage.
-- Measures detailed timing breakdowns to identify top 3 bottlenecks with empirical evidence.
+- Measures detailed timing breakdowns and summarizes known suspected bottlenecks.
 - Verifies throughput meets gate (>= 1,500 simulations/sec).
 """
 
@@ -32,7 +32,7 @@ from python.selfplay.metrics import query_gpu_metrics, query_process_memory
 def run_throughput_profile(
     num_concurrent_games: int = 48,
     benchmark_duration_sec: float = 60.0,
-    checkpoint_path: str = "models/checkpoints_scaled/best_model.pt",
+    checkpoint_path: str = str(_repo_root / "models" / "checkpoints_scaled" / "best_model.pt"),
     warmup_sec: float = 5.0,
 ) -> Dict[str, Any]:
     """Execute high-throughput self-play benchmark and measure bottlenecks."""
@@ -89,6 +89,7 @@ def run_throughput_profile(
         print(f"Warming up for {warmup_sec:.1f}s (excluded from measurements)...")
         time.sleep(warmup_sec)
     evals_at_start = server.total_evaluations
+    gpu_time_at_start = server.total_inference_time_sec
 
     start_time = time.perf_counter()
     next_sample_time = start_time + 1.0
@@ -97,7 +98,7 @@ def run_throughput_profile(
         time.sleep(0.5)
         now = time.perf_counter()
         if now >= next_sample_time:
-            gpu_util, vram_mb, _ = query_gpu_metrics()
+            gpu_util, vram_mb, _ = query_gpu_metrics(max_age_sec=0.0)
             gpu_util_samples.append(gpu_util)
             vram_samples.append(vram_mb)
             next_sample_time = now + 1.0
@@ -121,8 +122,8 @@ def run_throughput_profile(
     peak_vram = float(np.max(vram_samples)) if vram_samples else 0.0
     rss_mb, _ = query_process_memory()
 
-    # Timing analysis
-    total_gpu_time = server.total_inference_time_sec
+    # Timing analysis (measured window only)
+    total_gpu_time = max(0.0, server.total_inference_time_sec - gpu_time_at_start)
     total_cpu_time = elapsed_total - total_gpu_time
     avg_batch_size = float(server.total_batch_size_sum) / max(1, server.total_batches)
 
@@ -164,7 +165,7 @@ def run_throughput_profile(
         "from root to leaf, allocating clone board states."
     )
 
-    print("TOP 3 BOTTLENECKS IDENTIFIED:")
+    print("KNOWN SUSPECTED BOTTLENECKS (static list):")
     print(f"  #1: {bottleneck_1}")
     print(f"  #2: {bottleneck_2}")
     print(f"  #3: {bottleneck_3}")

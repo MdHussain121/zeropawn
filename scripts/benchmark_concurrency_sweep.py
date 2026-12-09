@@ -1,8 +1,8 @@
 """ZeroPawn Stage D.1 Concurrency, Batching Delay, and Workload Sweep.
 
 Evaluates:
-1. Multi-game self-play throughput across Concurrency C=[1, 2, 4, 6, 8, 12, 16, 24, 32]
-   under batching delays [0.5ms, 1.0ms, 2.0ms, 3.0ms].
+1. Multi-game self-play throughput across Concurrency C=[1, 2, 4, 8, 16, 24, 32]
+   under batching delays [1.0ms, 2.0ms, 3.0ms].
 2. Puzzle benchmark throughput and accuracy across batch sizes B=[8, 16, 32, 64].
 3. Interactive UCI move latency across batch sizes.
 4. CPU-only fallback behavior.
@@ -93,6 +93,7 @@ def benchmark_selfplay_concurrency(
 
             worker.start()
             time.sleep(2.0)  # warmup
+            worker.aggregator.reset_window_counters()
 
             evals_start = server.total_evaluations
             batches_start = server.total_batches

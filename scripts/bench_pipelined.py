@@ -222,11 +222,17 @@ def main():
     s_off = summarize_series(off_trials)
     s_on = summarize_series(on_trials)
 
-    gain_pct = (s_on["sims_mean"] - s_off["sims_mean"]) / s_off["sims_mean"] * 100.0
-    pooled_noise = (
-        np.sqrt(s_off["sims_std"] ** 2 + s_on["sims_std"] ** 2) / s_off["sims_mean"] * 100.0
-    )
-    keep_rule_passed = gain_pct >= 5.0 and (gain_pct > pooled_noise)
+    base_sims = s_off["sims_mean"]
+    if base_sims > 0.0:
+        gain_pct = (s_on["sims_mean"] - base_sims) / base_sims * 100.0
+        pooled_noise = (
+            np.sqrt(s_off["sims_std"] ** 2 + s_on["sims_std"] ** 2) / base_sims * 100.0
+        )
+        keep_rule_passed = gain_pct >= 5.0 and (gain_pct > pooled_noise)
+    else:
+        gain_pct = 0.0
+        pooled_noise = 0.0
+        keep_rule_passed = False
 
     print("\n" + "=" * 95)
     print("PIPELINED DISPATCHER BENCHMARK COMPARISON TABLE (ITEM 4)")

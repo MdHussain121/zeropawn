@@ -156,13 +156,18 @@ def main() -> int:
             f"GPU {s.get('gpu_util_pct', 0):.0f}%/{p.get('gpu_util_pct', 0):.0f}%)"
         )
 
+    if args.pairs <= 0 or not sync_sps:
+        print("No pairs run (--pairs <= 0); skipping paired summary.")
+        return
+
     s_med, p_med = statistics.median(sync_sps), statistics.median(pipe_sps)
-    deltas = [(p / s - 1) * 100 for s, p in zip(sync_sps, pipe_sps)]
+    deltas = [((p / s - 1) * 100) if s > 0 else 0.0 for s, p in zip(sync_sps, pipe_sps)]
+    med_of_meds = ((p_med / s_med - 1) * 100) if s_med > 0 else 0.0
     print(f"sync:      median {s_med:.0f} sims/s  runs {[f'{x:.0f}' for x in sync_sps]}")
     print(f"pipelined: median {p_med:.0f} sims/s  runs {[f'{x:.0f}' for x in pipe_sps]}")
     print(f"per-pair deltas: {[f'{d:+.1f}%' for d in deltas]}")
     print(
-        f"median paired delta: {statistics.median(deltas):+.1f}%  (median-of-medians {(p_med / s_med - 1) * 100:+.1f}%)"
+        f"median paired delta: {statistics.median(deltas):+.1f}%  (median-of-medians {med_of_meds:+.1f}%)"
     )
 
     report = {
@@ -172,7 +177,6 @@ def main() -> int:
             "warmup_sec": args.warmup_sec,
             "counted_sec": args.counted_sec,
             "concurrency": args.concurrency,
-            "checkpoint_sha256": None,
             "full_sims": args.full_sims,
             "fast_sims": args.fast_sims,
         },

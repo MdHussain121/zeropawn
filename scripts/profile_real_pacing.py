@@ -176,7 +176,7 @@ def seed_replay_buffer(buffer: ReplayBuffer, num_positions: int = 50_000) -> Non
 def run_paced_combined(concurrency: int = 6, duration_sec: float = 60.0):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     server = InferenceServer(
-        checkpoint_path="models/checkpoints_scaled/best_model.pt",
+        checkpoint_path=str(Path(__file__).resolve().parent.parent / "models" / "checkpoints_scaled" / "best_model.pt"),
         device=device,
         min_batch_size=min(48, concurrency * 2),
         max_batch_size=128,
@@ -238,7 +238,6 @@ def run_paced_combined(concurrency: int = 6, duration_sec: float = 60.0):
     train_active_time = 0.0
     total_train_steps = 0
     t_start = time.time()
-    last_step_num = 0
 
     try:
         print(f"Running paced combined benchmark for {duration_sec}s with max_reuse_ratio=8...")

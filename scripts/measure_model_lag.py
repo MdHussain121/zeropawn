@@ -7,7 +7,7 @@ Protocol:
 - Duration: 30 minutes (1,800 seconds)
 
 Reports:
-- Distribution of (current version - generating version) in pushes and in minutes
+- Distribution of position age at experiment end (final version - generating version) in pushes and minutes
 - Real reuse ratio achieved
 - push_freq used
 """
@@ -155,7 +155,7 @@ def run_model_lag_measurement(
     print(f"Simulations: 400 full / 80 fast (p=0.35), Syzygy 5pc, Resignation=False")
 
     server = InferenceServer(
-        checkpoint_path="models/checkpoints_scaled/best_model.pt",
+        checkpoint_path=str(_repo_root / "models" / "checkpoints_scaled" / "best_model.pt"),
         device=device,
         min_batch_size=24,
         max_batch_size=128,
@@ -292,6 +292,7 @@ def run_model_lag_measurement(
         "total_samples_trained": total_samples_trained,
         "final_model_version": final_version,
         "total_pushes": len(push_events) - 1,
+        "lag_semantics": "age_at_experiment_end",
         "lag_in_pushes": {
             "mean": round(float(np.mean(push_arr)), 2),
             "median": round(float(np.median(push_arr)), 2),

@@ -73,7 +73,7 @@ def run_single_concurrency_bench(
         torch.cuda.reset_peak_memory_stats()
 
     server = InferenceServer(
-        checkpoint_path="models/checkpoints_scaled/best_model.pt",
+        checkpoint_path=str(Path(__file__).resolve().parent.parent / "models" / "checkpoints_scaled" / "best_model.pt"),
         device="cuda" if torch.cuda.is_available() else "cpu",
         min_batch_size=min_batch_size,
         max_batch_size=128,

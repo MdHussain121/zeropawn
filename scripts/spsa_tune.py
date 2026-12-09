@@ -1,7 +1,8 @@
 """Adoption ADP-18: SPSA tuning driver for the search parameters.
 
 SPSA (Simultaneous Perturbation Stochastic Approximation, Spall 1992) estimates a
-gradient from only TWO objective evaluations per step by perturbing every
+gradient from only TWO objective evaluations per step (plus an optional post-update
+evaluation for best-tracking) by perturbing every
 parameter at once with a Rademacher vector. It is the standard way to tune PUCT
 constants without a differentiable objective -- Totton et al. used it for the
 AlphaZero-family search constants that ADP-11 exposes.
@@ -22,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import subprocess
 import sys
 from pathlib import Path
@@ -115,8 +115,8 @@ def minimise(
     for k in range(int(iterations)):
         a_k, c_k = gain(a, c, k, a_stab, alpha, gamma)
         delta = rademacher(rng, len(theta))
-        plus = [t + c_k * d for t, d in zip(theta, delta)]
-        minus = [t - c_k * d for t, d in zip(theta, delta)]
+        plus = [max(lo, min(hi, t + c_k * d)) for t, d, (lo, hi) in zip(theta, delta, bounds)]
+        minus = [max(lo, min(hi, t - c_k * d)) for t, d, (lo, hi) in zip(theta, delta, bounds)]
         f_plus, f_minus = score(plus), score(minus)
         grad_hat = [(f_plus - f_minus) / (2.0 * c_k) * d for d in delta]
         theta = spsa_step(theta, grad_hat, a_k, bounds)
@@ -175,7 +175,10 @@ def _command_objective(command: str) -> Callable[[Dict[str, float]], float]:
             raise RuntimeError(
                 f"objective failed (exit {completed.returncode}): {completed.stderr.strip()[:400]}"
             )
-        text = completed.stdout.strip().splitlines()[-1]
+        lines = completed.stdout.strip().splitlines()
+        if not lines:
+            raise RuntimeError("objective printed nothing to stdout")
+        text = lines[-1]
         try:
             return float(text)
         except ValueError:
