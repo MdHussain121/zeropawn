@@ -2,8 +2,6 @@
 
 import os
 import math
-import subprocess
-import tempfile
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -17,7 +15,6 @@ from python.data.stockfish_eval import (
     StockfishEvaluator,
     centipawns_to_wdl,
     blend_targets,
-    outcome_to_one_hot,
 )
 
 
@@ -116,7 +113,7 @@ def test_zc064_stockfish_timeout_recovery():
                 mock_recover.assert_called_once()
 
 
-def test_hash_mb_wired_through_generate_value_targets_for_dataset():
+def test_hash_mb_wired_through_generate_value_targets_for_dataset(tmp_path, monkeypatch):
     """NEW-BUG (audit 2026-11-28 w4b-1): the Hash option must actually reach the
     engine — hash_mb is a real parameter of generate_value_targets_for_dataset,
     forwarded to StockfishEvaluator (never silently dropped at the CLI surface).
@@ -130,12 +127,37 @@ def test_hash_mb_wired_through_generate_value_targets_for_dataset():
     sig_eval = inspect.signature(StockfishEvaluator.__init__)
     assert sig.parameters["hash_mb"].default == sig_eval.parameters["hash_mb"].default
 
-    src = inspect.getsource(se.generate_value_targets_for_dataset)
-    # Forwarded to the evaluator and echoed in the run-config banner
-    assert "hash_mb=hash_mb" in src
-    assert 'f"Hash (MB):         {hash_mb}"' in src
+    seen_hash_mb = []
 
-    # The module's own CLI entry also forwards --hash-mb
-    main_src = inspect.getsource(se.main)
-    assert '"--hash-mb"' in main_src
-    assert "hash_mb=args.hash_mb" in main_src
+    class _StopAfterInit(RuntimeError):
+        pass
+
+    class _FakeEval:
+        def __init__(self, *args, hash_mb=None, **kwargs):
+            seen_hash_mb.append(hash_mb)
+            raise _StopAfterInit()
+
+    import python.data.dataset as ds_mod
+
+    class _FakeDS:
+        outcomes = np.array([0], dtype=np.uint8)
+        moves = np.array([0], dtype=np.int16)
+        plies = np.array([0], dtype=np.int16)
+        planes = np.zeros((1, 32, 8, 8), dtype=np.float32)
+
+        def __len__(self):
+            return 1
+
+        def close(self):
+            pass
+
+    (tmp_path / "planes.bin").write_bytes(b"\x00" * (32 * 8 * 8 * 4))
+    monkeypatch.setattr(ds_mod, "BinaryChessDataset", lambda *a, **k: _FakeDS())
+    monkeypatch.setattr(se, "StockfishEvaluator", _FakeEval)
+    with pytest.raises(_StopAfterInit):
+        se.generate_value_targets_for_dataset(
+            data_dir=tmp_path,
+            stockfish_path="sf",
+            hash_mb=512,
+        )
+    assert seen_hash_mb == [512]

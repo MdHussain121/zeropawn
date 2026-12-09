@@ -1,7 +1,7 @@
 """Comprehensive test suite for the Universal ZeroPawn CLI overhaul.
 
 Validates:
-1. 4-tier configuration precedence resolution and provenance.
+1. 5-tier configuration precedence resolution (defaults < config < preset < env < CLI; env tier pinned in remediation suite).
 2. `chess config` subcommands (show, get, set, reset, validate, diff, export).
 3. `chess presets diff` comparison.
 4. `chess data` inspection, validation, and leakage detection.
@@ -25,7 +25,6 @@ from python.cli.config import (
     CONFIG_REGISTRY,
     ResolvedConfiguration,
     get_config_option,
-    load_config_file,
     reset_config_option,
     resolve_configuration,
     set_config_option,
@@ -47,7 +46,7 @@ def test_config_registry_integrity():
         assert cf.runtime_dest
 
 
-def test_four_tier_precedence_resolution(tmp_path):
+def test_preset_config_default_precedence_resolution(tmp_path):
     """Test resolution order: CLI args > Preset > Config file > Default."""
     test_cfg_path = tmp_path / "test_config.json"
 

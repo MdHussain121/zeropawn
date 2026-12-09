@@ -116,9 +116,11 @@ def test_canonical_launcher_and_wrapper_behavior():
     # 3. Compatibility wrapper chess.cmd in UCI mode suppresses deprecation on stderr
     uci_proc = subprocess.run(
         ["cmd.exe", "/c", chess_cmd, "uci"],
-        input="quit\n",
+        input="uci\nquit\n",
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),
     )
+    assert uci_proc.returncode == 0
+    assert "uciok" in uci_proc.stdout
     assert "[DEPRECATION]" not in uci_proc.stderr

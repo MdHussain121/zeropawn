@@ -1,6 +1,5 @@
 """Tests for DI-04 / P1-5: Binding dataset identity into checkpoints."""
 
-import logging
 from pathlib import Path
 import pytest
 import torch

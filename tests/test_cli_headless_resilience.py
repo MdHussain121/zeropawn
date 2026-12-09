@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import io
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from python.cli.common import (
     REPO_ROOT,
     _is_subpath_of,
-    resolve_path,
     safe_resolve,
     wait_for_enter,
 )

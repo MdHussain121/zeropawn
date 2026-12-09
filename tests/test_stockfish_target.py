@@ -7,7 +7,6 @@ import zeropawn_cpp
 from python.data.stockfish_eval import (
     centipawns_to_wdl,
     blend_targets,
-    outcome_to_one_hot,
     DEFAULT_STOCKFISH_PATH,
     StockfishEvaluator,
 )

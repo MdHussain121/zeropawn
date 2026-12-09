@@ -110,25 +110,34 @@ def test_build_binary_dataset_and_loader(tmp_path):
 
 
 def test_deduplication_removes_shared_positions(tmp_path):
-    # Two games with identical opening moves but different game IDs
-    pgn_dup = """
+    from python.data.build_dataset import hash_game_id
+
+    train_url = next(
+        f"https://lichess.org/g{i}" for i in range(1, 500) if hash_game_id(f"g{i}") % 100 >= 4
+    )
+    val_url = next(
+        f"https://lichess.org/g{i}" for i in range(1, 500) if hash_game_id(f"g{i}") % 100 < 2
+    )
+    # Two games with identical opening moves in different splits (train vs val)
+    pgn_dup = f"""
 [Event "Rated Blitz game"]
-[Site "https://lichess.org/g1"]
+[Site "{train_url}"]
 [Result "1-0"]
 
 1. e4 e5 2. Nf3 Nc6 1-0
 
 [Event "Rated Blitz game"]
-[Site "https://lichess.org/g2"]
+[Site "{val_url}"]
 [Result "1-0"]
 
 1. e4 e5 2. Nf3 Nc6 1-0
 """.strip()
     out_dir = tmp_path / "dup_dataset"
 
-    # Force g1 to train and g2 to val by mocking hash or checking build
     train_count, val_count, removed = build_binary_dataset(io.StringIO(pgn_dup), out_dir)
-    # Regardless of which split they landed on, deduplication logic runs without error
+    assert train_count == 4
+    assert val_count == 0
+    assert removed == 4
     val_dir = out_dir / "val"
     assert (val_dir / "metadata.json").exists()
 

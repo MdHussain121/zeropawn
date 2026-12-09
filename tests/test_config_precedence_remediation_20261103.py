@@ -823,32 +823,24 @@ class TestInteractiveModelInjection:
 
 
 class TestBootstrapAndScanners:
-    def test_setup_environment_priority_build_cpp_first(self):
+    def test_setup_environment_priority_build_cpp_first(self, monkeypatch, tmp_path):
         """S3-04: after the (reversed) bootstrap loop, the deployed build/cpp
         must rank above the stale build/cmake/cpp."""
-        candidates = [
-            cli_common.REPO_ROOT / "build" / "cpp",
-            cli_common.REPO_ROOT / "build",
-            cli_common.REPO_ROOT / "build" / "Release",
-            cli_common.REPO_ROOT / "build" / "Debug",
-            cli_common.REPO_ROOT / "build" / "branch" / "cpp",
-            cli_common.REPO_ROOT / "build" / "cmake" / "cpp",
-        ]
-        existing = [str(c) for c in candidates if c.is_dir() and str(c) in sys.path]
-        for s in existing:
-            sys.path.remove(s)
+        build_cpp_dir = tmp_path / "build" / "cpp"
+        cmake_cpp_dir = tmp_path / "build" / "cmake" / "cpp"
+        build_cpp_dir.mkdir(parents=True)
+        cmake_cpp_dir.mkdir(parents=True)
+        monkeypatch.setattr(cli_common, "REPO_ROOT", tmp_path)
+
+        build_cpp = str(build_cpp_dir)
+        cmake_cpp = str(cmake_cpp_dir)
+        orig_path = list(sys.path)
         try:
             cli_common.setup_environment()
-        finally:
-            # setup_environment re-inserted them in the fixed order; restore
-            # any it could not (defensive only).
-            for s in existing:
-                if s not in sys.path:
-                    sys.path.insert(0, s)
-        build_cpp = str(cli_common.REPO_ROOT / "build" / "cpp")
-        cmake_cpp = str(cli_common.REPO_ROOT / "build" / "cmake" / "cpp")
-        if build_cpp in sys.path and cmake_cpp in sys.path:
+            assert build_cpp in sys.path and cmake_cpp in sys.path
             assert sys.path.index(build_cpp) < sys.path.index(cmake_cpp)
+        finally:
+            sys.path[:] = orig_path
 
     def test_both_scanners_share_directory_constant(self, monkeypatch, tmp_path):
         """S3-05: with the shared directory list pointed at a synthetic tree,

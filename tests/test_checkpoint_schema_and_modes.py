@@ -443,31 +443,6 @@ def _supervised_args(**overrides) -> argparse.Namespace:
     return argparse.Namespace(**base)
 
 
-def _run_supervised_cli(args, captured: dict) -> int:
-    import python.cli.commands_train as ct
-
-    def fake_train_supervised(**kwargs):
-        captured.update(kwargs)
-        return {"total_loss": 0.1, "top1": 10.0}
-
-    original = ct.train_supervised
-    import python.train.train_supervised as ts
-
-    ts_original = ts.train_supervised
-    ct.train_supervised = fake_train_supervised  # type: ignore[attr-defined]
-    try:
-        # The CLI imports train_supervised lazily inside the function.
-        import sys
-
-        sys.modules["python.train.train_supervised"].train_supervised = fake_train_supervised
-        args.mode = "supervised"
-        args.supervised = True
-        return ct.run_supervised_training(args)
-    finally:
-        ct.train_supervised = original  # type: ignore[attr-defined]
-        sys.modules["python.train.train_supervised"].train_supervised = ts_original
-
-
 def test_supervised_cli_rejects_conflicting_initialization_flags(tmp_path):
     import python.cli.commands_train as ct
 

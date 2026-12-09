@@ -3,7 +3,7 @@
 The 2026-10-31 model-architecture/inference audit (finding M-1) confirmed
 that ``match live``, ``match human`` and ``puzzles solve`` rebuilt the
 position with ``ChessGame(game.get_fen())`` before encoding, silently zeroing
-plane 18 (one-fold repetition) and dropping the move history.  All three now
+plane 30 (one-fold repetition) and dropping the move history.  All three now
 go through the shared factory in ``python/cli/eval_callbacks.py``, which
 encodes the passed game object directly (the H-2 contract already used by
 UCI/match-runner/puzzles library paths).
@@ -59,14 +59,14 @@ def _play(game, moves) -> None:
 
 
 def _white_repetition_game():
-    """Start position seen twice, White to move (plane 18 must be 1.0)."""
+    """Start position seen twice, White to move (plane 30 must be 1.0)."""
     game = zeropawn_cpp.ChessGame()
     _play(game, KNIGHT_SHUFFLE)
     return game
 
 
 def _black_repetition_game():
-    """Position after 1.e4 seen twice, Black to move (plane 18 must be 1.0)."""
+    """Position after 1.e4 seen twice, Black to move (plane 30 must be 1.0)."""
     game = zeropawn_cpp.ChessGame()
     _play(game, ["e2e4", "g8f6", "g1f3", "f6g8", "f3g1"])
     return game
@@ -91,7 +91,7 @@ class EncodeSpy:
         self.snapshots.append(
             {
                 "history_len": game.history_len(),
-                "plane18": float(planes[30].max()),
+                "rep_plane": float(planes[30].max()),
                 "is_rep": bool(game.is_repetition(1)),
             }
         )
@@ -297,8 +297,8 @@ def test_match_live_eval_callback_preserves_history_and_repetition(
     history_lens = [s["history_len"] for s in spy.snapshots]
     assert max(history_lens) >= 4, history_lens
     # The repetition was reached through the real game loop and the engine's
-    # root evaluation saw it (plane 18 = 1.0 at encode time).
-    repeated = [s for s in spy.snapshots if s["plane18"] == 1.0]
+    # root evaluation saw it (plane 30 = 1.0 at encode time).
+    repeated = [s for s in spy.snapshots if s["rep_plane"] == 1.0]
     assert repeated, "no encoded position carried the repetition plane"
     assert repeated[-1]["is_rep"] is True
 
@@ -357,7 +357,7 @@ def test_match_human_eval_callback_preserves_history_and_repetition(
     assert spy.snapshots, "engine search must have encoded at least one position"
     history_lens = [s["history_len"] for s in spy.snapshots]
     assert max(history_lens) >= 4, history_lens
-    repeated = [s for s in spy.snapshots if s["plane18"] == 1.0]
+    repeated = [s for s in spy.snapshots if s["rep_plane"] == 1.0]
     assert repeated, "no encoded position carried the repetition plane"
     assert repeated[-1]["is_rep"] is True
 

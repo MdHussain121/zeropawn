@@ -71,7 +71,9 @@ def test_match_runner_single_pair(tmp_path):
         print("  [Op 2/2] Executing 1 opening pair match (2 games: White & Black)...")
         results = runner.run_match(num_openings=1)
         assert results["total_games"] == 2
-        assert results["engine_wins"] + results["engine_draws"] + results["engine_losses"] == 2
+        decided = results["engine_wins"] + results["engine_draws"] + results["engine_losses"]
+        assert decided <= 2
+        assert results.get("capped_games", 0) == 2 - decided
         assert 0.0 <= results["engine_score"] <= 1.0
         assert 0.0 <= results["draw_rate"] <= 1.0
         print(
@@ -448,7 +450,14 @@ def test_run_match_interrupt_preserves_completed_games(tmp_path, monkeypatch):
         search_mode="serial",
     )
     # Patch out the instance bound method (workers call self._play_game_worker).
+    persisted: list[dict] = []
+    four_completed = threading.Event()
     slow = threading.Event()
+
+    def _on_result(rec):
+        persisted.append(rec)
+        if len(persisted) >= 4:
+            four_completed.set()
 
     def fake_play(
         opening_fen,
@@ -460,20 +469,19 @@ def test_run_match_interrupt_preserves_completed_games(tmp_path, monkeypatch):
         info_log=None,
     ):  # noqa: E501 - RL-20 adds the info_log channel
         if opening_fen == fens[1]:
-            # Deterministic interrupt: openings 0 and 2 finish well before this
-            # one raises.
-            slow.wait(timeout=2.0)
+            # Wait deterministically until the 4 non-interrupt games finish,
+            # with a generous fallback timeout.
+            four_completed.wait(timeout=10.0)
+            slow.wait(timeout=0.05)
             raise KeyboardInterrupt("simulated user interrupt")
-        time.sleep(0.05)
         if move_log is not None:
             move_log.extend(["e2e4", "e7e5"])
         return "1-0" if engine_is_white else "1/2-1/2"
 
     monkeypatch.setattr(runner, "_play_game_worker", fake_play)
 
-    persisted: list[dict] = []
     pgn_path = tmp_path / "match.pgn"
-    result = runner.run_match(num_openings=3, pgn_path=pgn_path, on_game_result=persisted.append)
+    result = runner.run_match(num_openings=3, pgn_path=pgn_path, on_game_result=_on_result)
     slow.set()
 
     assert result["interrupted"] is True

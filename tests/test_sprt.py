@@ -6,7 +6,6 @@ H0 = +0 Elo, H1 = +30 Elo, alpha = beta = 0.05, Wald bounds ±2.944 (ln(19)).
 
 from __future__ import annotations
 
-import json
 import math
 import sys
 from pathlib import Path

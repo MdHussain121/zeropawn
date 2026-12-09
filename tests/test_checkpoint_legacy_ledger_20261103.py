@@ -617,7 +617,10 @@ def test_weights_only_resume_from_pre_schema_ckpt10_shape(tmp_path, stubbed_supe
     assert final["step"] == 1
     assert final["run_metadata"]["run_type"] == "supervised-warm-start"
     assert final["run_metadata"]["predecessor_run"]["run_id"] == "20261031-125838-b8868fd6"
-    # The loaded weights really came from the fixture (spot-check one tensor).
+    # Spot-check geometry and verify training moved weights off the fixture.
     fixture_tensor = next(iter(fixture_state.values()))
     final_tensor = final["model"][next(iter(final["model"].keys()))]
     assert fixture_tensor.shape == final_tensor.shape
+    assert any(
+        not torch.equal(fixture_state[k].cpu(), final["model"][k].cpu()) for k in fixture_state
+    )

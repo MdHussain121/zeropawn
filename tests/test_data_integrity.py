@@ -576,7 +576,6 @@ def test_eval_certificate_binds_output_and_sources(tmp_path):
     assert any("changed" in r or "row count" in r for r in reasons)
 
     # Tamper with a training source -> certificate must fail.
-    ok, reasons, _ = verify_eval_certification(out_csv)
     with open(train_csv, "a", encoding="utf-8") as f:
         f.write("tp3,rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1,e2e4 d7d5,1500\n")
     ok, reasons, _ = verify_eval_certification(out_csv)

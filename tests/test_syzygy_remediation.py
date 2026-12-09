@@ -25,8 +25,8 @@ import urllib.error
 from pathlib import Path
 
 from tests._env_requirements import require_syzygy_tables
-from typing import Any, Dict, List, Optional
-from unittest.mock import MagicMock, patch
+from typing import Optional
+from unittest.mock import patch
 
 import chess
 import chess.syzygy

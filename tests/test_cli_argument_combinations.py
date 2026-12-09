@@ -1,14 +1,10 @@
 """Exhaustive test suite for ZeroPawn CLI argument completeness and combination coverage."""
 
-import argparse
-import sys
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from python.cli.combinations import (
-    ArgumentCombination,
     CombinationEngine,
     SafeParserValidator,
     evaluate_combination_constraints,
@@ -20,7 +16,7 @@ from python.cli.discovery import (
     CommandNode,
     get_command_catalog,
 )
-from python.cli.main import build_parser, handle_interactive_command, main
+from python.cli.main import build_parser, main
 from python.cli.operations import CATEGORIES, OPERATIONS_REGISTRY
 
 

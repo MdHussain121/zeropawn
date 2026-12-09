@@ -24,15 +24,13 @@ from python.constants import PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE
 from python.data.dataset import BinaryChessDataset
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 
 def _find_dataset_root() -> Path | None:
-    candidates = [
-        Path("data/dataset_training"),
-        Path("../chess-rl/data/dataset_training"),
-    ]
-    for c in candidates:
-        if (c / "manifest.json").is_file():
-            return c
+    candidate = REPO_ROOT / "data" / "dataset_training"
+    if (candidate / "manifest.json").is_file():
+        return candidate
     return None
 
 
@@ -132,18 +130,16 @@ def test_tactical_value_masking_and_master_semantics():
 
 
 def test_syzygy_and_checkpoint_preservation():
-    tb_dir = Path("data/syzygy")
+    tb_dir = REPO_ROOT / "data" / "syzygy"
     if tb_dir.is_dir():
         rtbw_files = list(tb_dir.glob("*.rtbw"))
         rtbz_files = list(tb_dir.glob("*.rtbz"))
         assert len(rtbw_files) == 145, f"Expected 145 Syzygy .rtbw files, found {len(rtbw_files)}"
         assert len(rtbz_files) == 145, f"Expected 145 Syzygy .rtbz files, found {len(rtbz_files)}"
 
-    model_path = Path("models/checkpoints_scaled/best_model.pt")
+    model_path = REPO_ROOT / "models" / "checkpoints_scaled" / "best_model.pt"
     if not model_path.is_file():
-        if not tb_dir.is_dir():
-            pytest.skip("Neither data/syzygy nor best_model.pt found in local workspace.")
-        return
+        pytest.skip("models/checkpoints_scaled/best_model.pt not found in local workspace.")
 
     h = hashlib.sha256()
     with open(model_path, "rb") as f:
@@ -157,12 +153,8 @@ def test_syzygy_and_checkpoint_preservation():
 
 def test_evaluation_benchmark_exclusion():
     """Ensure the 5,000-puzzle evaluation benchmark is preserved and excluded from training."""
-    candidates = [
-        Path("data/puzzles/lichess_puzzles_5000_1800_2800.csv"),
-        Path("../chess-rl/data/puzzles/lichess_puzzles_5000_1800_2800.csv"),
-    ]
-    benchmark_path = next((b for b in candidates if b.is_file()), None)
-    if benchmark_path is None:
+    benchmark_path = REPO_ROOT / "data" / "puzzles" / "lichess_puzzles_5000_1800_2800.csv"
+    if not benchmark_path.is_file():
         pytest.skip("Evaluation benchmark CSV missing; skipping benchmark test.")
     assert benchmark_path.stat().st_size > 900_000
 
@@ -176,7 +168,7 @@ def test_evaluation_benchmark_exclusion():
 
 def test_quarantine_integrity_and_recovery():
     """Ensure obsolete derived datasets are preserved in quarantine/ for recovery."""
-    quarantine_manifest_path = Path("quarantine/quarantine_manifest.json")
+    quarantine_manifest_path = REPO_ROOT / "quarantine" / "quarantine_manifest.json"
     if not quarantine_manifest_path.is_file():
         pytest.skip(
             "quarantine/quarantine_manifest.json not present (gitignored local cleanup artifact)"
@@ -184,15 +176,15 @@ def test_quarantine_integrity_and_recovery():
     # (Audit 2026-11-28 W8: the dead `assert ... is_file()` here duplicated the
     # skip condition — unreachable failure by construction; removed.)
 
-    q_v1 = Path("quarantine/data/dataset_elite_master_v1")
+    q_v1 = REPO_ROOT / "quarantine" / "data" / "dataset_elite_master_v1"
     assert q_v1.is_dir(), "quarantine/data/dataset_elite_master_v1 missing"
     assert (q_v1 / "manifest.json").is_file()
 
-    q_v2 = Path("quarantine/data/dataset_elite_master_2500_v2")
+    q_v2 = REPO_ROOT / "quarantine" / "data" / "dataset_elite_master_2500_v2"
     assert q_v2.is_dir(), "quarantine/data/dataset_elite_master_2500_v2 missing"
     assert (q_v2 / "manifest.json").is_file()
 
-    q_tactics = Path("quarantine/data/dataset_tactics_v1")
+    q_tactics = REPO_ROOT / "quarantine" / "data" / "dataset_tactics_v1"
     assert q_tactics.is_dir(), "quarantine/data/dataset_tactics_v1 missing"
     assert (q_tactics / "manifest.json").is_file()
 

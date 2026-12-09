@@ -13,7 +13,6 @@ Tests:
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 import pytest
 import torch
@@ -25,11 +24,11 @@ from python.cli.config import (
     get_config_option,
 )
 from python.cli.main import build_parser, main
-from python.cli.operations import OPERATIONS_REGISTRY, OPERATIONS_CATALOG
-from python.cli.presets import BUILTIN_PRESETS, get_preset_by_id
+from python.cli.operations import OPERATIONS_REGISTRY
+from python.cli.presets import get_preset_by_id
 from python.common.env import get_env, set_env
 from python.constants import NUM_PLANES
-from python.train.train_supervised import train_step, train_supervised
+from python.train.train_supervised import train_step
 
 
 def test_five_tier_precedence(tmp_path, monkeypatch):

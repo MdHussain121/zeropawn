@@ -312,7 +312,7 @@ def test_play_stalemate_is_a_genuine_draw_not_a_cap(monkeypatch):
     assert rec["cand_outcome"] == "draw"
 
 
-def test_play_fifty_move_countdown_is_a_genuine_draw(monkeypatch):
+def test_play_fifty_move_countdown_is_inconclusive_not_a_genuine_draw(monkeypatch):
     """ZC-103: 60-ply countdown truncation is artificial and marked inconclusive (not genuine_draw)."""
     result, info, _ = _play(monkeypatch, FIFTY_FEN, cand_white=True, root_value=0.0)
     assert result == "inconclusive"

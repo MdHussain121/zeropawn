@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import pytest
 import torch
@@ -13,7 +12,7 @@ import numpy as np
 from python.constants import PLANES_SHAPE
 from python.eval.match_runner import eval_config_hash
 from python.eval.baselines import _file_sha256
-from python.data.dataset import BinaryChessDataset, SourceAwareCombinedDataset
+from python.data.dataset import BinaryChessDataset
 from python.train.train_opening_policy import train_opening_step
 
 
