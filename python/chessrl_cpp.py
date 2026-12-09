@@ -85,7 +85,10 @@ def _load_native_impl(search_dirs: Optional[Iterable[Path]] = None):
             sys.modules.pop(mod_name, None)
             sys.modules.pop("chessrl_cpp", None)
             continue
-        # Success: publish the module only now.
+        # Success: publish the module only now. Self-replacement under
+        # sys.modules["chessrl_cpp"] is intentional (ZC-092 / ZC-159): after the
+        # wrapper emits its one-time DeprecationWarning on first import, later
+        # imports resolve directly to the native extension without wrapper overhead.
         sys.modules[mod_name] = module
         sys.modules["chessrl_cpp"] = module
         return module

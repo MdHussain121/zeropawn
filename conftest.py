@@ -8,8 +8,25 @@ import pytest
 
 _repo_root = Path(__file__).resolve().parent
 
-# Purge foreign editable install finders from sys.meta_path so worktree imports local modules
-sys.meta_path = [f for f in sys.meta_path if "Editable" not in getattr(f, "__name__", "")]
+def _is_repo_editable_finder(finder: object) -> bool:
+    """True only for editable-install finders that would shadow this repo's packages."""
+    name = getattr(finder, "__name__", "") or type(finder).__name__
+    if "Editable" not in name:
+        return False
+    find_spec = getattr(finder, "find_spec", None)
+    if not callable(find_spec):
+        return True
+    for mod in ("zeropawn", "python", "chessrl_cpp"):
+        try:
+            if find_spec(mod, None) is not None:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+# Purge only editable install finders that shadow this repo so worktree imports local modules
+sys.meta_path = [f for f in sys.meta_path if not _is_repo_editable_finder(f)]
 if str(_repo_root) in sys.path:
     sys.path.remove(str(_repo_root))
 sys.path.insert(0, str(_repo_root))
