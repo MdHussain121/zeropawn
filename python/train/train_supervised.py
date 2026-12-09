@@ -6,8 +6,8 @@ Contract Specifications:
 - Schedule: Linear warmup + Cosine decay (single formula, see WarmupCosineScheduler)
 - Policy Loss: legal-masked CE with 0.05 label smoothing over legal actions
   (full-vocabulary fallback only for schema-1 datasets, logged once)
-- Total Loss: policy_loss + 0.5 * wdl_loss (WDL masked to ply >= 10 with a
-  non-zero target)
+- Total Loss: policy_loss + value_loss_weight * wdl_loss (WDL masked to ply >= 10 with a
+  non-zero target) + mlh_weight * mlh_loss (when MLH is enabled)
 - Mixed Precision: bfloat16 autocast
 - Checkpointing: Resumable checkpoints every 30 minutes / configured steps;
   every save carries optimizer/checkpoint type stamps and run provenance
@@ -371,8 +371,8 @@ def legal_masked_policy_loss(
     if legal_mask.dtype != torch.bool:
         legal_mask = legal_mask.bool()
     legal_counts = legal_mask.sum(dim=1)
-    if int((legal_counts == 0).sum().item()):
-        bad = int((legal_counts == 0).sum().item())
+    bad = int((legal_counts == 0).sum().item())
+    if bad:
         raise ValueError(f"legal-mask stream contains {bad} position(s) with zero legal actions")
 
     # Data-integrity gate: the stored label must be a legal action.
@@ -535,6 +535,8 @@ def train_step(
             (valid_sum / valid_count) if valid_count > 0 else torch.tensor(0.0, device=device)
         )
         unscaled_total = policy_loss + float(value_loss_weight) * unscaled_wdl
+        if mlh_loss is not None:
+            unscaled_total = unscaled_total + _mlh_weight * mlh_loss
 
     if not torch.isfinite(loss_to_backward.detach()):
         logger.warning("Non-finite loss; skipping optimizer step")
@@ -640,9 +642,14 @@ def evaluate(
 
             with autocast_context:
                 policy_logits, wdl_logits = model(planes)
+                eval_logits = policy_logits.float()
+                eval_lm = batch.get("legal_mask")
+                if eval_lm is not None:
+                    eval_lm_b = eval_lm.to(device, non_blocking=True).bool()
+                    eval_logits = eval_logits.masked_fill(~eval_lm_b, -1e9)
                 # Validation loss measures true cross-entropy without label smoothing (ZC-092),
                 # summed per-sample for exact averaging over the split.
-                policy_loss = F.cross_entropy(policy_logits, moves, reduction="sum")
+                policy_loss = F.cross_entropy(eval_logits, moves, reduction="sum")
                 log_wdl = F.log_softmax(wdl_logits.float(), dim=-1)
                 ce_wdl = -(value_targets * log_wdl).sum(dim=-1)
                 val_mask = ((plies >= 10) & (value_targets.sum(dim=-1) > 0)).float()
@@ -654,12 +661,12 @@ def evaluate(
             sum_wdl_masked_samples += valid_val_count
             total_samples += batch_sz
 
-            _, pred = policy_logits.topk(3, dim=1, largest=True, sorted=True)
+            _, pred = eval_logits.topk(3, dim=1, largest=True, sorted=True)
             pred = pred.t()
             correct = pred.eq(moves.view(1, -1).expand_as(pred))
             correct_top1 += int(correct[:1].reshape(-1).float().sum().item())
             correct_top3 += int(correct[:3].reshape(-1).float().sum().item())
-            sum_entropy += compute_policy_entropy(policy_logits) * batch_sz
+            sum_entropy += compute_policy_entropy(eval_logits) * batch_sz
 
     model.train()
     if total_samples == 0:
@@ -1343,6 +1350,12 @@ def train_supervised(
                 plies_m = np.memmap(plies_bin, dtype=np.int16, mode="r", shape=(len(train_ds),))
                 tactics_mask = plies_m[:] == 0
             else:
+                logger.warning(
+                    "tactics_ratio=%s requested, but neither outcomes.bin nor plies.bin exists in %s; "
+                    "falling back to plain shuffle.",
+                    tactics_ratio,
+                    train_dir,
+                )
                 tactics_mask = None
 
             if tactics_mask is not None:
@@ -1389,13 +1402,14 @@ def train_supervised(
             num_workers=num_workers,
             pin_memory=(device.type == "cuda"),
         )
-        if len(train_loader) == 0:
-            # drop_last=True with a split smaller than one micro-batch used to
-            # train for zero steps and report success (ZC-210).
-            raise ValueError(
-                f"train split yields 0 batches (len={len(train_ds)}, micro_batch_size={micro_bs}); "
-                "provide more data or lower the micro batch size"
-            )
+
+    if len(train_loader) == 0:
+        # drop_last=True with a split smaller than one micro-batch used to
+        # train for zero steps and report success (ZC-210).
+        raise ValueError(
+            f"train split yields 0 batches (micro_batch_size={micro_bs}); "
+            "provide more data or lower the micro batch size"
+        )
 
     model = ChessNet(
         in_channels=NUM_PLANES,
@@ -1861,18 +1875,17 @@ def train_supervised(
                 # under-weight remainder-window updates. (The former grad_scale /
                 # v_total train_step parameters were removed — audit 2026-11-28 §8 W1.)
 
-                # Calculate total valid WDL samples across this effective window
-                v_total = 0
-                for b in window:
-                    pl = b["ply"]
-                    vt = b["value_target"]
-                    v_mask = (pl >= 10) & (vt.sum(dim=-1) > 0)
-                    v_total += v_mask.sum().item()
+                # Accumulate valid WDL counts on-tensor without per-micro-batch .item() host syncs.
+                v_total_acc = None
 
                 window_losses = []
                 window_grad_diag: Optional[dict[str, float]] = None
                 window_skip = False
                 for m_idx, b in enumerate(window):
+                    pl = b["ply"]
+                    vt = b["value_target"]
+                    mb_valid = ((pl >= 10) & (vt.sum(dim=-1) > 0)).sum()
+                    v_total_acc = mb_valid if v_total_acc is None else (v_total_acc + mb_valid)
                     is_first = m_idx == 0
                     is_last = m_idx == w_size - 1
                     tot, pol, wdl, t1, t3, ent, skip, grad_diag = train_step(
@@ -1955,6 +1968,7 @@ def train_supervised(
                 # including the value-head gradient diagnostics proving WDL
                 # supervision reaches the value head. Short runs and interrupted
                 # runs keep a complete step-level record.
+                v_total = int(v_total_acc.item()) if v_total_acc is not None else 0
                 telemetry.log(
                     {
                         "event": "train_step",
@@ -2271,6 +2285,7 @@ def train_supervised(
             save_error = exc
             logger.exception("Final supervised checkpoint save FAILED: %s", exc)
             try:
+                v_total = int(v_total_acc.item()) if v_total_acc is not None else 0
                 telemetry.log(
                     {
                         "event": "checkpoint_saved_failed",
@@ -2419,7 +2434,12 @@ def main() -> None:
         "checkpoint's original schedule (logged loudly). Default: continue the original "
         "schedule at the checkpoint's step position (audit SLQ-11).",
     )
-    parser.add_argument("--workers", type=int, default=2, help="DataLoader worker processes.")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0 if sys.platform == "win32" else 2,
+        help="DataLoader worker processes (default: 0 on Windows, 2 elsewhere).",
+    )
     parser.add_argument(
         "--gpu-resident",
         dest="gpu_resident",

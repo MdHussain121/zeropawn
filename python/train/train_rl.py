@@ -1889,7 +1889,8 @@ class RLTrainer:
         """Return the entropy bonus at ``step`` (cosine-annealed if ``entropy_bonus_end`` is set)."""
         if self.entropy_bonus_end is None:
             return self.entropy_bonus
-        total = max(1, self.total_steps)
+        sched_total = getattr(getattr(self, "scheduler", None), "total_steps", None)
+        total = max(1, int(sched_total if sched_total is not None else self.total_steps))
         progress = min(1.0, max(0.0, float(step) / float(total)))
         cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
         return self.entropy_bonus_end + (self.entropy_bonus - self.entropy_bonus_end) * cosine_decay
@@ -2016,7 +2017,7 @@ class RLTrainer:
                 if lm.shape[0] == full_mask.shape[0]:
                     legal_mask = lm[full_mask].bool()
                 else:
-                    legal_mask = lm.bool()
+                    legal_mask = _legal_move_mask(full_visits)
             else:
                 legal_mask = _legal_move_mask(full_visits)
             entropy_reg = _masked_policy_entropy(full_p_logits, legal_mask)
@@ -2074,7 +2075,8 @@ class RLTrainer:
                 "entropy_bonus": self._current_entropy_bonus(step_for_lr),
                 "lr": self.optimizer.param_groups[0]["lr"],
                 "grad_norm": 0.0,
-                "skipped_nonfinite": True,
+                "skipped_batch": True,
+                "skip_reason": "empty targets",
                 "skipped_empty_targets": True,
             }
 

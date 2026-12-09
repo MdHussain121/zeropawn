@@ -200,7 +200,16 @@ def test_s04_f13_and_f14_finetune_validation_error_handling_and_safe_resolve(tmp
     # S04-F13: negative batch_size rejected before train_supervised
     import python.data.dataset_validation as dv
 
-    monkeypatch.setattr(dv, "require_validated_dataset", lambda *a, **kw: None)
+    fake_gate = SimpleNamespace(
+        role=SimpleNamespace(name="games_wdl"),
+        certified=True,
+        masked_fraction=0.0,
+        num_samples=10,
+        identity_mode="full",
+        warnings=[],
+        receipt={},
+    )
+    monkeypatch.setattr(dv, "require_validated_dataset", lambda *a, **kw: fake_gate)
     errors.clear()
     args_bad_bs = argparse.Namespace(
         dataset="1",
@@ -592,4 +601,328 @@ def test_s06_f29_combinations_paginated_caches_enumeration(monkeypatch):
     engine.get_paginated_combinations(node, page=1, page_size=5)
     engine.get_paginated_combinations(node, page=2, page_size=5)
     assert calls["n"] == 1
+
+
+# ---------------------------------------------------------------------------
+# S09-F04..F08, F18: train_supervised fixes
+# ---------------------------------------------------------------------------
+
+
+def test_s09_f04_gpu_resident_zero_batches_raises(tmp_path, monkeypatch):
+    import torch
+    from python.train import train_supervised as ts
+
+    import python.data.dataset_validation as dv
+
+    monkeypatch.setattr(ts, "GpuResidentDataLoader", lambda *a, **kw: [])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "FakeGPU")
+    fake_gate = SimpleNamespace(
+        role=SimpleNamespace(name="games_wdl"),
+        certified=True,
+        masked_fraction=0.0,
+        num_samples=10,
+        identity_mode="full",
+        warnings=[],
+        receipt={},
+    )
+    monkeypatch.setattr(dv, "require_validated_dataset", lambda *a, **kw: fake_gate)
+
+    tr = tmp_path / "tr"
+    va = tmp_path / "va"
+    tr.mkdir()
+    va.mkdir()
+    with pytest.raises(ValueError, match="train split yields 0 batches"):
+        ts.train_supervised(
+            train_dir=str(tr),
+            val_dir=str(va),
+            batch_size=32,
+            gpu_resident=True,
+            device="cuda",
+        )
+
+
+def test_s09_f05_train_supervised_workers_default_matches_platform(monkeypatch):
+    import sys
+    from python.train import train_supervised as ts
+
+    src = Path(ts.__file__).read_text(encoding="utf-8")
+    assert 'default=0 if sys.platform == "win32" else 2' in src
+
+
+def test_s09_f06_tactics_ratio_without_markers_logs_warning(tmp_path, monkeypatch, caplog):
+    import logging
+    from python.train import train_supervised as ts
+
+    class _FakeDS:
+        def __init__(self, *a, **kw):
+            pass
+        def __len__(self):
+            return 2
+
+    import python.data.dataset_validation as dv
+
+    monkeypatch.setattr(ts, "BinaryChessDataset", _FakeDS)
+    fake_gate = SimpleNamespace(
+        role=SimpleNamespace(name="games_wdl"),
+        certified=True,
+        masked_fraction=0.0,
+        num_samples=10,
+        identity_mode="full",
+        warnings=[],
+        receipt={},
+    )
+    monkeypatch.setattr(dv, "require_validated_dataset", lambda *a, **kw: fake_gate)
+
+    tr = tmp_path / "tr"
+    va = tmp_path / "va"
+    tr.mkdir()
+    va.mkdir()
+    with caplog.at_level(logging.WARNING, logger="python.train.train_supervised"):
+        with pytest.raises(ValueError, match="train split yields 0 batches"):
+            ts.train_supervised(
+                train_dir=str(tr),
+                val_dir=str(va),
+                batch_size=32,
+                gpu_resident=False,
+                tactics_ratio=0.3,
+                device="cpu",
+            )
+    assert any("falling back to plain shuffle" in r.message for r in caplog.records)
+
+
+def test_s09_f07_evaluate_applies_legal_mask_to_policy_metrics():
+    import torch
+    from python.train import train_supervised as ts
+
+    class _StubModel(torch.nn.Module):
+        def forward(self, x):
+            bs = x.shape[0]
+            p = torch.zeros((bs, 4), dtype=torch.float32)
+            p[:, 0] = 100.0  # illegal move has highest raw logit
+            p[:, 1] = 1.0    # legal target move
+            w = torch.zeros((bs, 3), dtype=torch.float32)
+            return p, w
+
+    lm = torch.tensor([[False, True, False, False], [False, True, False, False]])
+    batch = {
+        "planes": torch.zeros((2, 1, 8, 8), dtype=torch.float32),
+        "move": torch.tensor([1, 1], dtype=torch.long),
+        "value_target": torch.zeros((2, 3), dtype=torch.float32),
+        "ply": torch.tensor([5, 5], dtype=torch.long),
+        "legal_mask": lm,
+    }
+    res = ts.evaluate(_StubModel(), [batch], torch.device("cpu"))
+    assert res["top1"] == pytest.approx(100.0)
+    assert res["policy_loss"] < 1e-3
+
+
+def test_s09_f08_train_step_unscaled_total_includes_mlh_term():
+    import torch
+    from python.train import train_supervised as ts
+
+    class _StubAuxModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.tensor(1.0))
+        def forward_with_aux(self, x):
+            bs = x.shape[0]
+            p = torch.zeros((bs, 4), dtype=torch.float32) + self.w * 0.0
+            w = torch.zeros((bs, 3), dtype=torch.float32) + self.w * 0.0
+            mlh = torch.zeros((bs,), dtype=torch.float32) + self.w * 0.0
+            return p, w, mlh
+
+    model = _StubAuxModel()
+    opt = torch.optim.SGD(model.parameters(), lr=0.01)
+    batch = {
+        "planes": torch.zeros((2, 1, 8, 8), dtype=torch.float32),
+        "move": torch.tensor([0, 1], dtype=torch.long),
+        "value_target": torch.zeros((2, 3), dtype=torch.float32),
+        "ply": torch.tensor([5, 5], dtype=torch.long),
+        "plies_left": torch.tensor([20.0, 20.0], dtype=torch.float32),
+    }
+    tot, pol, wdl, *_rest, grad_diag = ts.train_step(
+        model, batch, opt, torch.device("cpu"),
+        use_autocast=False, mlh_weight=0.5, mlh_max_effect=0.0345,
+    )
+    assert grad_diag["mlh_loss"] > 0.0
+    assert tot == pytest.approx(pol + 0.5 * wdl + 0.5 * grad_diag["mlh_loss"], rel=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# S09-F09, F11, F12: train_rl fixes
+# ---------------------------------------------------------------------------
+
+
+def test_s09_f09_f11_f12_rl_trainer_empty_targets_mismatched_mask_and_entropy_horizon():
+    import torch
+    from python.train.train_rl import RLTrainer
+
+    class _TinyNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = torch.nn.Linear(4, 4)
+        def forward(self, x):
+            bs = x.shape[0]
+            return torch.zeros((bs, 4), requires_grad=True) + self.fc.weight.sum() * 0.0, torch.zeros((bs, 3), requires_grad=True)
+
+    trainer = RLTrainer(
+        _TinyNet(), replay_buffer=MagicMock(), device="cpu", total_steps=100, entropy_bonus=0.02, entropy_bonus_end=0.0
+    )
+
+    # S09-F12: entropy bonus tracks scheduler.total_steps when adopted
+    trainer.scheduler.total_steps = 200
+    assert trainer._current_entropy_bonus(100) == pytest.approx(0.01, abs=1e-6)
+
+    # S09-F09: empty targets skip sets skipped_batch + skip_reason and NOT skipped_nonfinite
+    empty_batch = {
+        "planes": torch.zeros((2, 4)),
+        "visits": torch.zeros((2, 4)),
+        "outcomes": torch.tensor([255, 255], dtype=torch.long),
+        "is_full_search": torch.tensor([False, False]),
+    }
+    m_empty = trainer.train_step(empty_batch)
+    assert m_empty["skipped_batch"] is True
+    assert m_empty["skip_reason"] == "empty targets"
+    assert m_empty["skipped_empty_targets"] is True
+    assert "skipped_nonfinite" not in m_empty
+
+    # S09-F11: mismatched legal_mask dim 0 falls back cleanly without RuntimeError
+    mismatched_batch = {
+        "planes": torch.zeros((2, 4)),
+        "visits": torch.tensor([[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]]),
+        "outcomes": torch.tensor([1, 1], dtype=torch.long),
+        "is_full_search": torch.tensor([True, False]),
+        "legal_mask": torch.ones((5, 4), dtype=torch.bool),  # wrong batch dim 5 != 2
+    }
+    m_ok = trainer.train_step(mismatched_batch)
+    assert not m_ok.get("skipped_batch", False)
+
+
+# ---------------------------------------------------------------------------
+# S10-F05, F06, F12, F13: learn_from_mistakes fixes
+# ---------------------------------------------------------------------------
+
+
+def test_s10_f05_quarantine_cache_and_load_puzzle_items_offset(tmp_path, monkeypatch):
+    from python.train import learn_from_mistakes as lfm
+
+    lfm._QUARANTINE_CACHE.clear()
+    bm_csv = tmp_path / "bench.csv"
+    bm_csv.write_text("PuzzleId,FEN\nb1,fen\n", encoding="utf-8")
+
+    ids1 = lfm.load_benchmark_quarantine_ids(bm_csv)
+    assert "b1" in ids1
+    # Second call hits cache even if we spy on csv.reader
+    orig_reader = lfm.csv.reader
+    calls = {"n": 0}
+
+    def counted_reader(*a, **kw):
+        calls["n"] += 1
+        return orig_reader(*a, **kw)
+
+    monkeypatch.setattr(lfm.csv, "reader", counted_reader)
+    ids2 = lfm.load_benchmark_quarantine_ids(bm_csv)
+    assert ids2 == ids1
+    assert calls["n"] == 0
+
+    # offset skips first N valid puzzles
+    puz_csv = tmp_path / "puzzles.csv"
+    fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+    with open(puz_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["PuzzleId", "FEN", "Moves", "Rating"])
+        w.writerow(["p1", fen, "e2e4 e7e5", "1200"])
+        w.writerow(["p2", fen, "d2d4 d7d5", "1300"])
+        w.writerow(["p3", fen, "c2c4 c7c5", "1400"])
+
+    tail = lfm.load_puzzle_items(puz_csv, offset=1, limit=1, quarantine_benchmark=False)
+    assert [p.puzzle_id for p in tail] == ["p2"]
+
+
+def test_s10_f06_train_on_mistakes_reuses_precomputed_legal_mask(monkeypatch):
+    import numpy as np
+    import torch
+    import zeropawn_cpp
+    from python.constants import NUM_ACTIONS, NUM_PLANES
+    from python.train.learn_from_mistakes import MistakeLearner, PuzzleItem
+
+    class _StubNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.tensor(1.0))
+        def forward(self, x, legal_mask=None):
+            bs = x.shape[0]
+            return torch.zeros((bs, NUM_ACTIONS)) + self.w * 0.0, torch.zeros((bs, 3))
+
+    learner = MistakeLearner(_StubNet(), device="cpu")
+    # Spy on ChessGame: if 4-tuple has precomputed mask, ChessGame is NOT constructed!
+    monkeypatch.setattr(
+        zeropawn_cpp, "ChessGame", MagicMock(side_effect=AssertionError("should not construct ChessGame"))
+    )
+    mask = torch.zeros(NUM_ACTIONS, dtype=torch.bool)
+    mask[0] = True
+    item = PuzzleItem("p1", "fen", "e2e4", "e7e5", 1500)
+    sample = (np.zeros((NUM_PLANES, 8, 8), dtype=np.float32), 0, item, mask)
+    res = learner.train_on_mistakes([sample], epochs=1, replay_ratio=0.0, anchor_ratio=0.0)
+    assert "total_loss" in res
+
+
+def test_s10_f12_and_f13_ensure_puzzle_dataset_upper_exclusive_and_network_fallback(tmp_path, monkeypatch):
+    import urllib.error
+    import zstandard
+    from python.train import learn_from_mistakes as lfm
+
+    puz_csv = tmp_path / "tier.csv"
+    header = ["PuzzleId", "FEN", "Moves", "Rating", "RD", "Pop", "Plays"]
+    buf = io.StringIO()
+    cw = csv.writer(buf)
+    cw.writerow(header)
+    cw.writerow(["p_low", "fen", "e2e4 e7e5", "1100", "50", "90", "500"])
+    cw.writerow(["p_boundary", "fen", "e2e4 e7e5", "1200", "50", "90", "500"])
+    compressed = zstandard.ZstdCompressor().compress(buf.getvalue().encode("utf-8"))
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(lfm, "load_benchmark_quarantine_ids", lambda *a: set())
+    monkeypatch.setattr(lfm.urllib.request, "urlopen", lambda *a, **kw: _FakeResp(compressed))
+
+    # upper_exclusive=True excludes rating==1200
+    lfm.ensure_puzzle_dataset(puz_csv, target_count=10, min_rating=1000, max_rating=1200, upper_exclusive=True)
+    with open(puz_csv, "r", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert [r[0] for r in rows[1:]] == ["p_low"]
+
+    # S10-F13: network failure with existing cache returns path without crashing
+    monkeypatch.setattr(
+        lfm.urllib.request, "urlopen", MagicMock(side_effect=urllib.error.URLError("offline"))
+    )
+    out = lfm.ensure_puzzle_dataset(puz_csv, target_count=100, min_rating=1000, max_rating=1200)
+    assert out == puz_csv
+
+
+# ---------------------------------------------------------------------------
+# S10-F15 & S10-F16: train_connect4 batched MCTS and central bootstrap
+# ---------------------------------------------------------------------------
+
+
+def test_s10_f15_and_f16_connect4_uses_search_batched_and_central_bootstrap():
+    from python.model.connect4_net import Connect4Net
+    from python.train import train_connect4 as tc4
+
+    src = Path(tc4.__file__).read_text(encoding="utf-8")
+    assert "WinGet" not in src
+    assert "import python" in src
+
+    model = Connect4Net(num_blocks=1, num_filters=16)
+    traj, winner = tc4.play_selfplay_game(model, mcts_sims=8, temp=1.0, device="cpu", seed=42)
+    assert len(traj) > 0
+    assert winner in (0, 1, 2)
+
+
 
