@@ -68,7 +68,7 @@ REQUIRED_ARRAYS: tuple[str, ...] = (
     "stm.bin",
 )
 
-# Optional arrays validated for exact size when present (includes schema-2 sidecars).
+# Optional arrays validated for exact size when present (includes optional sidecars such as masks.bin).
 OPTIONAL_ARRAYS: tuple[str, ...] = (
     "value_targets.bin",
     "policy_targets.bin",
@@ -182,7 +182,6 @@ def role_by_name(name: str) -> Optional[DatasetRole]:
 
 def classify_role(
     metadata: Dict[str, Any],
-    data_dir: Optional[Path] = None,
     default: Optional[DatasetRole] = None,
 ) -> Optional[DatasetRole]:
     """Resolve a split's role from declared metadata.

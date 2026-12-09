@@ -933,9 +933,6 @@ def verify_receipt(
         dataset_dir.parent if dataset_dir.name in ("train", "val", "test") else dataset_dir
     )
 
-    recorded_dir = receipt.get("dataset_dir")
-    recorded_path = Path(recorded_dir) if recorded_dir else None
-
     # Determine if this is an empty split (0 samples), where empty files lists are expected.
     is_empty_split = False
     meta_path = dataset_dir / "metadata.json"
@@ -961,7 +958,6 @@ def verify_receipt(
         elif first_rel.startswith(f"{dataset_dir.name}/"):
             strip_prefix = f"{dataset_dir.name}/"
 
-    _ = recorded_path  # kept for diagnostics only; never used to resolve files
     if not files and not is_empty_split:
         reasons.append("receipt records no file identities")
     for rel, ident in sorted(files.items()):

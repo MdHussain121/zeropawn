@@ -19,7 +19,7 @@ from torch.utils.data import Dataset
 
 from python.constants import NUM_ACTIONS, PLANES_SHAPE
 from python.data.build_dataset import OUTCOME_UNAVAILABLE
-from python.data.dataset_contract import MASK_PACKED_BYTES, ROLE_SYZYGY, classify_role
+from python.data.dataset_contract import MASK_PACKED_BYTES, ROLE_SYZYGY, SCHEMA_VERSION, classify_role
 
 logger = logging.getLogger(__name__)
 
@@ -147,8 +147,6 @@ def _validate_meta(metadata: Dict[str, Any]) -> tuple[int, tuple[int, ...]]:
         raise ValueError(f"num_samples {num_samples} out of range [0, 1e9]")
     # A stale schema version means the array layout may differ from what this
     # loader assumes; every consumer must fail closed (ZC-032).
-    from python.data.dataset_contract import SCHEMA_VERSION
-
     recorded_schema = metadata.get("schema_version")
     # Legacy metadata without the key is accepted (its arrays are validated
     # structurally below); a RECORDED version that disagrees is stale layout
@@ -440,19 +438,20 @@ class BinaryChessDataset(Dataset):
             self.dtz_targets = None
 
         # Optional packed legal-action masks: (N, 584) uint8, bit-packed over
-        # 4672 actions (schema_version 2 datasets). A size mismatch is a hard
+        # 4672 actions (datasets carrying masks.bin). A size mismatch is a hard
         # error — silently ignoring a corrupt mask stream would corrupt the
         # masked loss in subtle ways.
         self.masks = None
         masks_path = self.data_dir / "masks.bin"
-        packed_bytes = (NUM_ACTIONS + 7) // 8
         if masks_path.exists() and self.num_samples > 0:
-            _check_st_size(masks_path, self.num_samples * packed_bytes, sample_stride=packed_bytes)
+            _check_st_size(
+                masks_path, self.num_samples * MASK_PACKED_BYTES, sample_stride=MASK_PACKED_BYTES
+            )
             self.masks = np.memmap(
                 masks_path,
                 dtype=np.uint8,
                 mode="r",
-                shape=(self.num_samples, packed_bytes),
+                shape=(self.num_samples, MASK_PACKED_BYTES),
             )
 
     def __len__(self) -> int:
@@ -863,7 +862,7 @@ class GpuResidentDataLoader:
             plies_m = np.zeros((0,), dtype=np.int16)
             plies_left_m = None
 
-        # Packed legal-action masks (schema-2 datasets). The GPU path MUST
+        # Packed legal-action masks (datasets carrying masks.bin). The GPU path MUST
         # consume the same mask stream as BinaryChessDataset (audit SLQ-05):
         # without it the legal-masked policy loss can never activate on the
         # production CUDA default path.
@@ -1211,7 +1210,6 @@ class GpuResidentDataLoader:
                 self.num_samples = master_n + tactics_n
 
         self.epoch_num_samples = self.num_samples
-        self.sample_weights: Optional[torch.Tensor] = None
         # Build source-aware sampling weights if tactics_ratio is requested
         if tactics_ratio is not None:
             if not self.shuffle:
@@ -1614,7 +1612,7 @@ class GpuResidentDataLoader:
             f"[GpuResidentDataLoader] Loaded {self.num_samples:,} samples: "
             f"{self.gpu_capacity:,} in GPU VRAM ({gpu_mb:.1f} MB), "
             f"{self.spillover_count:,} in RAM ({ram_mb:.1f} MB). "
-            f"legal masks: {'yes' if self.has_masks else 'NO (schema-1 dataset)'}"
+            f"legal masks: {'yes' if self.has_masks else 'NO (without masks.bin)'}"
         )
 
     def __len__(self) -> int:
