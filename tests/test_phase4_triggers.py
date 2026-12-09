@@ -212,7 +212,7 @@ def test_draw_rate_safety_trigger_remains_active(tmp_path):
 
     assert orchestrator.metrics_tracker.compute_metrics()["draw_rate"] == 0.75
 
-    with pytest.raises(SafetyTriggerException, match="Self-play draw rate exceeded 70%"):
+    with pytest.raises(SafetyTriggerException, match="Self-play recent draw rate exceeded 70%"):
         orchestrator.check_safety_triggers({"policy_entropy": 1.0})
 
 

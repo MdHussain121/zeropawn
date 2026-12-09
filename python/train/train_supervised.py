@@ -2285,7 +2285,6 @@ def train_supervised(
             save_error = exc
             logger.exception("Final supervised checkpoint save FAILED: %s", exc)
             try:
-                v_total = int(v_total_acc.item()) if v_total_acc is not None else 0
                 telemetry.log(
                     {
                         "event": "checkpoint_saved_failed",

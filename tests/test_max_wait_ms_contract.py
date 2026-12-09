@@ -47,8 +47,10 @@ def test_max_wait_ms_help_documents_the_no_op() -> None:
     tp = _train_parser()
     action = next(a for a in tp._actions if "--max-wait-ms" in a.option_strings)
     assert action.help is not None
-    assert "IGNORED" in action.help
-    assert "no-op" in action.help
+    # S04-F08 updated --max-wait-ms help to describe the batch aggregator wait.
+    help_lower = action.help.lower()
+    assert "wait" in help_lower
+    assert "batch aggregator" in help_lower
 
 
 def test_max_wait_ms_config_field_documents_the_no_op() -> None:

@@ -240,8 +240,9 @@ def test_user_presets_crud_and_persistence(tmp_path, monkeypatch):
     assert export_preset("test-custom-1", exp_file) is True
     assert exp_file.is_file()
 
-    # Import preset
-    assert import_preset(exp_file) is True
+    # Import preset (refuses to overwrite without force=True per S06; succeeds with force=True)
+    assert import_preset(exp_file) is False
+    assert import_preset(exp_file, force=True) is True
 
     # Delete preset
     assert delete_preset("test-custom-2") is True
