@@ -39,13 +39,15 @@ class TablebaseAdjudicator:
 
     @staticmethod
     def _resolve_tablebase_path(tablebase_path: Optional[Union[str, Path]]) -> Optional[str]:
-        """Resolve tablebase path to a canonical absolute string using Path.resolve() (ZC-189, TB-03)."""
+        """Resolve tablebase path to a canonical absolute string (CWD first, then REPO_ROOT)."""
         if not tablebase_path:
             return None
         p = Path(tablebase_path)
-        if not p.is_absolute() and not p.is_dir():
+        if not p.is_absolute():
+            if p.exists():
+                return str(p.resolve())
             candidate = Path(__file__).resolve().parent.parent.parent / p
-            if candidate.is_dir():
+            if candidate.exists():
                 return str(candidate.resolve())
         return str(p.resolve())
 
@@ -55,11 +57,11 @@ class TablebaseAdjudicator:
         self.max_pieces = max_pieces
         self.tablebase: Optional[chess.syzygy.Tablebase] = None
         self._probe_lock: threading.Lock = threading.Lock()
-        # Audit S4-04: telemetry counters are updated from up to 24 game
-        # threads; CPython ``+=`` on an attribute is a non-atomic
-        # read-modify-write, so cumulative counters need their own lock. This
-        # is deliberately NOT the probe lock: the fast filter must stay
-        # lock-free, only the counter updates serialize (µs-class hold).
+        # Audit S4-04: fast-filter counters (filter_checks, filter_passed,
+        # total_filter_time_sec) and invalid_positions serialize via
+        # _telemetry_lock so the fast filter never contends with _probe_lock;
+        # probe-path counters are updated under _probe_lock, and get_stats()
+        # reads approximate cumulative values without locking.
         self._telemetry_lock: threading.Lock = threading.Lock()
 
         # Telemetry counters
@@ -123,7 +125,7 @@ class TablebaseAdjudicator:
         tablebase_path: Optional[Union[str, Path]] = None,
         max_pieces: int = 5,
     ) -> "TablebaseAdjudicator":
-        """Get or initialize process-wide singleton."""
+        """Get or initialize process-wide singleton (path is fixed per process unless replaced)."""
         resolved_path = cls._resolve_tablebase_path(tablebase_path)
         with cls._init_lock:
             if cls._instance is None:
@@ -132,6 +134,14 @@ class TablebaseAdjudicator:
                 # Update tablebase path if changed: safely close old handles to prevent leaks (SY-05)
                 cls._instance.close()
                 cls._instance = cls(tablebase_path=resolved_path, max_pieces=max_pieces)
+            elif cls._instance.tablebase is None and (
+                resolved_path is not None or cls._instance.tablebase_path is not None
+            ):
+                # Reopen if the singleton was explicitly closed (S08-F19)
+                cls._instance = cls(
+                    tablebase_path=resolved_path or cls._instance.tablebase_path,
+                    max_pieces=max_pieces,
+                )
             return cls._instance
 
     @classmethod

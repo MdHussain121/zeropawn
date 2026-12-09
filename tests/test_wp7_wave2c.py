@@ -226,3 +226,145 @@ def test_s07_f20_add_positions_stages_gpu_tensors_outside_lock(tmp_path: Path) -
         assert seen_types == [torch.Tensor]
     finally:
         buf.close()
+
+
+# ============================================================================
+# S08 regression tests
+# ============================================================================
+
+
+def test_s08_f05_selfplay_game_reuse_tree_opt_out() -> None:
+    from python.selfplay.worker import SelfPlayGame, WorkerBatchAggregator
+
+    agg = WorkerBatchAggregator(client=MagicMock(), deterministic=True)
+    game = SelfPlayGame(game_id=1, aggregator=agg, use_book=False, reuse_tree=False)
+    try:
+        assert game.reuse_tree is False
+        assert game.mcts_config.reuse_tree is False
+    finally:
+        game.close()
+
+
+def test_s08_f09_worker_slot_allocator_validates_inputs() -> None:
+    from python.selfplay.ipc import WorkerSlotAllocator
+
+    with pytest.raises(ValueError, match="num_workers"):
+        WorkerSlotAllocator(num_workers=0, capacity=4096)
+    with pytest.raises(ValueError, match="capacity"):
+        WorkerSlotAllocator(num_workers=2, capacity=0)
+
+    alloc = WorkerSlotAllocator(num_workers=3, capacity=10)
+    assert alloc.get_worker_slots(0) == range(0, 3)
+    assert alloc.get_worker_slots(2) == range(6, 9)
+
+
+def test_s08_f11_metrics_csv_upgrade_preserves_quoted_commas(tmp_path: Path) -> None:
+    from python.selfplay.metrics import MetricsTracker
+
+    csv_path = tmp_path / "metrics.csv"
+    # Legacy CSV without tactical_mix_ratio and with a quoted comma in a field
+    csv_path.write_text(
+        'step,human_mix_ratio,notes\n'
+        '1,0.5,"ckpt,v1"\n'
+        '2,0.25\n',
+        encoding="utf-8",
+    )
+    tracker = MetricsTracker(log_dir=tmp_path / "tb", csv_path=csv_path)
+    tracker.close()
+
+    import csv as _csv
+
+    with open(csv_path, "r", newline="", encoding="utf-8") as f:
+        rows = list(_csv.reader(f))
+    header = rows[0]
+    t_idx = header.index("tactical_mix_ratio")
+    n_idx = header.index("notes")
+    assert rows[1][t_idx] == "0.0"
+    assert rows[1][n_idx] == "ckpt,v1"
+    assert rows[2][t_idx] == "0.0"
+
+
+def test_s08_f12_current_fill_rate_uses_window_counters() -> None:
+    from python.selfplay.inference_server import InferenceServer
+
+    srv = InferenceServer(max_batch_size=16, device="cpu")
+    with srv._window_lock:
+        srv.total_batches = 10
+        srv.total_batch_size_sum = 160
+        srv._window_batches = 1
+        srv._window_evaluations = 4
+    assert srv.current_fill_rate == pytest.approx(4 / 16)
+    srv.get_window_stats()
+    assert srv.current_fill_rate == 0.0
+
+
+def test_s08_f18_f19_tablebase_resolve_and_reopen(tmp_path: Path) -> None:
+    from python.selfplay.tb_adjudicate import TablebaseAdjudicator
+
+    TablebaseAdjudicator.reset_instance()
+    try:
+        tb_dir = tmp_path / "syzygy"
+        tb_dir.mkdir()
+        adj = TablebaseAdjudicator.get_instance(tablebase_path=tb_dir)
+        assert adj.tablebase is not None
+        adj.close()
+        assert adj.tablebase is None
+
+        adj2 = TablebaseAdjudicator.get_instance(tablebase_path=tb_dir)
+        assert adj2.tablebase is not None
+    finally:
+        TablebaseAdjudicator.reset_instance()
+
+
+def test_s08_f20_accepts_return_moves_left_shared_and_cached() -> None:
+    from python.selfplay.ipc import accepts_return_moves_left
+
+    calls = 0
+
+    def fn_with_mlh(x, return_moves_left=False):
+        nonlocal calls
+        calls += 1
+        return x
+
+    def fn_without_mlh(x):
+        return x
+
+    assert accepts_return_moves_left(fn_with_mlh) is True
+    assert accepts_return_moves_left(fn_with_mlh) is True
+    assert accepts_return_moves_left(fn_without_mlh) is False
+
+
+def test_s08_f22_worker_runner_loop_backs_off_on_inference_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from python.selfplay.worker import InferenceError, SelfPlayWorker
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("python.selfplay.worker.time.sleep", lambda s: sleeps.append(s))
+
+    client = MagicMock()
+    worker = SelfPlayWorker(worker_id=0, client=client, num_concurrent_games=1, use_book=False)
+    worker.running = True
+
+    attempts = 0
+
+    class _FailGame:
+        def __init__(self, **_kw):
+            pass
+
+        def play_game(self):
+            nonlocal attempts
+            attempts += 1
+            if attempts >= 3:
+                worker.running = False
+            raise InferenceError("dead")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("python.selfplay.worker.SelfPlayGame", _FailGame)
+    worker._game_runner_loop()
+
+    assert len(sleeps) >= 2
+    assert sleeps[1] > sleeps[0]

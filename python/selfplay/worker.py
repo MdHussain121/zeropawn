@@ -5,7 +5,7 @@ Contract Specifications:
 - Playout cap randomization (full-search e.g. 800 with p=0.25 vs fast-search e.g. 150 with p=0.75).
 - Temperature: sample by visit count for the first 15-30 plies, then greedy (argmax).
 - Root Dirichlet noise (alpha=0.3, weight=0.25 for chess; alpha=0.8 for connect4).
-- Resignation: root value < -0.9 for consecutive moves; disabled in 10% of games to measure false-resigns.
+- Resignation: root value < -0.95 (RESIGN_THRESHOLD) for consecutive moves; disabled in 10% of games to measure false-resigns.
 - Correct draw rules (50-move rule, 3-fold repetition, stalemate, insufficient material).
 - Saved position schema:
   planes (32,8,8), visits (4672,), WDL outcome from THAT position's side to move,
@@ -180,7 +180,7 @@ class GameSummary:
     duration_sec: float
     total_simulations: int
     model_version: int
-    moves: List[str] = None
+    moves: Optional[List[str]] = None
     termination_reason: str = "unknown"
     adjudicated: bool = False
     cut_ply: Optional[int] = None
@@ -225,7 +225,7 @@ class WorkerBatchAggregator:
             self.max_wait_sec = max_wait_ms / 1000.0
             self.pipelined = pipelined
         self.lock = threading.Lock()
-        self.pending: List[Tuple[np.ndarray, List[Any], threading.Event]] = []
+        self.pending: List[Tuple[np.ndarray, List[Any], threading.Event, float]] = []
         self.cond = threading.Condition(self.lock)
         self.first_arrival_time: Optional[float] = None
         self.running = True
@@ -254,7 +254,9 @@ class WorkerBatchAggregator:
             self._gpu_thread: Optional[threading.Thread] = None
             self._delivery_thread: Optional[threading.Thread] = None
 
-    def evaluate_game_state(self, game: Any) -> Tuple[List[float], float]:
+    def evaluate_game_state(
+        self, game: Any
+    ) -> Union[Tuple[np.ndarray, float], Tuple[np.ndarray, float, Optional[float]]]:
         """Evaluator callback conforming to zeropawn::Evaluator."""
         t0 = time.perf_counter()
         # 1. Encode state
@@ -539,17 +541,25 @@ class WorkerBatchAggregator:
 
     @staticmethod
     def _supports_moves_left(callable_obj: Any) -> bool:
-        """Whether an evaluator/client callable accepts ``return_moves_left``.
+        """Whether an evaluator/client callable accepts ``return_moves_left``."""
+        from python.selfplay.ipc import accepts_return_moves_left
 
-        Third-party clients (and test doubles) predate the channel; asking them
-        for it must not break them.
-        """
-        try:
-            import inspect
+        return accepts_return_moves_left(callable_obj)
 
-            return "return_moves_left" in inspect.signature(callable_obj).parameters
-        except (TypeError, ValueError):
-            return False
+    @staticmethod
+    def _deliver_batch_results(
+        batch: List[Any],
+        p_probs: np.ndarray,
+        scalar_vals: np.ndarray,
+        mlh_vals: Optional[np.ndarray],
+    ) -> None:
+        """Write evaluated policy/value/moves-left outputs into each waiter's result box."""
+        for i, item in enumerate(batch):
+            policy = np.ascontiguousarray(p_probs[i], dtype=np.float32)
+            item[1][0] = policy
+            item[1][1] = float(scalar_vals[i])
+            item[1][3] = None if mlh_vals is None else float(mlh_vals[i])
+            item[2].set()
 
     def _flush_batch(self, batch: List[Any]) -> None:
         """Evaluate one snapshot batch and deliver results to its waiters."""
@@ -567,12 +577,7 @@ class WorkerBatchAggregator:
             return
         self.last_model_version = version
 
-        for i, item in enumerate(batch):
-            policy = np.ascontiguousarray(p_probs[i], dtype=np.float32)
-            item[1][0] = policy
-            item[1][1] = float(scalar_vals[i])
-            item[1][3] = None if mlh_vals is None else float(mlh_vals[i])
-            item[2].set()
+        self._deliver_batch_results(batch, p_probs, scalar_vals, mlh_vals)
         t_flush_unpack = time.perf_counter() - t_unpack0
         with self._window_lock:
             self.total_gil_dispatch_sec += t_flush_pack + t_flush_unpack
@@ -617,12 +622,7 @@ class WorkerBatchAggregator:
             batch, p_probs, scalar_vals, mlh_vals, t_pack = item_pkg
             t_unpack0 = time.perf_counter()
             try:
-                for i, item in enumerate(batch):
-                    policy = np.ascontiguousarray(p_probs[i], dtype=np.float32)
-                    item[1][0] = policy
-                    item[1][1] = float(scalar_vals[i])
-                    item[1][3] = None if mlh_vals is None else float(mlh_vals[i])
-                    item[2].set()
+                self._deliver_batch_results(batch, p_probs, scalar_vals, mlh_vals)
             except Exception as exc:
                 logger.exception("Unboxing failed in delivery worker loop; failing waiters")
                 self._fail_batch(batch, exc)
@@ -654,7 +654,8 @@ class WorkerBatchAggregator:
             needs_flush = False
             with self.lock:
                 while self.running and not self.pending:
-                    self.cond.wait(timeout=self.max_wait_sec)
+                    # Clamp wait to >= 0.5 ms so max_wait_ms=0 never busy-spins at 100% CPU.
+                    self.cond.wait(timeout=max(self.max_wait_sec, 0.0005))
 
                 if not self.running:
                     break
@@ -939,10 +940,12 @@ class SelfPlayGame:
         book_policy: str = "weighted_blend",
         book_max_ply: int = 30,
         mlh_weight: float = 0.0,
+        reuse_tree: bool = True,
     ) -> None:
         self.game_id = game_id
         self.aggregator = aggregator
         self.game_type = game_type
+        self.reuse_tree = bool(reuse_tree)
         from python.eval.match_runner import check_search_mode
 
         self.search_mode = check_search_mode(search_mode)
@@ -1053,11 +1056,11 @@ class SelfPlayGame:
         # game), but eviction is least-recently-used instead of forgetting
         # everything, so priors survive within a game.
         self.mcts_config.nn_cache_cap = 2048
-        # Adoption ADP-15: tree reuse is ON for self-play. Callers may set
-        # ``reuse_tree = False`` on the instance for parity baselines.
+        # Adoption ADP-15: tree reuse is ON for self-play; pass reuse_tree=False
+        # to opt out cleanly on both C++ MCTS instances and _advance_trees.
         # The legacy ``search_batched`` entry point builds a fresh root per call
         # and refuses reuse_tree=true outright, so batched mode keeps it off.
-        _reuse_tree = bool(getattr(self, "reuse_tree", True)) and self.search_mode != "batched"
+        _reuse_tree = self.reuse_tree and self.search_mode != "batched"
         self.mcts_config.reuse_tree = _reuse_tree
         self.mcts = zeropawn_cpp.MCTS(self.mcts_config)
         self._mcts_with_noise = self.mcts
@@ -1706,6 +1709,7 @@ class SelfPlayWorker:
     def _game_runner_loop(self) -> None:
         """Loop run by each concurrent game thread."""
         thread_id = threading.get_ident()
+        consecutive_inference_failures = 0
         while self.running:
             with self.counter_lock:
                 if not self.running:
@@ -1754,6 +1758,7 @@ class SelfPlayWorker:
 
             try:
                 positions, summary = game.play_game()
+                consecutive_inference_failures = 0
             except (TimeoutError, InferenceError) as e:
                 # Fail closed (audit M-3): the game's samples are contaminated
                 # by a failed or never-completed inference, so discard it and
@@ -1767,14 +1772,18 @@ class SelfPlayWorker:
                     with self.counter_lock:
                         self.aborted_games += 1
                     break
+                consecutive_inference_failures += 1
                 with self.counter_lock:
                     self.invalid_games += 1
                 logger.warning(
-                    "Game %d marked invalid after %s: %s",
+                    "Game %d marked invalid after %s: %s (consecutive=%d)",
                     game_id,
                     type(e).__name__,
                     e,
+                    consecutive_inference_failures,
                 )
+                backoff_sec = min(1.0, 0.01 * (2 ** min(consecutive_inference_failures - 1, 7)))
+                time.sleep(backoff_sec)
                 continue
             except Exception:
                 # Unexpected errors must not silently emit partial samples either.

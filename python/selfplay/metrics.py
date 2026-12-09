@@ -1,7 +1,7 @@
 """Telemetry and Metrics Dashboard for ZeroPawn Self-Play.
 
 Contract Specifications:
-Tracks and logs all 12 key metrics to TensorBoard and CSV:
+Tracks and logs all 14 key metrics to TensorBoard and CSV:
 1. simulations_per_sec
 2. games_per_hour
 3. gpu_utilization (%)
@@ -11,10 +11,11 @@ Tracks and logs all 12 key metrics to TensorBoard and CSV:
 7. false_resign_rate (0.0 to 1.0)
 8. average_game_length (plies)
 9. policy_entropy (nats)
-10. buffer_size (positions)
-11. human_mix_ratio (0.0 to 1.0)
-12. tactical_mix_ratio (0.0 to 1.0)
-13. model_version (integer)
+10. target_entropy (nats)
+11. buffer_size (positions)
+12. human_mix_ratio (0.0 to 1.0)
+13. tactical_mix_ratio (0.0 to 1.0)
+14. model_version (integer)
 """
 
 from __future__ import annotations
@@ -244,16 +245,16 @@ class MetricsTracker:
                 logger.warning("Failed to init CSV %s: %s", self.csv_path, e)
             return
         try:
-            # Universal-newline read: CRLF files must not leak a stray
-            # carriage return into the final column name.
-            with open(self.csv_path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-            existing = lines[0].strip().split(",") if lines else []
+            # Parse with csv.reader so quoted fields (e.g. paths with commas)
+            # are preserved cleanly without splitting on inner commas.
+            with open(self.csv_path, "r", newline="", encoding="utf-8") as f:
+                rows = [r for r in csv.reader(f) if r]
+            existing = list(rows[0]) if rows else []
             self._has_target_entropy = ("target_entropy" in existing) if existing else False
             if not existing:
                 self._csv_columns = list(default)
                 with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
-                    csv.writer(f).writerow(self._csv_columns)
+                    csv.writer(f, lineterminator=CSV_LINE_END).writerow(self._csv_columns)
                 return
             # Historical retrofit: the oldest format predates target_entropy and
             # tactical_mix_ratio; row data only existed after the header was
@@ -261,25 +262,28 @@ class MetricsTracker:
             if "tactical_mix_ratio" not in existing and "human_mix_ratio" in existing:
                 idx = existing.index("human_mix_ratio") + 1
                 existing.insert(idx, "tactical_mix_ratio")
-                upgraded = [",".join(existing) + CSV_LINE_END]
-                for line in lines[1:]:
-                    parts = line.strip().split(",")
-                    if len(parts) == len(existing) - 1:
-                        parts.insert(idx, "0.0")
-                    upgraded.append(",".join(parts) + CSV_LINE_END)
-                lines = upgraded
+                upgraded = [existing]
+                for row in rows[1:]:
+                    parts = list(row)
+                    if len(parts) < len(existing):
+                        if len(parts) >= idx:
+                            parts.insert(idx, "0.0")
+                        else:
+                            parts.extend([""] * (idx - len(parts)) + ["0.0"])
+                    upgraded.append(parts)
+                rows = upgraded
             # Append any new default columns, padding older rows with blanks.
-            header = lines[0].strip().split(",") if lines else []
+            header = list(rows[0]) if rows else []
             missing = [c for c in default if c not in header]
             if missing:
                 header = header + missing
-                padded = [",".join(header) + CSV_LINE_END]
-                for line in lines[1:]:
-                    parts = line.strip().split(",")
+                padded = [header]
+                for row in rows[1:]:
+                    parts = list(row)
                     if len(parts) < len(header):
                         parts = parts + [""] * (len(header) - len(parts))
-                    padded.append(",".join(parts) + CSV_LINE_END)
-                lines = padded
+                    padded.append(parts)
+                rows = padded
                 logger.info(
                     "[TELEMETRY] Upgraded %s header with %d provenance column(s)",
                     self.csv_path,
@@ -287,7 +291,7 @@ class MetricsTracker:
                 )
             self._csv_columns = header
             with open(self.csv_path, "w", encoding="utf-8", newline="") as f:
-                f.writelines(lines)
+                csv.writer(f, lineterminator=CSV_LINE_END).writerows(rows)
         except Exception as e:
             logger.warning("Failed to check/upgrade CSV header in %s: %s", self.csv_path, e)
             self._csv_columns = list(default)
@@ -416,7 +420,7 @@ class MetricsTracker:
         buffer_size: Optional[int] = None,
         model_version: Optional[int] = None,
     ) -> Dict[str, float]:
-        """Compute the full set of 12 required metrics."""
+        """Compute the full set of 14 required metrics."""
         # Query GPU telemetry outside self._lock so a slow/failing nvidia-smi
         # subprocess never stalls game threads calling record_game().
         gpu_util, vram_used, _ = query_gpu_metrics()

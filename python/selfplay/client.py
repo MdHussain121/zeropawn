@@ -19,22 +19,12 @@ import time
 from typing import Any, Optional, Tuple
 import numpy as np
 
-from python.selfplay.ipc import SharedMemoryPool
+from python.selfplay.ipc import SharedMemoryPool, accepts_return_moves_left
 
 logger = logging.getLogger(__name__)
 
 
-def _accepts_moves_left(predict_batch: Any) -> bool:
-    """Whether a ``predict_batch`` peer accepts the ``return_moves_left`` kwarg.
-
-    In-process peers (test doubles, third-party wrappers) predate the ADP-12
-    moves-left channel; passing the kwarg blindly raises TypeError before the
-    result can be unpacked. Same contract as the SHM serving loop.
-    """
-    try:
-        return "return_moves_left" in inspect.signature(predict_batch).parameters
-    except (TypeError, ValueError):
-        return False
+_accepts_moves_left = accepts_return_moves_left
 
 
 class ShmInferenceClient:
@@ -190,7 +180,11 @@ class DirectInferenceClient:
         timeout: Optional[float] = None,
         return_moves_left: bool = False,
     ) -> Tuple[np.ndarray, ...]:
-        """Directly call server predict_batch."""
+        """Directly call server predict_batch.
+
+        Note: ``timeout`` is accepted for ``ShmInferenceClient`` signature
+        parity and is ignored (this is a synchronous in-process call).
+        """
         predict_batch = self.server.predict_batch
         if return_moves_left and _accepts_moves_left(predict_batch):
             result = predict_batch(states, return_moves_left=True)

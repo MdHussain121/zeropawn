@@ -15,6 +15,7 @@ path is ever revived it must first be covered by concurrency tests.
 from __future__ import annotations
 
 import atexit
+import functools
 import logging
 from multiprocessing import shared_memory
 import threading
@@ -232,9 +233,18 @@ class SharedMemoryPool:
 
 
 class WorkerSlotAllocator:
-    """Partitions the SharedMemoryPool slots among worker processes."""
+    """Partitions the SharedMemoryPool slots among worker processes.
+
+    Note: ``slots_per_worker = capacity // num_workers``; when ``capacity`` is
+    not divisible by ``num_workers``, the trailing ``capacity % num_workers``
+    slots remain unallocated.
+    """
 
     def __init__(self, num_workers: int, capacity: int = 4096) -> None:
+        if num_workers <= 0:
+            raise ValueError(f"num_workers must be > 0, got {num_workers}")
+        if capacity <= 0:
+            raise ValueError(f"capacity must be > 0, got {capacity}")
         self.num_workers = num_workers
         self.capacity = capacity
         self.slots_per_worker = capacity // num_workers
@@ -245,3 +255,27 @@ class WorkerSlotAllocator:
         start = worker_id * self.slots_per_worker
         end = start + self.slots_per_worker
         return range(start, end)
+
+
+@functools.lru_cache(maxsize=128)
+def _func_accepts_return_moves_left(fn: Any) -> bool:
+    import inspect
+
+    try:
+        return "return_moves_left" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def accepts_return_moves_left(callable_obj: Any) -> bool:
+    """Whether a ``predict_batch``/client callable accepts ``return_moves_left`` (cached)."""
+    target = getattr(callable_obj, "__func__", callable_obj)
+    try:
+        return _func_accepts_return_moves_left(target)
+    except TypeError:
+        import inspect
+
+        try:
+            return "return_moves_left" in inspect.signature(callable_obj).parameters
+        except (TypeError, ValueError):
+            return False

@@ -581,10 +581,11 @@ class InferenceServer:
 
     @property
     def current_fill_rate(self) -> float:
-        """Non-destructive current batch fill rate from accumulated totals."""
-        if self.total_batches == 0:
-            return 0.0
-        return self.avg_batch_fill_rate
+        """Non-destructive current-window batch fill rate (falls back to 0.0 if empty)."""
+        with self._window_lock:
+            if self._window_batches == 0:
+                return 0.0
+            return (self._window_evaluations / self._window_batches) / max(1, self.max_batch_size)
 
     def get_window_stats(self) -> Tuple[float, float, float]:
         """Returns and resets (avg_batch_size, avg_latency_ms, batch_fill_rate) since last call."""
@@ -625,18 +626,7 @@ def _hot_reload_and_report(server: InferenceServer, checkpoint_path: str) -> int
     return new_version
 
 
-def _accepts_moves_left(predict_batch: Any) -> bool:
-    """Whether a ``predict_batch`` peer accepts the ``return_moves_left`` kwarg.
-
-    The legacy SHM serving loop must tolerate a monkeypatched or wrapped
-    ``predict_batch`` that predates the ADP-12 moves-left channel: passing the
-    kwarg blindly kills the server thread with a TypeError and every worker
-    waiting on its completion event.
-    """
-    try:
-        return "return_moves_left" in inspect.signature(predict_batch).parameters
-    except (TypeError, ValueError):
-        return False
+from python.selfplay.ipc import accepts_return_moves_left as _accepts_moves_left
 
 
 def run_inference_server_process(
