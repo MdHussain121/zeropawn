@@ -616,8 +616,9 @@ def _check_build_record(
     root = split_dir.parent if split_dir.name in ("train", "val", "test") else split_dir
     record_path = root / BUILD_RECORD_NAME
     if not record_path.is_file():
-        # Legacy artifact without a build record: reported, not fatal here —
-        # the consumption gate decides whether provenance is mandatory.
+        # Legacy artifact without a build record: SKIPPED forces overall="incomplete",
+        # so verify_receipt / require_validated_dataset will reject certification
+        # unless allow_uncertified=True.
         return CheckResult(
             "build_record_agreement",
             CheckStatus.SKIPPED,
@@ -716,10 +717,15 @@ def check_split_integrity(
     if test_dir is not None:
         pairs.append(("test", train_dir, test_dir))
         pairs.append(("test-vs-val", val_dir, test_dir))
+    hash_cache: Dict[Path, Tuple[Dict[bytes, List[int]], int]] = {}
     for label, a_dir, b_dir in pairs:
         results.extend(
             _check_pair_integrity(
-                a_dir, b_dir, exhaustive_states=exhaustive_states, max_bounded_rows=max_bounded_rows
+                a_dir,
+                b_dir,
+                exhaustive_states=exhaustive_states,
+                max_bounded_rows=max_bounded_rows,
+                _hash_cache=hash_cache,
             )
         )
     return results
@@ -730,6 +736,7 @@ def _check_pair_integrity(
     b_dir: Path,
     exhaustive_states: bool,
     max_bounded_rows: int,
+    _hash_cache: Optional[Dict[Path, Tuple[Dict[bytes, List[int]], int]]] = None,
 ) -> List[CheckResult]:
     """Layer D for one split pair: group-ID disjointness + encoded-state overlap."""
     results: List[CheckResult] = []
@@ -783,8 +790,19 @@ def _check_pair_integrity(
     a_n = int(a_meta["num_samples"])
     b_n = int(b_meta["num_samples"])
     limit = None if exhaustive_states else max_bounded_rows
-    a_hashes, n_a = _plane_row_hashes(a_dir / "planes.bin", a_n, limit)
-    b_hashes, n_b = _plane_row_hashes(b_dir / "planes.bin", b_n, limit)
+
+    def _get_hashes(split_dir: Path, n_samples: int) -> Tuple[Dict[bytes, List[int]], int]:
+        if _hash_cache is not None:
+            key = split_dir.resolve()
+            cached = _hash_cache.get(key)
+            if cached is None:
+                cached = _plane_row_hashes(split_dir / "planes.bin", n_samples, limit)
+                _hash_cache[key] = cached
+            return cached
+        return _plane_row_hashes(split_dir / "planes.bin", n_samples, limit)
+
+    a_hashes, n_a = _get_hashes(a_dir, a_n)
+    b_hashes, n_b = _get_hashes(b_dir, b_n)
 
     shared_keys = set(a_hashes) & set(b_hashes)
     same_target = 0
