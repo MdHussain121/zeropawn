@@ -19,7 +19,7 @@ If you believe you have found a security vulnerability in ZeroPawn (e.g., path t
 
 1. **Do NOT open a public GitHub issue.**
 2. Report the vulnerability privately via **GitHub Security Advisories** (found under the "Security" tab of the repository).
-3. If private advisories are unavailable, contact the project maintainers directly via their listed maintainer contact.
+3. If private advisories are unavailable, open a minimal issue asking a maintainer to enable private vulnerability reporting (do not include exploit details or sensitive data in public issues; there is no direct email contact).
 
 ### What to Include in Your Report:
 - Detailed description of the potential vulnerability.

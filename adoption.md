@@ -165,7 +165,7 @@ skipping the `-1` unknown sentinel.
   `process_pgn_game` and writes `plies_left.bin` (int16) next to `plies.bin` on every split, with the dtype
   recorded in `metadata.json`. `BinaryChessDataset` loads it when present and emits a `plies_left` key;
   datasets built before this change simply do not carry the key (never zeros). The SL step consumes it when
-  `ZEROPAWN_MLH_WEIGHT > 0`, taking the aux head from the same forward pass instead of a second one.
+  `mlh_weight > 0` (default `1.0` as of 2026-12-06 via `--mlh-weight` / `ZEROPAWN_MLH_WEIGHT`), taking the aux head from the same forward pass instead of a second one.
 
 **Proven on real generator output:** `tests/test_supervised_plies_left.py` pushes a 6-ply PGN through the
 real `process_pgn_game` replay/encoder, saves with the real `save_dataset_split`, and reads back through

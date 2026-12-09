@@ -11,7 +11,8 @@ include THIRD_PARTY_NOTICES.md
 recursive-include cpp *.cpp *.hpp *.h *.cmake CMakeLists.txt *.md
 recursive-include configs *.json
 recursive-include docs *.json *.md
-recursive-include python *.py *.json *.pyd *.so *.dylib *.dll
+recursive-include python *.py *.json
+recursive-include python/_native *.dll
 recursive-include zeropawn *.py
 
 exclude .gitignore

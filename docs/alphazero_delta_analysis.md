@@ -1,5 +1,7 @@
 # ZeroPawn ↔ AlphaZero: Delta Analysis and Change-Impact Study
 
+> **Historical snapshot (superseded 2026-12-04):** This 2026-11-17 analysis reflects the v1 19-plane / 8.6M-parameter architecture (`STATE_SIZE = 1216`), which was superseded by the 32-plane v2 / 4.39M-parameter architecture (`STATE_SIZE = 2048`).
+
 **Status:** Reference analysis. Not a strength claim. Not a reproduction claim.
 **Date:** 2026-11-17
 **Subject:** ZeroPawn (this repository) vs. the AlphaZero chess system of

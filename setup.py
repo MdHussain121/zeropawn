@@ -57,6 +57,11 @@ NATIVE_SEARCH_DIRS = [
 NATIVE_RUNTIME_DLLS = ("libwinpthread-1.dll",) if sys.platform == "win32" else ()
 
 
+def _file_sha256(path: Path) -> bytes:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).digest()
+
+
 def stage_data_files() -> None:
     """Stage metadata/presets into python/_data so wheels include them."""
     data_dir = REPO_ROOT / "python" / "_data"
@@ -64,14 +69,10 @@ def stage_data_files() -> None:
     for src, name in DATA_SOURCES:
         if src.is_file():
             dst = data_dir / name
-            # Refresh when the source is newer, not only when the destination is
-            # absent: a stale presets.json/checkpoint_registry.json used to stay
-            # in the wheel forever (ZC-148).
-            if (
-                not dst.is_file()
-                or dst.stat().st_size != src.stat().st_size
-                or dst.stat().st_mtime < src.stat().st_mtime
-            ):
+            # Refresh whenever file contents differ (not just size/mtime), so
+            # same-length authority edits or fresh-clone checkout mtimes cannot
+            # leave a stale copy in python/_data (ZC-148 / S24-F13).
+            if not dst.is_file() or _file_sha256(dst) != _file_sha256(src):
                 shutil.copy2(src, dst)
 
 
