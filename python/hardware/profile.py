@@ -84,7 +84,10 @@ class HardwareProfile:
 
     @property
     def gpu_infer_latencies_ms(self) -> Dict[int, float]:
-        return self.calibration_report.get("gpu_infer_latency_ms", {})
+        raw = self.calibration_report.get("gpu_infer_latency_ms", {})
+        if not isinstance(raw, dict):
+            return {}
+        return {int(k): float(v) for k, v in raw.items()}
 
     @property
     def gpu_infer_latency_ms(self) -> Dict[int, float]:
@@ -258,7 +261,7 @@ def calibrate_and_create_profile(
         # 4. Self-Play: maximum multi-game GPU saturation
         # Concurrency 24 with batch size 32-64 maximizes tensor core throughput
         # Use realistic threshold (>= 14.5 GB) for 16GB RAM tier accounting for BIOS-reserved memory (ZC-292)
-        sp_c = 24 if hw.system_total_ram_gb >= 14.5 else 16
+        sp_c = 24 if hw.is_16gb_ram_tier else 16
         sp_b = 32 if vram_mb >= 6000 else 16
         workloads["selfplay"] = WorkloadConfig(
             search_mode="serial",  # serial MCTS per game thread; coalesced by aggregator
@@ -364,16 +367,16 @@ def resolve_batch_size(
     Logs the rationale for the selected batch size based on available VRAM and device (ZC-294).
     """
     if user_batch_size is None or str(user_batch_size).lower() in ("auto", "0", ""):
+        if device == "cpu":
+            logger.info(
+                "Resolved batch size 4 for workload '%s' on device 'cpu' "
+                "(rationale: CPU execution bounds batch size for low latency)",
+                workload,
+            )
+            return 4
         try:
             prof = calibrate_and_create_profile()
             cfg = prof.workloads.get(workload, prof.workloads.get("uci", {}))
-            if device == "cpu":
-                logger.info(
-                    "Resolved batch size 4 for workload '%s' on device 'cpu' "
-                    "(rationale: CPU execution bounds batch size for low latency)",
-                    workload,
-                )
-                return 4
             resolved = int(cfg.get("batch_size", default))
             target_dev = device or cfg.get("device", "cuda")
             rationale = cfg.get(

@@ -99,20 +99,29 @@ def recommend_configuration(
     if force_device:
         fd = force_device.lower().strip()
         if fd in ("cuda", "gpu"):
-            train_dev = "cuda" if hw.cuda_available else "cpu"
-            infer_dev = "cuda" if hw.cuda_available else "cpu"
-            rationale["train_device"] = "Explicit user request (--device cuda)"
-            rationale["infer_device"] = "Explicit user request (--device cuda)"
+            if hw.cuda_available:
+                train_dev = "cuda"
+                infer_dev = "cuda"
+                rationale["train_device"] = "Explicit user request (--device cuda)"
+                rationale["infer_device"] = "Explicit user request (--device cuda)"
+            else:
+                train_dev = "cpu"
+                infer_dev = "cpu"
+                msg = "Explicit --device cuda requested but CUDA unavailable; fell back to cpu"
+                rationale["train_device"] = msg
+                rationale["infer_device"] = msg
         elif fd == "cpu":
             train_dev = "cpu"
             infer_dev = "cpu"
             rationale["train_device"] = "Explicit user request (--device cpu)"
             rationale["infer_device"] = "Explicit user request (--device cpu)"
         else:
+            logger.warning("Unrecognized force_device=%r; auto-selecting device", force_device)
             train_dev = "cuda" if hw.cuda_available else "cpu"
             infer_dev = "cuda" if hw.cuda_available else "cpu"
-            rationale["train_device"] = "Auto-selected based on hardware capability"
-            rationale["infer_device"] = "Auto-selected based on hardware capability"
+            msg = f"Unrecognized force_device={force_device!r}; auto-selected based on hardware capability"
+            rationale["train_device"] = msg
+            rationale["infer_device"] = msg
     elif hw.cuda_available and hw.gpu_count > 0:
         train_dev = "cuda"
         infer_dev = "cuda"
@@ -222,7 +231,11 @@ def recommend_configuration(
     if total_ram >= 28.0:
         watchdog_rss = 14.0
         free_ram_floor = 4.0
-    elif total_ram >= 14.0:
+        rationale["watchdog_rss_gb"] = (
+            "14.0 GB RSS ceiling for >=28 GB RAM workstation"
+        )
+        rationale["watchdog_free_ram_gb"] = "4.0 GB free physical RAM safety floor"
+    elif hw.is_16gb_ram_tier:
         watchdog_rss = 7.5
         free_ram_floor = 2.0
         rationale["watchdog_rss_gb"] = (

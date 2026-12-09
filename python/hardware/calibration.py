@@ -74,7 +74,7 @@ def run_calibration(
         return CalibrationReport(duration_sec=0.0, skipped=True)
 
     t0 = time.time()
-    deadline = t0 + max(1.0, budget_sec)
+    deadline = t0 + budget_sec
     warnings: List[str] = []
 
     cpu_latency: Optional[float] = None
@@ -114,8 +114,9 @@ def run_calibration(
                 ).cuda()
                 gpu_model = gpu_model.to(memory_format=torch.channels_last)
                 gpu_model.eval()
-                # Baseline the peak counter so gpu_peak_vram measures this
-                # calibration rather than earlier process allocations
+                # Baseline the peak counter before the VRAM headroom probe so
+                # gpu_peak_vram_mb measures this calibration (model + 100 MB
+                # probe + batch sweep) rather than earlier process allocations
                 # (ZC-128). Tolerate a mocked/absent CUDA runtime so the
                 # calibration unit tests do not need a physical GPU.
                 try:
@@ -183,14 +184,16 @@ def run_calibration(
                         if dummy_gpu is not None:
                             del dummy_gpu
 
-                # (peak baseline reset immediately before the probe loop, below)
                 gpu_peak_vram = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
         except Exception as e:
             warnings.append(f"CUDA calibration error: {e}")
         finally:
             if gpu_model is not None:
                 del gpu_model
-            torch.cuda.empty_cache()
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
         # 3. Stream Concurrency Validation
         try:
