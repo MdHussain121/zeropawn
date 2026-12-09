@@ -552,6 +552,7 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations,
 
     int num_legal = static_cast<int>(root_->legal_actions.size());
     if (num_legal == 0 || root_->is_terminal) {
+        result.action_values.assign(root_state.num_actions(), 0.0f);
         result.root_value = root_->terminal_val;
         result.retained_visits = retained_visits;
         result.new_simulations = 0;
@@ -694,7 +695,6 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations,
         struct Candidate {
             std::vector<std::pair<Node*, int>> search_path;
             std::unique_ptr<Game> sim_state;
-            Node* leaf_node = nullptr;
             Node* parent_node = nullptr;
             int action_idx = -1;
             bool needs_eval = false;
@@ -801,6 +801,9 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations,
                         if (action_idx < 0) break;
 
                         cand.search_path.push_back({curr_node, action_idx});
+                        if (static_cast<int>(cand.search_path.size()) > max_depth_reached_) {
+                            max_depth_reached_ = static_cast<int>(cand.search_path.size());
+                        }
                         curr_node->virtual_losses[action_idx] += config_.virtual_loss;
 
                         int n = curr_node->visit_counts[action_idx];
@@ -860,7 +863,6 @@ SearchResult MCTS::search(const Game& root_state, int num_simulations,
                     }
 
                     if (cand.parent_node == nullptr) {
-                        cand.leaf_node = curr_node;
                         cand.needs_eval = false;
                         cand.leaf_val = curr_node->terminal_val;
                     }
@@ -1018,7 +1020,7 @@ std::unique_ptr<MCTS::Node> MCTS::create_unscored_node(const Game& state) {
     return node;
 }
 
-void MCTS::set_priors(Node& node, const float* policy, int policy_size, int num_actions, bool is_root) {
+void MCTS::set_priors(Node& node, const float* policy, int policy_size, bool is_root) {
     int k = static_cast<int>(node.legal_actions.size());
     if (k == 0) return;
     node.scored = true;
@@ -1225,6 +1227,17 @@ SearchResult MCTS::aggregate(const Node& root, int num_legal, int num_actions) c
 SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
                                   const RawBatchEvaluator& batch_eval, int batch_size,
                                   const AbortFn& abort_fn) {
+    if (is_searching_) {
+        throw std::runtime_error("MCTS re-entrancy not allowed");
+    }
+    is_searching_ = true;
+    struct Guard {
+        MCTS* mcts;
+        Guard(MCTS* m) : mcts(m) {}
+        ~Guard() { mcts->is_searching_ = false; }
+    } g(this);
+
+    max_depth_reached_ = 0;
     const int B = batch_size > 0 ? batch_size : 1;
     const int state_size = root_state.state_size();
     const int num_actions = root_state.num_actions();
@@ -1237,14 +1250,14 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
     if (num_legal == 0 || root->is_terminal) {
         SearchResult early;
         early.action_visits.assign(num_actions, 0.0f);
+        early.action_values.assign(num_actions, 0.0f);
         early.root_value = root->terminal_val;
         return early;
     }
 
     if (root_cached != nullptr) {
         const std::vector<float> root_policy = cached_policy_full(*root_cached, num_actions);
-        set_priors(*root, root_policy.data(), static_cast<int>(root_policy.size()), num_actions,
-                   true);
+        set_priors(*root, root_policy.data(), static_cast<int>(root_policy.size()), true);
         root->eval_val = root_cached->value;
         root->moves_left = root_cached->moves_left;
     } else {
@@ -1253,8 +1266,7 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
         auto root_res = batch_eval(root_planes, 1);
         if (!root_res.first.empty()) {
             int have = static_cast<int>(root_res.first.size());
-            set_priors(*root, root_res.first.data(), have < num_actions ? have : num_actions,
-                       num_actions, true);
+            set_priors(*root, root_res.first.data(), have < num_actions ? have : num_actions, true);
         }
         float root_eval = root_res.second.empty() ? 0.0f : root_res.second[0];
         root->eval_val = root_eval;
@@ -1315,15 +1327,11 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
                 }
 
                 int action_idx = select_action(*curr_node, parent_q, curr_node == root_.get());
-                if (action_idx < 0) {
-                    for (auto& step : search_path) {
-                        step.first->virtual_losses[step.second] -= config_.virtual_loss;
-                    }
-                    consumed = true;
-                    break;
-                }
 
                 search_path.push_back({curr_node, action_idx});
+                if (static_cast<int>(search_path.size()) > max_depth_reached_) {
+                    max_depth_reached_ = static_cast<int>(search_path.size());
+                }
                 curr_node->virtual_losses[action_idx] += config_.virtual_loss;
 
                 // Parent Q for next level: correctly negated for opponent perspective (DEF-01)
@@ -1356,7 +1364,7 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
             if (const CachedEval* cached = cache_lookup(h)) {
                 const std::vector<float> cached_policy = cached_policy_full(*cached, num_actions);
                 set_priors(*curr_node, cached_policy.data(),
-                           static_cast<int>(cached_policy.size()), num_actions, false);
+                           static_cast<int>(cached_policy.size()), false);
                 curr_node->moves_left = cached->moves_left;
                 backup_path(search_path, cached->value);
                 sims_done++;
@@ -1423,12 +1431,11 @@ SearchResult MCTS::search_batched(const Game& root_state, int num_simulations,
                 size_t avail = std::min(static_cast<size_t>(num_actions), all_policy.size() - off);
                 policy_row.assign(all_policy.begin() + off, all_policy.begin() + off + avail);
             }
-            set_priors(*leaf.node, policy_row.data(), static_cast<int>(policy_row.size()),
-                       num_actions, false);
+            set_priors(*leaf.node, policy_row.data(), static_cast<int>(policy_row.size()), false);
             for (Node* dup_node : leaf.duplicate_nodes) {
                 if (dup_node) {
                     set_priors(*dup_node, policy_row.data(), static_cast<int>(policy_row.size()),
-                               num_actions, false);
+                               false);
                 }
             }
             cache_insert(leaf.hash, std::move(policy_row), v);

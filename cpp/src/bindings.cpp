@@ -22,7 +22,9 @@ namespace {
 // uniform fallback (NaN comparisons are false), and a non-finite value
 // propagates into SearchResult.root_value and Q comparisons — both corrupt
 // search output without any exception. All three paths use these helpers so
-// the error semantics are identical.
+// finiteness error semantics are identical (note: extract_1d_policy's
+// `strict_float32` parameter intentionally allows `forcecast` on the serial
+// path for backward compatibility while batched paths require exact float32).
 void validate_finite_policy(const char* what, const std::vector<float>& policy) {
     for (size_t i = 0; i < policy.size(); ++i) {
         if (!std::isfinite(policy[i])) {
@@ -81,6 +83,8 @@ std::vector<float> extract_1d_policy(py::handle obj, int num_actions, bool stric
         if (info.ndim != 1 || info.shape[0] != static_cast<py::ssize_t>(num_actions)) {
             throw std::runtime_error("evaluator policy size must equal game.num_actions()");
         }
+        // Both c_style and c_style|forcecast produce a C-contiguous buffer;
+        // retain the stride check as a cheap defensive invariant.
         if (info.strides[0] != static_cast<py::ssize_t>(sizeof(float))) {
             throw std::runtime_error("evaluator policy array must be contiguous");
         }
@@ -266,8 +270,8 @@ PYBIND11_MODULE(zeropawn_cpp, m) {
             // handed to the evaluators is an owned snapshot of the scored
             // state, so storing it is safe and mutating it cannot reach the
             // live tree. Callbacks must still not
-            // re-enter the owning MCTS (search/clear/advance_root), which
-            // would use a tree the search still holds raw pointers into
+            // re-enter the owning MCTS (search/search_batched/clear/advance_root),
+            // which would use a tree the search still holds raw pointers into
             // (THR-06). Batching note (remediation F-17): with
             // MCTSConfig.batch_size > 1 and no batch_evaluator, each leaf is
             // evaluated individually through `evaluator` (measured ~2x slower

@@ -126,13 +126,14 @@ public:
     void clear();
     void set_seed(uint64_t seed);
     // Serial (batch_size == 1) and internal-batched (batch_size > 1) search are
-    // NOT required to agree move-for-move or node-for-node (ZC-199). The batched
-    // path applies virtual losses to pending leaves and deduplicates
-    // transpositions inside a batch, so at equal simulation budget it explores a
-    // different (equal or larger) set of nodes and yields a different visit
-    // distribution. Both budgets are exact and both distributions are valid
-    // policy targets; code must not treat the difference as a bug or compare the
-    // two paths by node count.
+    // NOT required to agree move-for-move or node-for-node (ZC-199). The
+    // internal-batched path applies virtual losses to pending leaves and
+    // deduplicates identical (parent, action_idx) expansions inside a batch
+    // (while `search_batched` also deduplicates transpositions by hash), so at
+    // equal simulation budget it explores a different (equal or larger) set of
+    // nodes and yields a different visit distribution. Both budgets are exact
+    // and both distributions are valid policy targets; code must not treat the
+    // difference as a bug or compare the two paths by node count.
     // `root_moves`, when non-empty, restricts the root's move set to those
     // action indices (UCI `go searchmoves`). The set is intersected with the
     // position's legal moves; a filter that matches nothing throws. A
@@ -289,7 +290,7 @@ private:
     std::unique_ptr<Node> create_node(const Game& state, bool is_root, const Evaluator& evaluator);
     std::unique_ptr<Node> create_node_from_info(const Game& state, StateEvalInfo&& info, bool is_root, const std::vector<float>& full_policy, float eval_val, float moves_left = -1.0f);
     std::unique_ptr<Node> create_unscored_node(const Game& state);
-    void set_priors(Node& node, const float* policy, int policy_size, int num_actions, bool is_root);
+    void set_priors(Node& node, const float* policy, int policy_size, bool is_root);
     // Restrict the retained root's children to `allowed` (action indices),
     // preserving index alignment of every per-action vector and renormalising
     // the kept priors. Throws when the intersection is empty.

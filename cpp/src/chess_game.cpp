@@ -129,10 +129,10 @@ std::string validate_fen_structure(std::string_view fen) {
         return "piece placement must contain exactly one king per side";
     }
 
-    // Counters (fields 5/6): digits only, within the ranges representable by
-    // the vendored storage (halfmove clock uint16, ply counter uint16). A
-    // negative or overflowing value would wrap silently and corrupt
-    // draw-state behavior.
+    // Counters (fields 5/6): digits only, within the enforced policy bounds
+    // (halfmove clock [0, 255] — >= 100 is already a 50-move draw — and ply
+    // counter [1, 65535] matching the vendored uint16 storage). A negative or
+    // overflowing value would wrap silently and corrupt draw-state behavior.
     const auto valid_counter = [](std::string_view field, long long min_value,
                                   long long max_value) {
         if (field.empty()) return false;
