@@ -150,7 +150,8 @@ def test_zc151_profile_trace_thread_aware():
     prof.stop()
 
     report = prof.format_report(20)
-    assert "background_worker" in report or len(prof.stats) > 0
+    assert len(executed) == 100
+    assert "background_worker" in report
 
 
 def test_zc152_search_scaling_actual_searches():

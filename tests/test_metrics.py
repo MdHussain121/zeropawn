@@ -1,8 +1,6 @@
 """Tests for Task 5: Metrics Dashboard (TensorBoard / CSV tracking all 12 key metrics)."""
 
 import csv
-from pathlib import Path
-import pytest
 
 from python.selfplay.worker import GameSummary
 from python.selfplay.metrics import MetricsTracker, query_gpu_metrics, query_process_memory

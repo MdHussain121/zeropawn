@@ -9,12 +9,12 @@ from pathlib import Path
 from python.model.chess_net import ChessNet
 
 
-def test_chessrl_cpp_shim_warning():
+def test_chessrl_cpp_shim_warning(monkeypatch):
     """Verify importing chessrl_cpp issues a DeprecationWarning and provides full API."""
     # Clear both cache keys: the canonical module is ``python.chessrl_cpp``,
     # and another test may already have imported it.
-    sys.modules.pop("chessrl_cpp", None)
-    sys.modules.pop("python.chessrl_cpp", None)
+    monkeypatch.delitem(sys.modules, "chessrl_cpp", raising=False)
+    monkeypatch.delitem(sys.modules, "python.chessrl_cpp", raising=False)
 
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")

@@ -142,11 +142,6 @@ def _draw_now() -> float:
     return float(np.random.random())
 
 
-def _python_next_draw(saved: dict) -> float:
-    random.setstate(saved["python_rng_state"])
-    return random.random()
-
-
 def test_rl_next_draw_continuity_after_resume(tmp_path):
     """The exact sequence a resumed run would draw matches the checkpoint's state."""
     trainer = _rl_trainer(tmp_path, "draw")

@@ -42,6 +42,9 @@ def test_the_known_root_tests_are_still_documented():
     The set of root-level tests must strictly match KNOWN_ROOT_TESTS,
     and every entry in KNOWN_ROOT_TESTS must actually exist at repository root.
     """
+    if not KNOWN_ROOT_TESTS:
+        import pytest
+        pytest.skip("KNOWN_ROOT_TESTS is empty; covered by test_every_test_file_lives_under_tests")
     stray = _root_level_tests()
     assert stray == list(KNOWN_ROOT_TESTS), (
         f"Mismatch between actual root tests {stray} and KNOWN_ROOT_TESTS {list(KNOWN_ROOT_TESTS)}"

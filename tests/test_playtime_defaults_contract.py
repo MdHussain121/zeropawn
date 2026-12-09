@@ -149,8 +149,3 @@ def test_seeded_visit_count_20_positions():
     print(
         f"PASS: 20/20 positions yielded 100% bitwise-identical visit counts between contract and play-time defaults."
     )
-
-
-if __name__ == "__main__":
-    test_contract_defaults()
-    test_seeded_visit_count_20_positions()

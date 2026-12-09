@@ -51,70 +51,80 @@ SAMPLE_TEST_GAMES = """
 
 
 def test_sanity_overfit_single_batch():
-    """Sanity test (a): Model can overfit a single batch to near-zero loss and 100% top-1."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    """Sanity test (a): Model can overfit a single batch to near-zero loss and >=99% top-1."""
+    torch_state = torch.random.get_rng_state()
+    try:
+        torch.manual_seed(0)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
 
-    batch_size = 16
-    x = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
-    moves = torch.randint(0, 4672, (batch_size,), device=device)
-    wdl = torch.randn(batch_size, 3, device=device).softmax(dim=-1)
+        batch_size = 16
+        x = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
+        moves = torch.randint(0, 4672, (batch_size,), device=device)
+        wdl = torch.randn(batch_size, 3, device=device).softmax(dim=-1)
 
-    model.train()
-    for step in range(120):
-        optimizer.zero_grad(set_to_none=True)
-        policy_logits, wdl_logits = model(x)
-        policy_loss = F.cross_entropy(policy_logits, moves)
-        wdl_loss = F.cross_entropy(wdl_logits, wdl)
-        total_loss = policy_loss + 0.5 * wdl_loss
-        total_loss.backward()
-        optimizer.step()
+        model.train()
+        for step in range(120):
+            optimizer.zero_grad(set_to_none=True)
+            policy_logits, wdl_logits = model(x)
+            policy_loss = F.cross_entropy(policy_logits, moves)
+            wdl_loss = F.cross_entropy(wdl_logits, wdl)
+            total_loss = policy_loss + 0.5 * wdl_loss
+            total_loss.backward()
+            optimizer.step()
 
-    with torch.no_grad():
-        final_p, final_v = model(x)
-        final_loss = (F.cross_entropy(final_p, moves) + 0.5 * F.cross_entropy(final_v, wdl)).item()
-        top1_acc = (final_p.argmax(dim=-1) == moves).float().mean().item() * 100.0
+        with torch.no_grad():
+            final_p, final_v = model(x)
+            final_loss = (F.cross_entropy(final_p, moves) + 0.5 * F.cross_entropy(final_v, wdl)).item()
+            top1_acc = (final_p.argmax(dim=-1) == moves).float().mean().item() * 100.0
 
-    print(
-        f"\n[SANITY 7.a] Overfit single batch: Final loss = {final_loss:.4f}, Top-1 = {top1_acc:.1f}%"
-    )
-    assert top1_acc == 100.0, f"Top-1 accuracy {top1_acc}% != 100%"
-    assert final_loss < 0.5, f"Final loss {final_loss} >= 0.5"
+        print(
+            f"\n[SANITY 7.a] Overfit single batch: Final loss = {final_loss:.4f}, Top-1 = {top1_acc:.1f}%"
+        )
+        assert top1_acc >= 99.0, f"Top-1 accuracy {top1_acc}% < 99%"
+        assert final_loss < 0.5, f"Final loss {final_loss} >= 0.5"
+    finally:
+        torch.random.set_rng_state(torch_state)
 
 
 def test_sanity_shuffled_labels_near_chance():
     """Sanity test (b): Training on shuffled labels gives near-chance accuracy."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    torch_state = torch.random.get_rng_state()
+    try:
+        torch.manual_seed(0)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = ChessNet(in_channels=NUM_PLANES, num_filters=128, num_blocks=12, num_actions=4672).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
-    # Generate random training positions and random target moves
-    batch_size = 64
-    x = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
-    shuffled_moves = torch.randint(0, 4672, (batch_size,), device=device)
+        # Generate random training positions and random target moves
+        batch_size = 64
+        x = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
+        shuffled_moves = torch.randint(0, 4672, (batch_size,), device=device)
 
-    # Run a few gradient steps on shuffled labels
-    model.train()
-    for _ in range(15):
-        optimizer.zero_grad(set_to_none=True)
-        policy_logits, _ = model(x)
-        loss = F.cross_entropy(policy_logits, shuffled_moves)
-        loss.backward()
-        optimizer.step()
+        # Run a few gradient steps on shuffled labels
+        model.train()
+        for _ in range(15):
+            optimizer.zero_grad(set_to_none=True)
+            policy_logits, _ = model(x)
+            loss = F.cross_entropy(policy_logits, shuffled_moves)
+            loss.backward()
+            optimizer.step()
 
-    # Evaluate on held-out random test batch
-    x_test = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
-    test_targets = torch.randint(0, 4672, (batch_size,), device=device)
+        # Evaluate on held-out random test batch
+        x_test = torch.randn(batch_size, NUM_PLANES, 8, 8, device=device)
+        test_targets = torch.randint(0, 4672, (batch_size,), device=device)
 
-    model.eval()
-    with torch.no_grad():
-        test_logits, _ = model(x_test)
-        test_top1 = (test_logits.argmax(dim=-1) == test_targets).float().mean().item() * 100.0
+        model.eval()
+        with torch.no_grad():
+            test_logits, _ = model(x_test)
+            test_top1 = (test_logits.argmax(dim=-1) == test_targets).float().mean().item() * 100.0
 
-    print(f"\n[SANITY 7.b] Shuffled labels held-out top-1: {test_top1:.2f}% (Chance is ~0.02%)")
-    # Must remain near chance (< 5%)
-    assert test_top1 < 5.0, f"Shuffled accuracy {test_top1}% exceeds chance threshold"
+        print(f"\n[SANITY 7.b] Shuffled labels held-out top-1: {test_top1:.2f}% (Chance is ~0.02%)")
+        # Must remain near chance (< 5%)
+        assert test_top1 < 5.0, f"Shuffled accuracy {test_top1}% exceeds chance threshold"
+    finally:
+        torch.random.set_rng_state(torch_state)
 
 
 def test_sanity_decode_dataset_samples():

@@ -68,7 +68,12 @@ def run_interactive_session(
         env=env,
     )
 
-    out, _ = p.communicate(input=input_sequence, timeout=timeout)
+    try:
+        out, _ = p.communicate(input=input_sequence, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        raise
     return p.returncode, out
 
 

@@ -1,5 +1,4 @@
 import io
-import pytest
 from python.data.filter import (
     FilterStats,
     parse_time_control,

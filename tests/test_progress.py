@@ -1,6 +1,5 @@
 """Unit tests for python/common/progress.py."""
 
-import time
 import pytest
 
 from python.common.progress import format_progress_line, ProgressReporter

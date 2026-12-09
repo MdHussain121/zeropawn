@@ -1,4 +1,4 @@
-"""Verification tests for CUDA Stream isolation, priority, and cross-stream event synchronization."""
+"""Verification tests for CUDA Stream isolation and cross-stream event synchronization."""
 
 from unittest import mock
 
@@ -16,7 +16,7 @@ def test_cuda_stream_isolation_and_priority():
     """Verify that InferenceServer and RLTrainer allocate dedicated non-default CUDA streams."""
     model = ChessNet(num_blocks=2, num_filters=32)
 
-    # 1. InferenceServer creates dedicated high-priority stream
+    # 1. InferenceServer creates dedicated non-default stream
     server = InferenceServer(model=model, device="cuda")
     assert server.stream is not None
     assert isinstance(server.stream, torch.cuda.Stream)
