@@ -363,30 +363,139 @@ def test_zc212_clip_grad_norm_non_finite_skips_step(monkeypatch):
 # ZC-244: Secondary and primary loaders use independent generators
 # ---------------------------------------------------------------------------
 
-def test_zc244_secondary_loader_generator_independent():
-    """ZC-244: Secondary loader generator has independent seed and does not perturb primary draws."""
-    seed = 42
-    primary_gen = torch.Generator()
-    primary_gen.manual_seed(int(seed))
+def test_zc244_secondary_loader_generator_independent(tmp_path: Path, monkeypatch):
+    """ZC-244: the REAL train_opening_policy gives the secondary (general-data)
+    loader its own generator stream, so the OPENING batch order is a pure
+    function of the seed and independent of how much secondary data exists or
+    how often the secondary loader is consumed.
 
-    secondary_gen = torch.Generator()
-    secondary_gen.manual_seed(int(seed) + 2_000_003)
+    Two mixed runs with the same opening dataset and seed but different general
+    dataset sizes must train the identical opening-batch sequence (both epochs).
+    Only the training step is spied (recording batch identity); the real loader
+    construction, mixing loop and generator offsets (+2_000_003) run."""
+    from python.data.dataset import BinaryChessDataset
+    from python.train import train_opening_policy as top_module
 
-    # Primary draws before and after secondary draws
-    ds = MockBatchDataset(20, "ds")
-    loader_prim1 = DataLoader(ds, batch_size=2, shuffle=True, generator=primary_gen)
-    draws_prim1 = [b["source"][0] for b in loader_prim1]
+    # Distinct (position, reply) lines; each needs >= 5 distinct games to reach
+    # frequency qualification, and distinct positions survive the builder's
+    # plane-dedup so the train split keeps multiple batches.
+    def _add_lines(corpus, pairs, tag, n_games=5):
+        for prefix, reply in pairs:
+            for g in range(n_games):
+                b = chess.Board()
+                for mv in prefix.split():
+                    b.push_uci(mv)
+                corpus.add_position_move(
+                    b,
+                    chess.Move.from_uci(reply),
+                    game_id=f"{tag}_{prefix.replace(' ', '_')}_{g}",
+                    source="test",
+                )
 
-    # Re-instantiate with secondary generator interleaved
-    primary_gen2 = torch.Generator()
-    primary_gen2.manual_seed(int(seed))
-    loader_prim2 = DataLoader(ds, batch_size=2, shuffle=True, generator=primary_gen2)
+    opening_pairs = [
+        ("", "e2e4"),
+        ("e2e4", "e7e5"),
+        ("d2d4", "d7d5"),
+        ("c2c4", "e7e5"),
+        ("g1f3", "d7d5"),
+    ]
+    corpus = OpeningCorpus()
+    _add_lines(corpus, opening_pairs, "op")
+    ds_dir = tmp_path / "ds_openings"
+    build_opening_dataset(corpus, output_dir=ds_dir, val_ratio=0.5, seed=42)
 
-    # Consume from secondary loader
-    loader_sec = DataLoader(ds, batch_size=2, shuffle=True, generator=secondary_gen)
-    _ = [b["source"][0] for b in loader_sec]
+    opening_ids = {
+        int(v) & 0xFFFFFFFFFFFFFFFF
+        for v in BinaryChessDataset(ds_dir / "train").game_ids.tolist()
+    }
+    assert opening_ids, "opening dataset must expose game ids"
 
-    draws_prim2 = [b["source"][0] for b in loader_prim2]
+    gen_pairs = [
+        ("d2d4 d7d5", "g1f3"),
+        ("d2d4 d7d5 g1f3", "g8f6"),
+        ("c2c4 e7e5", "g1c3"),
+        ("d2d4 g8f6", "c2c4"),
+        ("e2e4 e7e5 g1f3", "b8c6"),
+        ("d2d4 d7d5 c2c4", "e7e6"),
+    ]
 
-    # Because secondary loader uses an independent generator, primary draws are identical
-    assert draws_prim1 == draws_prim2
+    def _build_general(n_pairs: int, name: str) -> Path:
+        """General dataset from a DIFFERENT position/move distribution."""
+        gen_corpus = OpeningCorpus()
+        _add_lines(gen_corpus, gen_pairs[:n_pairs], "gen")
+        built = tmp_path / name
+        build_opening_dataset(gen_corpus, output_dir=built, val_ratio=0.5, seed=43)
+        gen_dir = tmp_path / f"{name}_mixed"
+        (gen_dir / "train").mkdir(parents=True)
+        for f in (built / "train").iterdir():
+            (gen_dir / "train" / f.name).write_bytes(f.read_bytes())
+        gen_ids = {
+            int(v) & 0xFFFFFFFFFFFFFFFF
+            for v in BinaryChessDataset(gen_dir / "train").game_ids.tolist()
+        }
+        assert gen_ids and not (gen_ids & opening_ids), "general ids must be disjoint"
+        return gen_dir
+
+    baseline = tmp_path / "base.pt"
+    initial_net = ChessNet(num_blocks=2, num_filters=32)
+    torch.save({"model": initial_net.state_dict(), "step": 10}, baseline)
+
+    real_dl = top_module.DataLoader
+
+    def _run_mixed(gen_dir: Path, out_name: str) -> list[tuple[int, ...]]:
+        loader_generators: list[object] = []
+        trained: list[tuple[int, ...]] = []
+
+        def spy_dl(dataset, **kwargs):
+            loader_generators.append(kwargs.get("generator"))
+            return real_dl(dataset, **kwargs)
+
+        orig_step = top_module.train_opening_step
+
+        def spy_step(*args, **kwargs):
+            batch = kwargs.get("batch") or (args[1] if len(args) > 1 else None)
+            if batch is not None:
+                trained.append(
+                    tuple(int(v) & 0xFFFFFFFFFFFFFFFF for v in batch["game_id"].tolist())
+                )
+            return orig_step(*args, **kwargs)
+
+        monkeypatch.setattr(top_module, "DataLoader", spy_dl)
+        monkeypatch.setattr(top_module, "train_opening_step", spy_step)
+        train_opening_policy(
+            opening_data_dir=ds_dir,
+            general_data_dir=gen_dir,
+            resume_checkpoint=baseline,
+            output_checkpoint_dir=tmp_path / out_name,
+            epochs=2,
+            batch_size=2,
+            lr=1e-3,
+            mixing_ratio_opening=0.7,
+            num_blocks=2,
+            num_filters=32,
+            device_name="cpu",
+            seed=42,
+            allow_uncertified_data=True,
+        )
+        monkeypatch.setattr(top_module, "DataLoader", real_dl)
+        monkeypatch.setattr(top_module, "train_opening_step", orig_step)
+        # Wiring pin: the secondary loader must own a DISTINCT generator object.
+        with_gen = [g for g in loader_generators if g is not None]
+        assert len(with_gen) >= 2, "opening and general loaders both need generators"
+        assert len({id(g) for g in with_gen}) == len(with_gen), (
+            "general loader must not share the opening loader's generator object"
+        )
+        opening_seq = [sig for sig in trained if sig[0] in opening_ids]
+        return opening_seq
+
+    small_gen = _build_general(5, "gen_small")
+    large_gen = _build_general(12, "gen_large")
+
+    seq_small = _run_mixed(small_gen, "out_small")
+    seq_large = _run_mixed(large_gen, "out_large")
+
+    assert len(seq_small) >= 4 and len(seq_large) >= 4, "both runs must train opening batches"
+    # The opening batch order is identical despite the different secondary
+    # consumption — including the second epoch, which a perturbed/shared
+    # primary generator would reorder.
+    assert seq_small == seq_large
