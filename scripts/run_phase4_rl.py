@@ -1476,30 +1476,33 @@ class Phase4Orchestrator:
             "promotion_reason",
             "promotion_generation",
         ]
+        from python.common.artifacts import artifact_lock
+
         need_write = True
-        if self.eval_csv_path.exists():
-            with open(self.eval_csv_path, "r", newline="", encoding="utf-8") as f:
-                first_line = f.readline().strip()
-                has_data_rows = bool(f.readline().strip())
-            if first_line == ",".join(headers):
-                need_write = False
-            elif has_data_rows:
-                raise RuntimeError(
-                    f"{self.eval_csv_path} has data rows with an older column "
-                    "schema; archive it (or point --log-dir elsewhere) so "
-                    "incompatible eval schemas are not mixed silently."
-                )
-            else:
-                logger.info(
-                    "[EVAL] Upgrading header-only %s with new provenance columns",
-                    self.eval_csv_path,
-                )
-        if need_write:
-            with open(self.eval_csv_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(headers)
-                f.flush()
-                os.fsync(f.fileno())
+        with artifact_lock(self.eval_csv_path, timeout=15.0, owner="phase4-eval-history"):
+            if self.eval_csv_path.exists():
+                with open(self.eval_csv_path, "r", newline="", encoding="utf-8") as f:
+                    first_line = f.readline().strip()
+                    has_data_rows = bool(f.readline().strip())
+                if first_line == ",".join(headers):
+                    need_write = False
+                elif has_data_rows:
+                    raise RuntimeError(
+                        f"{self.eval_csv_path} has data rows with an older column "
+                        "schema; archive it (or point --log-dir elsewhere) so "
+                        "incompatible eval schemas are not mixed silently."
+                    )
+                else:
+                    logger.info(
+                        "[EVAL] Upgrading header-only %s with new provenance columns",
+                        self.eval_csv_path,
+                    )
+            if need_write:
+                with open(self.eval_csv_path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(headers)
+                    f.flush()
+                    os.fsync(f.fileno())
         # Per-game durability (F-15): every completed match game is persisted
         # the moment it finishes, so an interrupted evaluation keeps its
         # evidence and a resumed run can deduplicate by (step, seed, color).
@@ -1532,28 +1535,29 @@ class Phase4Orchestrator:
             "adjudicated",
         ]
         match_need_write = True
-        if self.match_games_csv_path.exists():
-            with open(self.match_games_csv_path, "r", newline="", encoding="utf-8") as f:
-                first_line = f.readline().strip()
-                has_data_rows = bool(f.readline().strip())
-            if first_line == ",".join(match_headers):
-                match_need_write = False
-            elif has_data_rows:
-                raise RuntimeError(
-                    f"{self.match_games_csv_path} has data rows with an older column "
-                    "schema; archive it (or point --log-dir elsewhere) so per-game "
-                    "match evidence is not mixed across schemas."
-                )
-            else:
-                logger.info(
-                    "[EVAL] Upgrading header-only %s with new provenance columns",
-                    self.match_games_csv_path,
-                )
-        if match_need_write:
-            with open(self.match_games_csv_path, "w", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerow(match_headers)
-                f.flush()
-                os.fsync(f.fileno())
+        with artifact_lock(self.match_games_csv_path, timeout=15.0, owner="phase4-match-games"):
+            if self.match_games_csv_path.exists():
+                with open(self.match_games_csv_path, "r", newline="", encoding="utf-8") as f:
+                    first_line = f.readline().strip()
+                    has_data_rows = bool(f.readline().strip())
+                if first_line == ",".join(match_headers):
+                    match_need_write = False
+                elif has_data_rows:
+                    raise RuntimeError(
+                        f"{self.match_games_csv_path} has data rows with an older column "
+                        "schema; archive it (or point --log-dir elsewhere) so per-game "
+                        "match evidence is not mixed across schemas."
+                    )
+                else:
+                    logger.info(
+                        "[EVAL] Upgrading header-only %s with new provenance columns",
+                        self.match_games_csv_path,
+                    )
+            if match_need_write:
+                with open(self.match_games_csv_path, "w", newline="", encoding="utf-8") as f:
+                    csv.writer(f).writerow(match_headers)
+                    f.flush()
+                    os.fsync(f.fileno())
 
     @staticmethod
     def _git_commit() -> str:
@@ -1620,10 +1624,13 @@ class Phase4Orchestrator:
             "total": total,
             "commit": self._run_commit,
         }
-        with open(self.puzzle_eval_jsonl_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        from python.common.artifacts import artifact_lock
+
+        with artifact_lock(self.puzzle_eval_jsonl_path, timeout=15.0, owner="phase4-puzzle-eval"):
+            with open(self.puzzle_eval_jsonl_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
 
     def _append_game_record(self, summary: GameSummary, num_records: int) -> None:
         """Append one per-game provenance row to games.jsonl (audit SR-08).
@@ -2548,11 +2555,13 @@ class Phase4Orchestrator:
         draw_rate = telemetry.get("draw_rate", 0.0)
         false_resign_rate = telemetry.get("false_resign_rate", 0.0)
 
-        # Check 1: Draw rate > 70%
-        if self.metrics_tracker.total_games >= 20 and draw_rate > 0.70:
+        # Check 1: Rolling draw rate > 70% (avoids early-history dilution, S16-F06)
+        recent_draw_rate = telemetry.get("recent_draw_rate", draw_rate)
+        recent_draw_n = telemetry.get("recent_draw_window", self.metrics_tracker.total_games)
+        if recent_draw_n >= 20 and recent_draw_rate > 0.70:
             raise SafetyTriggerException(
-                f"CRITICAL STOP TRIGGER: Self-play draw rate exceeded 70% (currently {draw_rate * 100:.1f}% "
-                f"over {self.metrics_tracker.total_games} games)."
+                f"CRITICAL STOP TRIGGER: Self-play recent draw rate exceeded 70% "
+                f"(currently {recent_draw_rate * 100:.1f}% over last {recent_draw_n} games)."
             )
 
         # Check 2: False-resign rate > 5% (LOG-ONLY warning, never halts run)

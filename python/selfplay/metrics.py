@@ -152,6 +152,7 @@ class MetricsTracker:
         self.recent_target_entropies = deque(maxlen=window_size)
         self.recent_human_mixes = deque(maxlen=window_size)
         self.recent_tactical_mixes = deque(maxlen=window_size)
+        self.recent_draws = deque(maxlen=window_size)
 
         # Latest values
         self.inference_server = inference_server
@@ -321,8 +322,10 @@ class MetricsTracker:
             self.total_plies += summary.length_plies
             self.total_simulations += summary.total_simulations
 
-            if summary.result == "1/2-1/2":
+            is_draw = summary.result == "1/2-1/2"
+            if is_draw:
                 self.total_draws += 1
+            self.recent_draws.append(1 if is_draw else 0)
             if summary.resigned:
                 self.total_resigns += 1
             if summary.would_have_resigned:
@@ -456,8 +459,13 @@ class MetricsTracker:
                     else 0.0
                 )
 
-            # 5. draw_rate
+            # 5. draw_rate (cumulative for telemetry; recent_draw_rate for rolling safety trigger)
             draw_rate = float(self.total_draws) / max(1, self.total_games)
+            recent_draw_rate = (
+                float(sum(self.recent_draws) / len(self.recent_draws))
+                if self.recent_draws
+                else draw_rate
+            )
 
             # 6. resign_rate
             resign_rate = float(self.total_resigns) / max(1, self.total_games)
@@ -516,6 +524,8 @@ class MetricsTracker:
                 "gpu_utilization": gpu_util,
                 "batch_fill_rate": batch_fill,
                 "draw_rate": draw_rate,
+                "recent_draw_rate": recent_draw_rate,
+                "recent_draw_window": len(self.recent_draws),
                 "resign_rate": resign_rate,
                 "false_resign_rate": false_resign_rate,
                 "average_game_length": avg_game_length,
