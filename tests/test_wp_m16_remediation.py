@@ -128,6 +128,7 @@ def test_zc258_wheel_contains_chessrl_cpp_shim():
 
 def test_zc258_chessrl_cpp_shim_contract():
     """Verify chessrl_cpp emits deprecation warning and forwards all operations."""
+    pytest.importorskip("zeropawn_cpp")
     for mod in ["chessrl_cpp", "python.chessrl_cpp"]:
         sys.modules.pop(mod, None)
 

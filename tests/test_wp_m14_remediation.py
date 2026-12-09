@@ -19,7 +19,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pytest
 
-import zeropawn_cpp
 import tests.reference.ref_mcts as ref_mcts
 from tests.reference.ref_mcts import LRUEvalCache, cache_key
 from tests.test_repository_test_layout import KNOWN_ROOT_TESTS, REPO_ROOT, _root_level_tests
@@ -53,7 +52,7 @@ class TestZC248HermeticParity:
             assert isinstance(item["nonzero_visits"], dict)
             assert len(item["nonzero_visits"]) > 0
 
-    def test_disabled_mode_parity_runs_and_passes(self):
+    def test_disabled_mode_parity_runs_and_passes(self, zeropawn_cpp):
         """MCTS with reuse_tree=False produces exact match with baseline."""
         baseline = _load_or_generate_dummy_baseline()
         # Test first 3 positions for speed in regression suite
@@ -114,7 +113,7 @@ class TestZC249ReferenceMCTSInspection:
         assert len(cache) == 0
         assert cache.lookup(1) is None
 
-    def test_cache_key_distinct_for_transpositions_with_different_draw_state(self):
+    def test_cache_key_distinct_for_transpositions_with_different_draw_state(self, zeropawn_cpp):
         """cache_key mixes position hash and draw history key matching engine."""
         g = zeropawn_cpp.ChessGame()
         k1 = cache_key(g)
@@ -132,7 +131,7 @@ class TestZC249ReferenceMCTSInspection:
         assert g.get_hash() == zeropawn_cpp.ChessGame().get_hash()
         assert k1 != k2, "Draw-state difference must yield different cache_key (SR-02)"
 
-    def test_reference_serial_search_caches_evaluations(self):
+    def test_reference_serial_search_caches_evaluations(self, zeropawn_cpp):
         """reference_serial_search caches evaluations across transposition paths."""
         game = zeropawn_cpp.Connect4()
         eval_count = 0
@@ -164,7 +163,7 @@ class TestZC249ReferenceMCTSInspection:
         ref_mcts.reference_serial_search(game, 40, counting_eval, cfg, cache=cache)
         assert eval_count == eval_before, "Cached states must not be re-evaluated"
 
-    def test_reference_internal_batched_search_caches_evaluations(self):
+    def test_reference_internal_batched_search_caches_evaluations(self, zeropawn_cpp):
         """reference_internal_batched_search reuses cached evaluations for transposition leaves."""
         game = zeropawn_cpp.Connect4()
         eval_count = 0

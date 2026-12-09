@@ -16,10 +16,9 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_zc263_uci_uppercase_underpromotion():
+def test_zc263_uci_uppercase_underpromotion(zeropawn_cpp):
     """Verify uppercase underpromotion moves are parsed correctly and not aliased."""
     import python  # noqa: F401 - injects DLL paths on Windows
-    import zeropawn_cpp
 
     ChessGame = zeropawn_cpp.ChessGame
 
@@ -69,10 +68,9 @@ def test_zc263_uci_uppercase_underpromotion():
     assert "q" not in fen_black.split()[0]
 
 
-def test_zc264_mcts_root_aggregation():
+def test_zc264_mcts_root_aggregation(zeropawn_cpp):
     """Verify MCTS search() correctly aggregates root visits and values."""
     import python  # noqa: F401
-    import zeropawn_cpp
 
     ChessGame = zeropawn_cpp.ChessGame
     MCTS = zeropawn_cpp.MCTS
