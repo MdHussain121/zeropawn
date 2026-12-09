@@ -69,10 +69,11 @@ def test_zc092_validation_loss_evaluates_unsmoothed():
 
     metrics = evaluate(model, [batch], device="cpu")
 
-    # Manually compute un-smoothed cross entropy
+    # Manually compute un-smoothed legal-masked cross entropy (matches evaluate())
     with torch.no_grad():
         logits, _ = model(planes)
-        expected_policy_loss = F.cross_entropy(logits, moves).item()
+        masked_logits = logits.float().masked_fill(~legal_mask, -1e9)
+        expected_policy_loss = F.cross_entropy(masked_logits, moves).item()
 
     assert abs(metrics["policy_loss"] - expected_policy_loss) < 1e-5
 

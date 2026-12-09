@@ -297,7 +297,8 @@ def test_zc235_quarantine_manager_verify_success(tmp_path):
     baseline_file.write_bytes(content)
     file_sha = hashlib.sha256(content).hexdigest()
 
-    # Set expected prefix to match file
+    # Set expected SHA-256 and prefix to match file (S15-F05 checks full SHA-256 first)
+    qm.expected_baseline_sha256 = file_sha
     qm.expected_baseline_prefix = file_sha[:8]
     ok, hash_val = qm.verify_baseline_checkpoint()
     assert ok is True

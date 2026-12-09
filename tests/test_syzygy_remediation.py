@@ -403,6 +403,16 @@ class TestSY05SingletonLifecycle:
         adj2 = TablebaseAdjudicator.get_instance(TB_PATH)
         assert adj1 is adj2
 
+    def test_explicit_close_reopens_on_get_instance(self):
+        """S08-F19: Only explicit close() triggers reopen; missing TB stays idempotent."""
+        TablebaseAdjudicator.reset_instance()
+        adj1 = TablebaseAdjudicator.get_instance(TB_PATH)
+        adj1.close()
+        adj2 = TablebaseAdjudicator.get_instance(TB_PATH)
+        assert adj2 is not adj1
+        assert adj2._closed is False
+        TablebaseAdjudicator.reset_instance()
+
     def test_path_change_closes_previous_handle(self):
         require_syzygy_tables()
         TablebaseAdjudicator.reset_instance()

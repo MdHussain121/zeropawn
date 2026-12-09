@@ -56,6 +56,7 @@ class TablebaseAdjudicator:
         self.tablebase_path = resolved_path
         self.max_pieces = max_pieces
         self.tablebase: Optional[chess.syzygy.Tablebase] = None
+        self._closed: bool = False
         self._probe_lock: threading.Lock = threading.Lock()
         # Audit S4-04: fast-filter counters (filter_checks, filter_passed,
         # total_filter_time_sec) and invalid_positions serialize via
@@ -92,6 +93,7 @@ class TablebaseAdjudicator:
     def close(self) -> None:
         """Close opened tablebase file handles cleanly (SY-05)."""
         with self._probe_lock:
+            self._closed = True
             if self.tablebase is not None:
                 try:
                     self.tablebase.close()
@@ -134,7 +136,7 @@ class TablebaseAdjudicator:
                 # Update tablebase path if changed: safely close old handles to prevent leaks (SY-05)
                 cls._instance.close()
                 cls._instance = cls(tablebase_path=resolved_path, max_pieces=max_pieces)
-            elif cls._instance.tablebase is None and (
+            elif getattr(cls._instance, "_closed", False) and (
                 resolved_path is not None or cls._instance.tablebase_path is not None
             ):
                 # Reopen if the singleton was explicitly closed (S08-F19)
