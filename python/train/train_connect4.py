@@ -102,7 +102,7 @@ def play_selfplay_game(
             else:
                 action = py_rng.choice(legal)
         else:
-            action = res.best_action
+            action = res.best_action if res.best_action in legal else py_rng.choice(legal)
 
         game.apply_action(action)
         step += 1

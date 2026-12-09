@@ -368,22 +368,11 @@ class OpeningCorpus:
 
     def _record_source_manifest(self, source_name: str, file_path: Path, count: int) -> None:
         """Update manifest metadata for an imported source by hashing the entire file in chunks (ZC-275)."""
-        from python.common.hashio import sha256_file
+        from python.train.opening_run_manifest import _record_source_manifest
 
-        try:
-            h = sha256_file(file_path)
-            size = file_path.stat().st_size
-        except Exception:
-            h = "unknown"
-            size = 0
-        self.sources_manifest[source_name] = {
-            "source_name": source_name,
-            "path": str(file_path),
-            "size_bytes": size,
-            "sha256_prefix": h[:16],
-            "sha256": h,
-            "records_imported": count,
-        }
+        self.sources_manifest[source_name] = _record_source_manifest(
+            source_name, file_path, count
+        )
 
     def merge_corpus(self, other: OpeningCorpus) -> None:
         """Merge another opening corpus, accumulating line frequencies by sum (ZC-276)."""

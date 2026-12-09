@@ -7,7 +7,8 @@ Key Invariants:
 - Preserves the model architecture strictly (12 ResBlocks, 128 filters).
 - Preserves the side-to-move boolean truthiness convention.
 - Supports both single-move cross-entropy and multi-move distribution targets.
-- Preserves existing checkpoints: NEVER overwrites models/checkpoints_scaled/best_model.pt.
+- Preserves the scaled baseline: NEVER overwrites models/checkpoints_scaled/best_model.pt;
+  checkpoints inside the run's own output directory may be overwritten when resumed in place (ZC-210).
 - Supports mixed data training (interleaving opening batches with general dataset batches).
 - Fail-closed resume provenance (audit SA3-03): the default resume checkpoint
   is the registry-designated verified baseline (never a hardcoded superseded

@@ -38,10 +38,8 @@ from python.cli.common import REPO_ROOT
 LICHESS_PUZZLE_STREAM_URL = "https://database.lichess.org/lichess_db_puzzle.csv.zst"
 # Absolute benchmark path derived from repo root (fixes cwd fragility, audit §1.5, §6.4).
 DEFAULT_BENCHMARK_PATH = (
-    (REPO_ROOT / "data" / "puzzles" / "lichess_puzzles_1000_1200_1600.csv").resolve()
-    if "REPO_ROOT" in globals()
-    else Path("data/puzzles/lichess_puzzles_1000_1200_1600.csv")
-)
+    REPO_ROOT / "data" / "puzzles" / "lichess_puzzles_1000_1200_1600.csv"
+).resolve()
 # Fallback: derive from module file if REPO_ROOT not set correctly
 try:
     _mod_dir = Path(__file__).resolve().parent.parent.parent
@@ -84,11 +82,8 @@ def load_benchmark_quarantine_ids(
         "lichess_puzzles_1000_1200_1600.csv",
     ]
     search_dirs = [
-        REPO_ROOT / "data" / "puzzles" if "REPO_ROOT" in globals() else Path("data/puzzles"),
-        REPO_ROOT / "data" if "REPO_ROOT" in globals() else Path("data"),
-        Path("data/puzzles"),
-        Path("data"),
-        Path("."),
+        REPO_ROOT / "data" / "puzzles",
+        REPO_ROOT / "data",
     ]
     for d in search_dirs:
         for name in benchmark_names:
@@ -99,13 +94,15 @@ def load_benchmark_quarantine_ids(
     for p in candidate_paths:
         if p.exists() and p.is_file():
             try:
+                file_count = 0
                 with open(p, "r", encoding="utf-8") as f:
                     for row in csv.reader(f):
                         if row and len(row) > 0 and row[0].strip() and row[0].strip() != "PuzzleId":
                             pid = row[0].strip()
                             if pid:
                                 exclude_ids.add(pid)
-                logger.info("Quarantined %d puzzle IDs from benchmark file %s", len(exclude_ids), p)
+                                file_count += 1
+                logger.info("Quarantined %d puzzle IDs from benchmark file %s", file_count, p)
             except Exception as exc:
                 logger.warning("Failed to load benchmark exclusions from %s: %s", p, exc)
 
@@ -196,7 +193,6 @@ def ensure_puzzle_dataset(
             "Themes",
             "GameUrl",
             "OpeningTags",
-            "DailyDate",
         ]
 
     logger.info("Connecting to %s ...", LICHESS_PUZZLE_STREAM_URL)
