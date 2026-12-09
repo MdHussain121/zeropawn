@@ -2,7 +2,7 @@
 
 Contract & Change Protocol:
 - Prerequisites: Phases 1-3 verified; docs/HANDOFF.md; docs/RL_CHANGELOG.md.
-- Initializes from Phase 2 checkpoint: models/checkpoints_scaled/best_model.pt.
+- Warm-starts from the registry-resolved verified checkpoint (get_default_checkpoint_path) unless overridden.
 - Continuous self-play generation + RL training loop.
 - Every 6 hours:
   * Checkpoint ID
@@ -603,7 +603,6 @@ class Phase4Orchestrator:
         self.stockfish_path = stockfish_p
         self.stockfish_nodes = stockfish_nodes
         self.stockfish_elo = stockfish_elo
-        self.allow_unverified_warm_start = allow_unverified_warm_start
 
         self.human_data_dir = str(human_data_dir) if human_data_dir else None
         self.stop_event = threading.Event()
@@ -1513,7 +1512,6 @@ class Phase4Orchestrator:
         # files with data rows in an older schema must be archived instead so
         # per-game evidence is never mixed across schemas. The trailing
         # ``adjudicated`` column carries the RL-20 value-cutoff provenance.
-        self.match_games_csv_path = self.log_dir / "match_games.csv"
         match_headers = [
             "timestamp",
             "step",
@@ -1926,8 +1924,11 @@ class Phase4Orchestrator:
                 step0_ckpt = self.checkpoint_dir / "phase4_ckpt_v0_step0.pt"
                 if not step0_ckpt.is_file():
                     self.trainer.save_checkpoint(step0_ckpt)
-                shutil.copyfile(step0_ckpt, self.checkpoint_dir / "best_eval.pt")
-                base_path = self.checkpoint_dir / "best_eval.pt"
+                best_eval_path = self.checkpoint_dir / "best_eval.pt"
+                self._atomic_copy_artifact(
+                    step0_ckpt, best_eval_path, owner="phase4-sprt-bootstrap"
+                )
+                base_path = best_eval_path
                 baseline_label = "bootstrap-step0"
         if not base_path.exists():
             return "UNAVAILABLE", f"baseline checkpoint missing: {base_path}"
@@ -2138,9 +2139,6 @@ class Phase4Orchestrator:
             )
 
         # 2. Evaluate Match vs Stockfish
-        logger.info(
-            f"[EVAL CYCLE] Running {openings * 2}-game match vs Stockfish ({self.stockfish_nodes} nodes)..."
-        )
         # R-08: at 200 simulations the engine is well below its policy-value strength and
         # the match floors out against Stockfish(1000 nodes), hiding real improvement.
         # 400 sims keeps the 100-game eval affordable while restoring discrimination.
@@ -2640,6 +2638,11 @@ class Phase4Orchestrator:
         logger.info("EVENT %s: %s", tag, message)
         self._emit(event_line(tag, message))
 
+    def _effective_min_fill(self) -> int:
+        if self.min_buffer_fill > 0:
+            return self.min_buffer_fill
+        return 15 if self.is_verify_mode else 500
+
     def _print_startup_banner(self) -> None:
         """Resolved-settings banner. `*` marks deviation from defaults."""
         ckpt = self._active_checkpoint_path
@@ -2657,7 +2660,7 @@ class Phase4Orchestrator:
             if self._tb_enabled
             else "disabled (C)"
         )
-        min_fill = self.min_buffer_fill if self.min_buffer_fill > 0 else 500
+        min_fill = self._effective_min_fill()
         net_blocks = getattr(self.server.model, "num_blocks", 12) if hasattr(self, "server") else 12
         net_filters = getattr(self.server.model, "num_filters", 128) if hasattr(self, "server") else 128
         rows = [
@@ -3118,11 +3121,7 @@ class Phase4Orchestrator:
             self.last_eval_time = time.time()
 
             # Seed buffer with positions before training loop
-            min_fill = (
-                self.min_buffer_fill
-                if self.min_buffer_fill > 0
-                else (15 if self.is_verify_mode else 500)
-            )
+            min_fill = self._effective_min_fill()
             target_fill = min(min_fill, self.buffer.capacity)
             self._event(
                 "BUFFER_WAIT",
