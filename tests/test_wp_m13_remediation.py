@@ -357,19 +357,47 @@ def test_zc241_calibration_oom_preserves_prior_measurements():
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_zc245_buffer_close_called_before_rmtree():
-    """Verify scripts/profile_real_pacing.py calls buffer.close() before shutil.rmtree."""
-    source_file = Path("scripts/profile_real_pacing.py")
-    source_text = source_file.read_text(encoding="utf-8")
+def test_zc245_buffer_close_called_before_rmtree(tmp_path, monkeypatch):
+    """Verify run_paced_combined calls buffer.close() strictly before shutil.rmtree."""
+    import shutil
+    from scripts import profile_real_pacing
 
-    # Verify both calls exist in the source code
-    assert "buffer.close()" in source_text
-    assert "shutil.rmtree" in source_text
+    monkeypatch.chdir(tmp_path)
+    events: list[str] = []
+    real_rmtree = shutil.rmtree
 
-    # Verify buffer.close() precedes shutil.rmtree
-    close_idx = source_text.find("buffer.close()")
-    rmtree_idx = source_text.find("shutil.rmtree")
-    assert close_idx < rmtree_idx, "buffer.close() must be called strictly before shutil.rmtree"
+    class _FakeBuffer:
+        total_added = 0
+        size = 0
+
+        def close(self):
+            assert (tmp_path / "data" / "tmp_paced_buf").exists()
+            events.append("close")
+
+    fake_buffer = _FakeBuffer()
+
+    def spy_rmtree(path, *args, **kwargs):
+        events.append("rmtree")
+        return real_rmtree(path, *args, **kwargs)
+
+    fake_server = mock.MagicMock()
+    fake_server.get_window_stats.return_value = (1.0, 1.0, 0.5)
+    fake_worker = mock.MagicMock()
+    fake_worker.live_simulations = 0
+
+    with (
+        mock.patch.object(profile_real_pacing, "InferenceServer", return_value=fake_server),
+        mock.patch.object(profile_real_pacing, "DirectInferenceClient"),
+        mock.patch.object(profile_real_pacing, "ReplayBuffer", return_value=fake_buffer),
+        mock.patch.object(profile_real_pacing, "SelfPlayWorker", return_value=fake_worker),
+        mock.patch.object(profile_real_pacing, "ChessNet"),
+        mock.patch.object(profile_real_pacing, "RLTrainer"),
+        mock.patch.object(profile_real_pacing, "seed_replay_buffer"),
+        mock.patch.object(shutil, "rmtree", side_effect=spy_rmtree),
+    ):
+        profile_real_pacing.run_paced_combined(concurrency=1, duration_sec=0.0)
+
+    assert events == ["close", "rmtree"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -377,13 +405,30 @@ def test_zc245_buffer_close_called_before_rmtree():
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_zc246_metrics_tracker_passed_inference_server():
-    """Verify SoakTestOrchestrator passes self.server to MetricsTracker."""
-    source_file = Path("scripts/soak_test_runner.py")
-    source_text = source_file.read_text(encoding="utf-8")
+def test_zc246_metrics_tracker_passed_inference_server(tmp_path):
+    """Verify SoakTestOrchestrator wires self.server into the real MetricsTracker."""
+    from scripts.soak_test_runner import SoakTestOrchestrator
 
-    # Check for inference_server=self.server in MetricsTracker instantiation
-    assert "inference_server=self.server" in source_text
+    ckpt_dir = tmp_path / "checkpoints_soak"
+    ckpt_dir.mkdir(parents=True)
+    log_dir = tmp_path / "runs_soak"
+    log_dir.mkdir(parents=True)
+
+    with (
+        mock.patch("scripts.soak_test_runner.ReplayBuffer"),
+        mock.patch("scripts.soak_test_runner.InferenceServer") as mock_server_cls,
+        mock.patch("scripts.soak_test_runner.DirectInferenceClient"),
+        mock.patch("scripts.soak_test_runner.SelfPlayWorker"),
+        mock.patch("scripts.soak_test_runner.ChessNet"),
+        mock.patch("scripts.soak_test_runner.RLTrainer"),
+    ):
+        orch = SoakTestOrchestrator(
+            checkpoint_dir=str(ckpt_dir),
+            log_dir=str(log_dir),
+            resume=False,
+        )
+        assert orch.metrics_tracker.inference_server is mock_server_cls.return_value
+        assert orch.metrics_tracker.inference_server is orch.server
 
 
 # ─────────────────────────────────────────────────────────────────────────────
