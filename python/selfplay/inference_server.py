@@ -825,52 +825,69 @@ def run_inference_server_process(
                 except RuntimeError as e:
                     if "out of memory" not in str(e).lower():
                         raise
-                    logger.exception("CUDA OOM in predict_batch; emptying cache")
+                    logger.warning("CUDA OOM in predict_batch; emptying cache and retrying batch once")
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
 
-                    # ZC-081: Drain the entire pending queue and signal error sentinels to all queued requests
-                    drained_from_queue: List[Tuple[int, Any, int]] = []
-                    stop_received = False
-                    while True:
-                        try:
-                            msg = request_queue.get_nowait()
-                            if msg is None or msg == "STOP":
-                                stop_received = True
+                    try:
+                        if pass_mlh:
+                            prediction = predict_batch(batch_inputs, return_moves_left=True)
+                        else:
+                            prediction = predict_batch(batch_inputs)
+                        if len(prediction) == 4:
+                            p_np, w_np, version, ml_np = prediction
+                        else:
+                            p_np, w_np, version = prediction
+                            ml_np = None
+                    except RuntimeError as retry_err:
+                        if "out of memory" not in str(retry_err).lower():
+                            raise
+                        logger.exception("CUDA OOM persisted on retry; failing pending requests")
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+
+                        # ZC-081: Drain the entire pending queue and signal error sentinels to all queued requests
+                        drained_from_queue: List[Tuple[int, Any, int]] = []
+                        stop_received = False
+                        while True:
+                            try:
+                                msg = request_queue.get_nowait()
+                                if msg is None or msg == "STOP":
+                                    stop_received = True
+                                    break
+                                drained_from_queue.append(msg)
+                            except queue.Empty:
                                 break
-                            drained_from_queue.append(msg)
-                        except queue.Empty:
+
+                        shm_pool.versions[current_batch_slots] = -1
+
+                        for req in pending_requests:
+                            w_id = req["worker_id"]
+                            r_id = req["req_id"]
+                            s_idx = [int(s) for s in req["slot_indices"] if 0 <= int(s) < capacity]
+                            if not s_idx:
+                                continue
+                            shm_pool.versions[s_idx] = -1
+                            shm_pool.req_ids[s_idx] = r_id
+                            if w_id in worker_events:
+                                worker_events[w_id].set()
+
+                        for w_id, s_indices, r_id in drained_from_queue:
+                            # Bound-check queued slot indices before touching the
+                            # shared pool (ZC-194).
+                            s_list = [int(s) for s in list(s_indices) if 0 <= int(s) < capacity]
+                            if not s_list:
+                                continue
+                            shm_pool.versions[s_list] = -1
+                            shm_pool.req_ids[s_list] = r_id
+                            if w_id in worker_events:
+                                worker_events[w_id].set()
+
+                        pending_requests = []
+                        first_arrival_time = None
+                        if stop_received:
                             break
-
-                    shm_pool.versions[current_batch_slots] = -1
-
-                    for req in pending_requests:
-                        w_id = req["worker_id"]
-                        r_id = req["req_id"]
-                        s_idx = [int(s) for s in req["slot_indices"] if 0 <= int(s) < capacity]
-                        if not s_idx:
-                            continue
-                        shm_pool.versions[s_idx] = -1
-                        shm_pool.req_ids[s_idx] = r_id
-                        if w_id in worker_events:
-                            worker_events[w_id].set()
-
-                    for w_id, s_indices, r_id in drained_from_queue:
-                        # Bound-check queued slot indices before touching the
-                        # shared pool (ZC-194).
-                        s_list = [int(s) for s in list(s_indices) if 0 <= int(s) < capacity]
-                        if not s_list:
-                            continue
-                        shm_pool.versions[s_list] = -1
-                        shm_pool.req_ids[s_list] = r_id
-                        if w_id in worker_events:
-                            worker_events[w_id].set()
-
-                    pending_requests = []
-                    first_arrival_time = None
-                    if stop_received:
-                        break
-                    continue
+                        continue
 
                 # Write results back to shared memory
                 shm_pool.policy[current_batch_slots] = p_np
