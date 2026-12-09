@@ -465,4 +465,4 @@ def test_replay_buffer_tactical_metadata_resumability(tmp_path):
         capacity=100,
         create_new=False,
     )
-    assert getattr(buf2, "saved_tactical_pool_size", 0) == 1
+    assert getattr(buf2, "tactical_pool_size", 0) == 1

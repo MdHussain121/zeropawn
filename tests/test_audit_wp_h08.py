@@ -232,7 +232,7 @@ def test_zc_087_select_resume_checkpoint_rejects_failed(tmp_path):
     model = ChessNet(num_blocks=2, num_filters=32)
     opt = torch.optim.SGD(model.parameters(), lr=0.01)
 
-    def save_test_ckpt(step: int, run_state: str, name: str) -> Path:
+    def save_test_ckpt(step: int, run_state: str, name: str, run_id: str = "test_run") -> Path:
         p = ckpt_dir / name
         torch.save(
             {
@@ -249,7 +249,7 @@ def test_zc_087_select_resume_checkpoint_rejects_failed(tmp_path):
                 "optimizer_state_dict": opt.state_dict(),
                 "run_metadata": {
                     "run_state": run_state,
-                    "run_id": "test_run",
+                    "run_id": run_id,
                     "step": step,
                 },
             },
@@ -259,7 +259,9 @@ def test_zc_087_select_resume_checkpoint_rejects_failed(tmp_path):
 
     ckpt_100 = save_test_ckpt(100, RUN_STATE_COMPLETED, "phase4_ckpt_v1_step100.pt")
     ckpt_200 = save_test_ckpt(200, RUN_STATE_COMPLETED, "phase4_ckpt_v2_step200.pt")
-    ckpt_300_failed = save_test_ckpt(300, RUN_STATE_FAILED, "phase4_ckpt_v3_step300.pt")
+    ckpt_300_failed = save_test_ckpt(
+        300, RUN_STATE_FAILED, "phase4_ckpt_v3_step300.pt", run_id="failed_run"
+    )
 
     orchestrator = object.__new__(Phase4Orchestrator)
     orchestrator.checkpoint_dir = ckpt_dir

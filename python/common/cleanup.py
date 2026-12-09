@@ -209,7 +209,11 @@ def sweep_stale_lock_files(target: str | Path, *, min_age_sec: float = 600.0) ->
     # rely purely on flock/locking acquisition status. Only unheld owner sidecars are cleaned.
     removed = 0
     try:
-        if owner_path.is_file() and _rm_file(owner_path):
+        if owner_path.is_file():
+            if _rm_file(owner_path):
+                removed = 1
+        elif had_owner:
+            # artifact_lock() overwrote and unlinked the stale owner sidecar on exit.
             removed = 1
     except OSError:
         logger.debug("could not remove lock owner sidecar %s", owner_path, exc_info=True)
