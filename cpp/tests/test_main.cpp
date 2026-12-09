@@ -239,6 +239,147 @@ void test_connect4() {
     auto res = mcts.search(c4_mcts, 50, dummy_c4_eval);
     TEST_CHECK(res.best_action == 0, "MCTS must find winning column 0 in Connect 4");
 
+    // REM-02: apply_action on a finished game must raise std::invalid_argument.
+    bool raised_after_win = false;
+    try {
+        c4.apply_action(2);
+    } catch (const std::invalid_argument&) {
+        raised_after_win = true;
+    }
+    TEST_CHECK(raised_after_win, "apply_action on finished Connect4 must raise");
+    TEST_CHECK(c4.legal_actions().empty(), "legal_actions empty after Connect4 win");
+
+    // Horizontal win (both branch ends: winning at right end col 3, and at left end col 0).
+    {
+        zeropawn::Connect4 h_right;
+        h_right.apply_action(0); h_right.apply_action(0);
+        h_right.apply_action(1); h_right.apply_action(1);
+        h_right.apply_action(2); h_right.apply_action(2);
+        TEST_CHECK(!h_right.is_terminal(), "Horizontal 3-in-a-row not terminal");
+        h_right.apply_action(3);
+        TEST_CHECK(h_right.is_terminal() && h_right.winner() == 1, "Horizontal win at right end");
+        TEST_CHECK(h_right.terminal_value() == -1.0f, "Horizontal win terminal_value -1");
+
+        zeropawn::Connect4 h_left;
+        h_left.apply_action(3); h_left.apply_action(3);
+        h_left.apply_action(2); h_left.apply_action(2);
+        h_left.apply_action(1); h_left.apply_action(1);
+        h_left.apply_action(0);
+        TEST_CHECK(h_left.is_terminal() && h_left.winner() == 1, "Horizontal win at left end");
+    }
+
+    // Diagonal up-right win (dir {1, 1}: (0,0),(1,1),(2,2),(3,3)), both ends.
+    {
+        zeropawn::Connect4 du_top;
+        du_top.apply_action(0); // P1 (0,0)
+        du_top.apply_action(1); // P2 (0,1)
+        du_top.apply_action(1); // P1 (1,1)
+        du_top.apply_action(2); // P2 (0,2)
+        du_top.apply_action(2); // P1 (1,2)
+        du_top.apply_action(3); // P2 (0,3)
+        du_top.apply_action(2); // P1 (2,2)
+        du_top.apply_action(3); // P2 (1,3)
+        du_top.apply_action(6); // P1 filler
+        du_top.apply_action(3); // P2 (2,3)
+        TEST_CHECK(!du_top.is_terminal(), "Diagonal up-right 3 not terminal");
+        du_top.apply_action(3); // P1 (3,3) -> win!
+        TEST_CHECK(du_top.is_terminal() && du_top.winner() == 1, "Diagonal up-right win at top-right");
+
+        // Winning at bottom-left end (0,0) after (1,1),(2,2),(3,3) are placed.
+        zeropawn::Connect4 du_bot;
+        du_bot.apply_action(1); // P1 (0,1)
+        du_bot.apply_action(1); // P2 (1,1)
+        du_bot.apply_action(2); // P1 (0,2)
+        du_bot.apply_action(2); // P2 (1,2)
+        du_bot.apply_action(3); // P1 (0,3)
+        du_bot.apply_action(2); // P2 (2,2)
+        du_bot.apply_action(3); // P1 (1,3)
+        du_bot.apply_action(3); // P2 (2,3)
+        du_bot.apply_action(6); // P1 filler
+        du_bot.apply_action(3); // P2 (3,3)
+        du_bot.apply_action(6); // P1 filler
+        du_bot.apply_action(0); // P2 (0,0) -> win!
+        TEST_CHECK(du_bot.is_terminal() && du_bot.winner() == 2, "Diagonal up-right win at bottom-left");
+    }
+
+    // Diagonal down-right win (dir {1, -1}: (3,0),(2,1),(1,2),(0,3)), both ends.
+    {
+        zeropawn::Connect4 dd_top;
+        dd_top.apply_action(3); // P1 (0,3)
+        dd_top.apply_action(2); // P2 (0,2)
+        dd_top.apply_action(2); // P1 (1,2)
+        dd_top.apply_action(1); // P2 (0,1)
+        dd_top.apply_action(1); // P1 (1,1)
+        dd_top.apply_action(0); // P2 (0,0)
+        dd_top.apply_action(1); // P1 (2,1)
+        dd_top.apply_action(0); // P2 (1,0)
+        dd_top.apply_action(6); // P1 filler
+        dd_top.apply_action(0); // P2 (2,0)
+        TEST_CHECK(!dd_top.is_terminal(), "Diagonal down-right 3 not terminal");
+        dd_top.apply_action(0); // P1 (3,0) -> win!
+        TEST_CHECK(dd_top.is_terminal() && dd_top.winner() == 1, "Diagonal down-right win at top-left");
+
+        zeropawn::Connect4 dd_bot;
+        dd_bot.apply_action(2); // P1 (0,2)
+        dd_bot.apply_action(2); // P2 (1,2)
+        dd_bot.apply_action(1); // P1 (0,1)
+        dd_bot.apply_action(1); // P2 (1,1)
+        dd_bot.apply_action(0); // P1 (0,0)
+        dd_bot.apply_action(1); // P2 (2,1)
+        dd_bot.apply_action(0); // P1 (1,0)
+        dd_bot.apply_action(0); // P2 (2,0)
+        dd_bot.apply_action(6); // P1 filler
+        dd_bot.apply_action(0); // P2 (3,0)
+        dd_bot.apply_action(6); // P1 filler
+        dd_bot.apply_action(3); // P2 (0,3) -> win!
+        TEST_CHECK(dd_bot.is_terminal() && dd_bot.winner() == 2, "Diagonal down-right win at bottom-right");
+    }
+
+    // Full-board draw (42 moves, no 4-in-a-row).
+    {
+        zeropawn::Connect4 draw_g;
+        const int two_row_seq[14] = {0, 2, 1, 3, 4, 6, 5, 0, 2, 1, 3, 4, 6, 5};
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int m : two_row_seq) {
+                draw_g.apply_action(m);
+            }
+        }
+        TEST_CHECK(draw_g.is_terminal(), "Full 42-cell board must be terminal");
+        TEST_CHECK(draw_g.winner() == -1, "Full board with no 4-in-a-row must have winner() == -1");
+        TEST_CHECK(draw_g.terminal_value() == 0.0f, "Draw terminal_value must be 0.0f");
+        TEST_CHECK(draw_g.legal_actions().empty(), "Draw must have empty legal_actions");
+        bool raised_on_draw = false;
+        try {
+            draw_g.apply_action(0);
+        } catch (const std::invalid_argument&) {
+            raised_on_draw = true;
+        }
+        TEST_CHECK(raised_on_draw, "apply_action on drawn game must raise");
+    }
+
+    // encode_state (own/opp/turn plane semantics) and clone() deep-copy independence.
+    {
+        zeropawn::Connect4 enc;
+        enc.apply_action(3); // P1 at (0,3), now P2 to move
+        std::vector<float> buf(3 * 42, -1.0f);
+        enc.encode_state(buf.data());
+        // Current player is P2: own=P2 (none yet), opp=P1 at (0,3)=idx 3, turn_val=1.0f
+        TEST_CHECK(buf[0 * 42 + 3] == 0.0f, "encode_state plane 0 empty at opp cell");
+        TEST_CHECK(buf[1 * 42 + 3] == 1.0f, "encode_state plane 1 marks opponent cell (0,3)");
+        TEST_CHECK(buf[2 * 42 + 0] == 1.0f, "encode_state plane 2 is 1.0f for Player 2");
+
+        auto cloned = enc.clone();
+        TEST_CHECK(cloned->get_hash() == enc.get_hash(), "clone preserves hash");
+        cloned->apply_action(2); // P2 moves on clone
+        TEST_CHECK(enc.cell(0, 2) == 0, "mutating clone does not mutate original");
+        TEST_CHECK(enc.current_player() == 2, "original current_player unchanged after clone move");
+        enc.apply_action(4); // P2 moves on original
+        enc.encode_state(buf.data()); // Now P1 to move: turn_val=0.0f, own=P1 at (0,3)
+        TEST_CHECK(buf[0 * 42 + 3] == 1.0f, "encode_state plane 0 marks own cell (0,3) for P1");
+        TEST_CHECK(buf[1 * 42 + 4] == 1.0f, "encode_state plane 1 marks opp cell (0,4) for P1");
+        TEST_CHECK(buf[2 * 42 + 0] == 0.0f, "encode_state plane 2 is 0.0f for Player 1");
+    }
+
     std::cout << "[PASS] test_connect4\n";
 }
 
