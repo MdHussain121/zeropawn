@@ -47,9 +47,33 @@ DEFAULT_BINS = [
 MAX_THEME_SHARE = 0.12
 
 
-def bin_index(rating: int, lo: int, hi: int) -> int | None:
-    for i, (blo, bhi, _share) in enumerate(DEFAULT_BINS):
-        _ = (lo, hi)
+def build_bins(lo: int, hi: int) -> list[tuple[int, int, float]]:
+    """Return (blo, bhi, share) rating bins spanning [lo, hi] inclusive."""
+    if lo > hi:
+        raise ValueError(f"min_rating ({lo}) must be <= max_rating ({hi})")
+    if lo == 1100 and hi == 2400:
+        return list(DEFAULT_BINS)
+    if hi - lo < len(DEFAULT_BINS):
+        return [(lo, hi + 1, 1.0)]
+    base_lo, base_span = 1100, 2400 - 1100
+    scaled: list[tuple[int, int, float]] = []
+    for i, (blo, bhi, share) in enumerate(DEFAULT_BINS):
+        s_lo = lo if i == 0 else scaled[-1][1]
+        s_hi = hi + 1 if i == len(DEFAULT_BINS) - 1 else lo + round((bhi - base_lo) * (hi - lo) / base_span)
+        if s_hi <= s_lo:
+            s_hi = s_lo + 1
+        scaled.append((s_lo, s_hi, share))
+    return scaled
+
+
+def bin_index(
+    rating: int,
+    lo: int,
+    hi: int,
+    bins: list[tuple[int, int, float]] | None = None,
+) -> int | None:
+    active_bins = bins if bins is not None else build_bins(lo, hi)
+    for i, (blo, bhi, _share) in enumerate(active_bins):
         if blo <= rating < bhi:
             return i
     return None
@@ -77,7 +101,8 @@ def fetch_tactics(
             print(f"Excluding eval-set puzzles from {p.name}: {len(exclude)} ids so far")
         except OSError as e:
             print(f"WARNING: cannot read exclusion CSV {p}: {e}")
-    quotas = [int(target_count * share) for _, _, share in DEFAULT_BINS]
+    bins = build_bins(min_rating, max_rating)
+    quotas = [int(target_count * share) for _, _, share in bins]
     quotas[-1] += target_count - sum(quotas)  # fix rounding
     filled = [0] * len(quotas)
     theme_counts: Counter = Counter()
@@ -120,7 +145,7 @@ def fetch_tactics(
                 continue
             if rd > max_rd or pop < min_popularity or plays < min_plays:
                 continue
-            b = bin_index(rating, min_rating, max_rating)
+            b = bin_index(rating, min_rating, max_rating, bins=bins)
             if b is None or filled[b] >= quotas[b]:
                 continue
             # theme diversity cap (checked against dominant theme)

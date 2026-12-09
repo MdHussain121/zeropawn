@@ -159,4 +159,57 @@ def test_s18_f04_head_to_head_excludes_engine_failure_pairs() -> None:
     assert excluded_pairs == 2
 
 
+def test_s18_f06_fetch_tactics_respects_custom_rating_band(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S18-F06: bin_index and fetch_tactics must derive bins from min_rating/max_rating."""
+    import io
+    import zstandard
+    import scripts.fetch_tactics as ft
+
+    # Custom band completely outside DEFAULT_BINS (1100-2400)
+    assert ft.bin_index(900, 800, 1050) is not None
+    assert ft.bin_index(2600, 2400, 2800) is not None
+
+    with pytest.raises(ValueError, match="min_rating"):
+        ft.fetch_tactics(tmp_path / "bad.csv", target_count=10, min_rating=1800, max_rating=1200)
+
+    # 10 puzzles spread across [800, 1050] with distinct themes so MAX_THEME_SHARE (12% -> 1) allows all
+    puzzles = [
+        (810, "fork"),
+        (870, "pin"),
+        (890, "skewer"),
+        (930, "deflection"),
+        (950, "attraction"),
+        (970, "clearance"),
+        (990, "discoveredAttack"),
+        (1005, "doubleCheck"),
+        (1025, "backRankMate"),
+        (1045, "smotheredMate"),
+    ]
+    rows_str = "\n".join(
+        f"p{i},fen{i},e2e4,{r},60,80,100,{t},u{i},," for i, (r, t) in enumerate(puzzles)
+    )
+    csv_text = (
+        "PuzzleId,FEN,Moves,Rating,RatingDeviation,Popularity,NbPlays,Themes,GameUrl,OpeningTags,DailyDate\n"
+        + rows_str
+        + "\n"
+    )
+    compressed = zstandard.ZstdCompressor().compress(csv_text.encode("utf-8"))
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setattr(ft.urllib.request, "urlopen", lambda *a, **kw: _FakeResp(compressed))
+    out_csv = tmp_path / "tactics.csv"
+    ft.fetch_tactics(out_csv, target_count=10, min_rating=800, max_rating=1050)
+    lines = out_csv.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 11  # header + 10 puzzles
+
+
+
 
