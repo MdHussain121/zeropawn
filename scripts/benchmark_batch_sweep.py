@@ -193,7 +193,6 @@ def benchmark_mcts_search_sweep(
         b_times = []
         b_actions = []
         b_values = []
-        vram_start = torch.cuda.memory_allocated() if device.type == "cuda" else 0
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
 
