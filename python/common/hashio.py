@@ -43,10 +43,14 @@ def git_commit(
     cmd = ["git"]
     if repo_root is not None:
         cmd.extend(["-C", str(repo_root)])
-    cmd.extend(["rev-parse", "--short" if short else "HEAD", "HEAD"])
+    cmd.append("rev-parse")
+    if short:
+        cmd.append("--short")
+    cmd.append("HEAD")
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        text = out.stdout.strip()
+        lines = out.stdout.splitlines()
+        text = lines[0].strip() if lines else ""
         return text if text else "unknown"
     except (OSError, ValueError, subprocess.SubprocessError):
         return "unknown"

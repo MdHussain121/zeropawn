@@ -278,12 +278,20 @@ class QuarantineManager:
             )
 
         computed_sha256 = compute_file_sha256(self.baseline_checkpoint)
-        expected_prefix = getattr(self, "expected_baseline_prefix", EXPECTED_BASELINE_HASH_PREFIX)
-        if not computed_sha256.lower().startswith(expected_prefix.lower()):
-            return False, (
-                f"Baseline SHA-256 prefix mismatch! Computed: {computed_sha256}, "
-                f"Expected prefix: {expected_prefix}"
-            )
+        expected_sha256 = getattr(self, "expected_baseline_sha256", "")
+        if expected_sha256:
+            if computed_sha256.lower() != expected_sha256.lower():
+                return False, (
+                    f"Baseline SHA-256 mismatch! Computed: {computed_sha256}, "
+                    f"Expected: {expected_sha256}"
+                )
+        else:
+            expected_prefix = getattr(self, "expected_baseline_prefix", EXPECTED_BASELINE_HASH_PREFIX)
+            if not computed_sha256.lower().startswith(expected_prefix.lower()):
+                return False, (
+                    f"Baseline SHA-256 prefix mismatch! Computed: {computed_sha256}, "
+                    f"Expected prefix: {expected_prefix}"
+                )
 
         return True, computed_sha256
 

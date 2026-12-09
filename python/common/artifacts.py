@@ -37,6 +37,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -255,6 +256,18 @@ def assert_safe_artifact_destination(
     return resolved
 
 
+def _unique_tmp_path(resolved: Path) -> Path:
+    """Return a per-writer unique temporary path in *resolved.parent*."""
+    return resolved.with_name(f"{resolved.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+
+
+def _cleanup_tmp_path(tmp: Path) -> None:
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("Failed to clean up temp file %s", tmp)
+
+
 def atomic_write_text(
     path: Union[str, Path],
     text: str,
@@ -262,22 +275,30 @@ def atomic_write_text(
     ticket: Optional[ProductionWriteTicket] = None,
     encoding: str = "utf-8",
 ) -> Path:
-    """Write text atomically (tmp + fsync + os.replace + dir fsync)."""
+    """Write text atomically (unique tmp + fsync + os.replace + dir fsync).
+
+    Callers requiring strict serialization across concurrent writers to the
+    same destination should hold :func:`artifact_lock`.
+    """
     resolved = assert_safe_artifact_destination(path, ticket=ticket, what="record")
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    tmp = resolved.with_name(resolved.name + ".tmp")
+    tmp = _unique_tmp_path(resolved)
     # newline="": write the caller's line endings verbatim. The default text
     # mode translates "\n" to "\r\n" on Windows, which silently rewrote
     # LF-tracked records (docs/checkpoint_registry.json and its staged copy)
     # with CRLF and tripped the repository's byte-equality drift pins.
-    with open(tmp, "w", encoding=encoding, newline="") as fh:
-        fh.write(text)
-        fh.flush()
-        try:
-            os.fsync(fh.fileno())
-        except OSError:
-            logger.debug("fsync failed for %s", tmp)
-    os.replace(tmp, resolved)
+    try:
+        with open(tmp, "w", encoding=encoding, newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                logger.debug("fsync failed for %s", tmp)
+        os.replace(tmp, resolved)
+    except BaseException:
+        _cleanup_tmp_path(tmp)
+        raise
     _fsync_dir(resolved.parent)
     return resolved
 
@@ -305,7 +326,11 @@ def atomic_torch_save(
     arch: Optional[tuple[int, int]] = None,
     allow_arch_change: bool = False,
 ) -> Path:
-    """Write torch checkpoint state atomically (tmp file, fsync, replace, dir fsync) (ZC-097)."""
+    """Write torch checkpoint state atomically (unique tmp, fsync, replace, dir fsync) (ZC-097).
+
+    Callers requiring strict serialization across concurrent writers to the
+    same destination should hold :func:`artifact_lock`.
+    """
     import torch
 
     resolved = assert_safe_artifact_destination(
@@ -316,20 +341,24 @@ def atomic_torch_save(
         what="checkpoint",
     )
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = resolved.with_name(resolved.name + ".tmp")
-    torch.save(state, tmp_path)
+    tmp_path = _unique_tmp_path(resolved)
     try:
-        fd = os.open(str(tmp_path), os.O_RDWR)
-    except OSError:
-        logger.debug("Could not open tmp checkpoint for fsync: %s", tmp_path)
-    else:
+        torch.save(state, tmp_path)
         try:
-            os.fsync(fd)
+            fd = os.open(str(tmp_path), os.O_RDWR)
         except OSError:
-            logger.debug("fsync failed for %s", tmp_path)
-        finally:
-            os.close(fd)
-    os.replace(tmp_path, resolved)
+            logger.debug("Could not open tmp checkpoint for fsync: %s", tmp_path)
+        else:
+            try:
+                os.fsync(fd)
+            except OSError:
+                logger.debug("fsync failed for %s", tmp_path)
+            finally:
+                os.close(fd)
+        os.replace(tmp_path, resolved)
+    except BaseException:
+        _cleanup_tmp_path(tmp_path)
+        raise
     _fsync_dir(resolved.parent)
     return resolved
 
