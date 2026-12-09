@@ -9,7 +9,7 @@
 
 **ZeroPawn** is an end-to-end AlphaZero-style chess reinforcement learning platform and chess engine designed for high throughput, reproducibility, and robust evaluation on consumer hardware.
 
-ZeroPawn pairs an optimized C++17 bitboard chess engine and Monte Carlo Tree Search (MCTS) core with a PyTorch dual-head Residual Neural Network (`ChessNet`). It incorporates an asynchronous batched inference server, memory-mapped replay buffers with dynamic human data tapering, Syzygy endgame tablebase adjudication, Stockfish calibration baselines, and a comprehensive Rich terminal CLI (124 executable commands; 88 curated operations across 10 functional categories).
+ZeroPawn pairs an optimized C++17 bitboard chess engine and Monte Carlo Tree Search (MCTS) core with a PyTorch dual-head Residual Neural Network (`ChessNet`). It incorporates an asynchronous batched inference server, memory-mapped replay buffers with dynamic human data tapering, Syzygy endgame tablebase adjudication, Stockfish calibration baselines, and a comprehensive Rich terminal CLI (124 executable commands; 89 curated operations across 10 functional categories).
 
 ---
 
@@ -111,7 +111,7 @@ Once installed, verify the entire hardware and software stack with built-in tele
 # 3. Python <-> C++ binding compatibility test:
 python cli.py build compat
 
-# 4. Native C++ engine tests (23 test functions in one native test binary):
+# 4. Native C++ engine tests (33 test functions in one native test binary):
 .\zeropawn.cmd build test
 
 # 5. Supervised learning 10-step smoke test:
@@ -133,14 +133,12 @@ ZeroPawn's v2 SE-ResNet (`ChessNet`, 12 residual blocks, 128 filters, 32 input p
 
 Trained on a **38.359 GB** Stockfish-WDL dataset (`4,262,658` train / `63,996` val / `31,339` test positions from `elite_2400_40gb.pgn`, `nodes=2000`, `UCI_ShowWDL=True`, `blend_weight=0.5`):
 
-| Model | Path | Test Top-1 / Top-3 | Val Loss | Size | Strength & Notes |
+| Model | Path | Test Top-1 / Top-3 | Val Loss | Size | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **32p 5-Epoch Upgraded (`v0.2.0` candidate)** | `models/checkpoints_scaled_5ep/best_model.pt` | **46.77% / 75.52%** | **2.0851** *(ep5)* | 49.92 MB | Saved at `epoch=4, step=33304` (`brier=0.2159`). At `3,200` batched MCTS sims (`batch_size=16`, `--reuse-tree`, `--no-book`): **5W–1D–3L (+1 cap, 62.5% paired, ~2788.7 Elo)** vs 100k-node Stockfish 2700; **89.00%** on Lichess 1200–1600 puzzles. |
-| **32p 1-Epoch Baseline** | `models/checkpoints_ep1_safe/best_model.pt` | 43.85% / 71.71% | 2.2409 | 49.92 MB | Saved at `epoch=1, step=8326` (`brier=0.2290`). **20W–0D–0L (100.0%)** vs Stockfish 1320 (`100` serial MCTS sims). |
+| **32p 5-Epoch Upgraded (`v0.2.0` candidate)** | `models/checkpoints_scaled_5ep/best_model.pt` | **46.77% / 75.52%** | **2.0846** *(ep4)* | 49.92 MB | Best-val save at `epoch=4, step=33304` (not final step; `ckpt-12` in `docs/checkpoint_registry.json`). Registry val metrics: `total_loss=2.085`, `policy_loss=1.679`, `wdl_loss=0.813`, `top1=46.88%`, `top3=75.27%`. No SPRT/Elo claim attached. |
 
 #### Checksums (32-Plane v2)
 - **5-Epoch Upgraded (`best_model.pt`):** `SHA-256: 92F88D75A4C02CB8FF66007F6EF2A8560A38F72C15262C2DF75FFE73156C0FF9`
-- **1-Epoch Baseline (`best_model.pt`):** `SHA-256: ADA1900D2BE38A318CCC9FA4B72EA812BBD4F8AFADA54D3F7B8F786444678846`
 
 ### Legacy `v0.1.0` Release Assets (19-Plane, Superseded)
 
@@ -210,7 +208,7 @@ zeropawn eval baseline --elo 1500 --openings 50 --sims 800
 
 ## 📚 Core CLI Workflows & Interactive Discovery
 
-ZeroPawn provides an exhaustive Rich terminal CLI spanning 124 executable commands and 460+ arguments across 10 functional categories (90 curated operations in the operations registry).
+ZeroPawn provides an exhaustive Rich terminal CLI spanning 124 executable commands and 460+ arguments across 10 functional categories (89 curated operations in the operations registry).
 
 ### Interactive Discovery & Argument Builders
 Explore and configure all supported commands and combinations directly from your terminal:
