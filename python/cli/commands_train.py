@@ -540,8 +540,8 @@ def register_parser(subparsers: argparse._SubParsersAction) -> None:
         default=1.0,
         metavar="MS",
         help=(
-            "IGNORED (no-op compatibility flag kept for interface stability; "
-            "default: 1.0)"
+            "Maximum wait time in milliseconds for the self-play inference batch "
+            "aggregator before flushing a partial batch (default: 1.0)"
         ),
     )
     parser.add_argument(
@@ -1780,11 +1780,20 @@ def run_training(args: argparse.Namespace) -> int:
     )
 
     try:
-        sf_path = str(resolve_stockfish(None) or safe_resolve("tools/stockfish.exe"))
+        resolved_sf = resolve_stockfish(None)
     except (ValueError, FileNotFoundError) as e:
         return _fail(
-            str(e), "stockfish binary not found", "install tools/stockfish.exe, then see LOG"
+            str(e),
+            "stockfish binary not found",
+            "install Stockfish (e.g. tools/stockfish.exe or on PATH), then see LOG",
         )
+    if resolved_sf is None or not Path(resolved_sf).is_file():
+        return _fail(
+            "Stockfish binary not found.",
+            "stockfish binary not found",
+            "install Stockfish (e.g. tools/stockfish.exe or set STOCKFISH_PATH), then see LOG",
+        )
+    sf_path = str(resolved_sf)
     puzzle_candidates = [
         # Certified disjoint eval set first (scripts/check_puzzle_overlap.py).
         "data/puzzles/eval_certified_1200_1800.csv",
