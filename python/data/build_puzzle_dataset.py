@@ -114,17 +114,17 @@ def build_puzzle_dataset(
             if not row or len(row) <= max(fen_col, moves_col):
                 continue
 
-            # Rating filtering
-            if len(row) > rating_col:
-                try:
-                    rating = int(row[rating_col])
-                    if rating < min_rating:
-                        continue
-                    if max_rating is not None and rating > max_rating:
-                        continue
-                except ValueError:
-                    # A non-integer rating must not bypass the rating band (ZC-116).
+            # Rating filtering: missing/unparseable rating must not bypass the rating band (ZC-116).
+            if len(row) <= rating_col:
+                continue
+            try:
+                rating = int(row[rating_col])
+                if rating < min_rating:
                     continue
+                if max_rating is not None and rating > max_rating:
+                    continue
+            except ValueError:
+                continue
 
             fen = row[fen_col].strip()
             move_tokens = row[moves_col].strip().split()
@@ -137,7 +137,6 @@ def build_puzzle_dataset(
             # Play opponent move to reach tactical puzzle position
             try:
                 board = chess.Board(fen)
-                start_ply = board.ply()
                 opp_move = chess.Move.from_uci(opp_move_uci)
                 if opp_move not in board.legal_moves:
                     continue
@@ -166,7 +165,6 @@ def build_puzzle_dataset(
                 )
                 continue
 
-            puzzle_fen = board.fen()
             try:
                 sol_idx = zeropawn_cpp.move_to_index(cpp_game, sol_move_uci)
                 if not (0 <= sol_idx < NUM_ACTIONS):
@@ -197,7 +195,6 @@ def build_puzzle_dataset(
             )
 
             sample = {
-                "fen": puzzle_fen,
                 "planes": planes,
                 "move_idx": int(sol_idx),
                 # Explicit policy-only semantics (audit F-08): a placeholder
@@ -206,10 +203,8 @@ def build_puzzle_dataset(
                 "outcome": OUTCOME_UNAVAILABLE,
                 "value_target": value_target,
                 "policy_dist": policy_dist,
-                # Audit ZC-011: board.ply() provides 0-indexed ply where White-to-move
-                # is always even (ply % 2 == 0) and Black-to-move is always odd,
-                # relative to the puzzle start.
-                "ply": int(board.ply() - start_ply),
+                # One opponent move was pushed from the CSV FEN; ply relative to puzzle start is 1.
+                "ply": 1,
                 "puzzle_id": puzzle_id,
                 "gid": gid,
                 "stm": 1 if board.turn == chess.WHITE else 0,

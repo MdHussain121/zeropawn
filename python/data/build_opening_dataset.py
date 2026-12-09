@@ -16,7 +16,6 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-import random
 from typing import Any, Dict, List, Union
 
 import numpy as np
@@ -24,7 +23,6 @@ import numpy as np
 import python  # noqa: F401  (ensures zeropawn_cpp + DLL paths)
 import zeropawn_cpp
 from python.data.opening_corpus import OpeningCorpus
-import python.data.fen_utils  # noqa: F401
 from python.data.build_dataset import hash_game_id
 from python.data.dataset_contract import OUTCOME_UNAVAILABLE
 from python.constants import NUM_ACTIONS, NUM_PLANES, BOARD_SIZE
@@ -37,7 +35,7 @@ def build_opening_dataset(
     output_dir: Union[str, Path],
     val_ratio: float = 0.02,
     test_ratio: float = 0.01,
-    include_all_qualified: bool = True,
+    qualified_only: bool = True,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Export opening corpus into binary train, val, and test datasets."""
@@ -69,9 +67,9 @@ def build_opening_dataset(
         # Get qualified moves
         qual_moves = []
         for uci, ev in pos.moves.items():
-            # Qualification must gate lookup: include all qualified moves,
-            # or include everything when the flag is False.
-            if include_all_qualified and ev.qualification not in ("frequency", "stockfish", "both"):
+            # Qualification must gate lookup: restrict to qualified moves when
+            # qualified_only=True, or include all moves when False.
+            if qualified_only and ev.qualification not in ("frequency", "stockfish", "both"):
                 continue
             qual_moves.append(ev)
 
@@ -157,23 +155,16 @@ def build_opening_dataset(
     sorted_line_keys = sorted(samples_by_group.keys())
     if len(sorted_line_keys) <= 1:
         single_samples = [s for group in samples_by_group.values() for s in group]
-        num_val = (
-            max(1, int(len(single_samples) * val_ratio))
-            if val_ratio > 0.0 and len(single_samples) > 1
-            else 0
-        )
-        remaining = len(single_samples) - num_val
-        num_test = (
-            max(1, int(len(single_samples) * test_ratio))
-            if test_ratio > 0.0 and remaining > 1
-            else 0
-        )
-        perm_rng = random.Random(seed)
-        shuffled = list(single_samples)
-        perm_rng.shuffle(shuffled)
-        val_samples = shuffled[:num_val]
-        test_samples = shuffled[num_val : num_val + num_test]
-        train_samples = shuffled[num_val + num_test :]
+        if single_samples and (val_ratio > 0.0 or test_ratio > 0.0):
+            logger.warning(
+                "Only %d opening-line group(s) available; keeping all %d samples in train "
+                "to prevent group leakage (val/test will be empty).",
+                len(sorted_line_keys),
+                len(single_samples),
+            )
+        train_samples = list(single_samples)
+        val_samples = []
+        test_samples = []
     else:
         val_pct = int(round(val_ratio * 100))
         test_pct = int(round(test_ratio * 100))
@@ -273,7 +264,7 @@ def build_opening_dataset(
         config={
             "val_ratio": val_ratio,
             "test_ratio": test_ratio,
-            "include_all_qualified": include_all_qualified,
+            "qualified_only": qualified_only,
             "seed": seed,
         },
         label_semantics={
@@ -375,11 +366,7 @@ def _write_dataset_split(split_dir: Path, samples: List[Dict[str, Any]], split_n
             planes_mm[i] = s["planes"]
             moves_mm[i] = np.int16(s["move_idx"])
             outcomes_mm[i] = np.uint8(s["outcome"])
-            game_ids_mm[i] = np.uint64(
-                s["gid"]
-                if "gid" in s
-                else hash_game_id(f"opening_{s.get('eco', '')}_{s.get('fen', '')}")
-            )
+            game_ids_mm[i] = np.uint64(s["gid"])
             plies_mm[i] = np.int16(s["ply"])
             stm_mm[i] = np.uint8(1 if s["side_to_move"] else 0)
             val_targets_mm[i] = s["value_target"]

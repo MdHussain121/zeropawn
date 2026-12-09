@@ -388,14 +388,15 @@ def run_filter(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Check free disk space before filtering
+    free_bytes: Optional[int] = None
     try:
         free_bytes = shutil.disk_usage(out_path.parent).free
-        if free_bytes < 100 * 1024 * 1024:
-            raise OSError(
-                f"Insufficient disk space ({free_bytes / 1e6:.1f} MB available, need >= 100 MB)"
-            )
-    except Exception as e:
+    except OSError as e:
         logger.debug("Disk usage check warning: %s", e)
+    if free_bytes is not None and free_bytes < 100 * 1024 * 1024:
+        raise OSError(
+            f"Insufficient disk space ({free_bytes / 1e6:.1f} MB available, need >= 100 MB)"
+        )
 
     tmp_out_path = out_path.with_suffix(".tmp")
     stream = open_input_stream(input_source)
@@ -415,7 +416,7 @@ def run_filter(
                 game.accept(exporter)
                 if stats.total_seen % 5000 == 0:
                     gc.collect(1)
-                if stats.total_kept % log_interval == 0:
+                if log_interval > 0 and stats.total_kept % log_interval == 0:
                     emit_report(
                         format_kv_line(
                             [

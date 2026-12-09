@@ -444,7 +444,6 @@ class SyzygySupervisionGenerator:
             if not list(board.legal_moves):
                 continue
 
-            board.fen()
             epd = board.epd(en_passant="pawns")
             if epd in seen_fens:
                 continue
@@ -616,8 +615,9 @@ class SyzygySupervisionGenerator:
                 "num_samples": 0,
                 "planes_shape": [NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
                 "split": split_name,
-                "kind": "syzygy_endgame",
+                "kind": "endgame_syzygy",
                 "schema_version": SCHEMA_VERSION,
+                "dtz_available": False,
                 "has_dtz": False,
                 "label_semantics": {
                     "role": "endgame_syzygy",
@@ -711,6 +711,12 @@ class SyzygySupervisionGenerator:
             "kind": "endgame_syzygy",
             "schema_version": SCHEMA_VERSION,
             "dtz_available": has_real_dtz,
+            "has_dtz": has_real_dtz,
+            "label_semantics": {
+                "role": "endgame_syzygy",
+                "value_targets": "3-class FIDE rule-50 (0=W, 1=D [incl. cursed/blessed], 2=L)",
+                "outcomes": "5-class raw syzygy (0=W, 1=CW, 2=D, 3=BL, 4=L)",
+            },
         }
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2)

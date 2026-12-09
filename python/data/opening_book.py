@@ -16,6 +16,7 @@ Invariants:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -32,6 +33,7 @@ DEFAULT_BOOK_PATH = Path("data/openings/curated_book.json")
 # In-memory cache of parsed (positions, metadata) keyed by (resolved_path, mtime)
 # Prevents duplicate disk reads and redundant log spam across concurrent workers
 _BOOK_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+_BOOK_CACHE_MAX_ENTRIES = 32
 
 
 def _resolve_book_path(book_path: Union[str, Path]) -> Path:
@@ -121,7 +123,9 @@ class OpeningBook:
             try:
                 cache_key = (str(self.book_path.resolve()), self.book_path.stat().st_mtime)
                 if cache_key in _BOOK_CACHE:
-                    self.positions, self.metadata = _BOOK_CACHE[cache_key]
+                    cached_pos, cached_meta = _BOOK_CACHE[cache_key]
+                    self.positions = copy.deepcopy(cached_pos)
+                    self.metadata = copy.deepcopy(cached_meta)
                     return
             except Exception:
                 cache_key = None
@@ -175,7 +179,8 @@ class OpeningBook:
                             "qualification": "frequency",
                         }
                     else:
-                        existing["frequency"] = max(existing.get("frequency", 0), int(count))
+                        # Sum frequencies across lines, consistent with OpeningCorpus (ZC-276).
+                        existing["frequency"] = existing.get("frequency", 0) + int(count)
                         if item.get("stockfish_cp") is not None:
                             existing["stockfish_cp"] = item["stockfish_cp"]
                     board.push(move)
@@ -186,7 +191,9 @@ class OpeningBook:
             self.positions = data.get("positions", {})
 
         if cache_key is not None:
-            _BOOK_CACHE[cache_key] = (self.positions, self.metadata)
+            if len(_BOOK_CACHE) >= _BOOK_CACHE_MAX_ENTRIES:
+                _BOOK_CACHE.clear()
+            _BOOK_CACHE[cache_key] = (copy.deepcopy(self.positions), copy.deepcopy(self.metadata))
 
         logger.info(
             "Loaded OpeningBook from %s (%d positions indexed)",

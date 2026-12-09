@@ -126,6 +126,9 @@ def _collect_puzzle_records(
             solver_seq = 0
             while i + 1 < len(moves) and solver_seq < max_solver_plies:
                 opp_move, sol_move = moves[i], moves[i + 1]
+                if not game.legal_moves_uci():
+                    # Normal mate/stalemate-terminated puzzle line after prior solver move.
+                    break
                 if not game.is_legal(opp_move):
                     skip_reasons["illegal_opponent_move"] += 1
                     break
@@ -547,12 +550,11 @@ def build_tactics_dataset(
     except Exception:
         for split_dir in (train_dir, val_dir, test_dir):
             if split_dir.exists():
-                for pattern in ("*.bin.part", "*.bin"):
-                    for p in split_dir.glob(pattern):
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
+                for p in split_dir.glob("*.bin.part"):
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
         raise
 
     label_semantics = {

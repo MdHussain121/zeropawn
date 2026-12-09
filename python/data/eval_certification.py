@@ -261,6 +261,9 @@ def certified_subset(
     # Deterministic order: by rating then puzzle id, so the selection is reproducible.
     candidates.sort(key=lambda r: (int(float(r["Rating"])), r.get("PuzzleId", "")))
 
+    if max_puzzles is not None and max_puzzles <= 0:
+        return []
+
     if max_puzzles is None or len(candidates) <= max_puzzles:
         return candidates
 

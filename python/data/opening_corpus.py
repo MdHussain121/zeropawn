@@ -109,6 +109,7 @@ class OpeningCorpus:
         self.records_processed: int = 0
         self.records_accepted: int = 0
         self.records_rejected: int = 0
+        self.records_filtered: int = 0
         self.validation_errors: List[str] = []
         self.quarantined_items: List[Dict[str, Any]] = []
         self.sources_manifest: Dict[str, Dict[str, Any]] = {}
@@ -299,6 +300,7 @@ class OpeningCorpus:
             raise FileNotFoundError(f"PGN file not found: {pgn_path}")
 
         games_ingested = 0
+        consecutive_errors = 0
         with open(pgn_path, "r", encoding="utf-8", errors="replace") as f:
             while True:
                 if max_games is not None and games_ingested >= max_games:
@@ -306,10 +308,15 @@ class OpeningCorpus:
                 self.records_processed += 1
                 try:
                     game = chess.pgn.read_game(f)
+                    consecutive_errors = 0
                 except Exception as e:
                     err = f"Malformed PGN game around game {games_ingested}: {e}"
                     self.validation_errors.append(err)
                     self.records_rejected += 1
+                    consecutive_errors += 1
+                    if consecutive_errors >= 100:
+                        logger.error("Aborting PGN ingest after %d consecutive read errors", consecutive_errors)
+                        break
                     continue
 
                 if game is None:
@@ -321,12 +328,15 @@ class OpeningCorpus:
                         w_raw = game.headers.get("WhiteElo", "").strip()
                         b_raw = game.headers.get("BlackElo", "").strip()
                         if not w_raw or not b_raw or w_raw == "?" or b_raw == "?":
+                            self.records_filtered += 1
                             continue
                         w_elo = int(w_raw)
                         b_elo = int(b_raw)
                         if w_elo < min_elo or b_elo < min_elo or w_elo <= 0 or b_elo <= 0:
+                            self.records_filtered += 1
                             continue
                     except (ValueError, TypeError):
+                        self.records_filtered += 1
                         continue
 
                 game_id = game.headers.get("Site", "")
@@ -419,7 +429,11 @@ class OpeningCorpus:
         for pos in self.positions.values():
             for ev in pos.moves.values():
                 counts["total_pairs"] += 1
-                freq_ok = len(ev.distinct_game_ids) >= self.min_game_frequency
+                # Synthetic catalog_* IDs must not bypass the real-game frequency gate (S12-F15).
+                real_game_count = sum(
+                    1 for gid in ev.distinct_game_ids if not str(gid).startswith("catalog_")
+                )
+                freq_ok = real_game_count >= self.min_game_frequency
                 sf_ok = False
                 if ev.stockfish_evaluated:
                     if getattr(ev, "stockfish_sound", None) is not None:

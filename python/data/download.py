@@ -106,8 +106,8 @@ def get_remote_file_size(url: str, timeout: float = 10.0) -> int:
 
 
 def check_size_limit(size_bytes: int, max_bytes: int = MAX_ALLOWED_BYTES_DEFAULT) -> bool:
-    """Check if size in bytes exceeds the allowed limit."""
-    if size_bytes > max_bytes:
+    """Check if size in bytes exceeds the allowed limit (rejects unknown negative sizes)."""
+    if size_bytes < 0 or size_bytes > max_bytes:
         return False
     return True
 
@@ -144,6 +144,11 @@ def download_file(
     print(f"Remote file size: {remote_size} bytes ({remote_size / 1e9:.2f} GB)")
 
     if not allow_over_30gb and not check_size_limit(remote_size):
+        if remote_size < 0:
+            raise ValueError(
+                "Remote file size is unknown (missing Content-Length). "
+                "Approval (allow_over_30gb=True) required to download without a size gate."
+            )
         raise ValueError(
             f"Remote file size ({remote_size / 1e9:.2f} GB) exceeds 30 GB limit. "
             "Approval required to download larger files."
@@ -220,7 +225,6 @@ def download_file(
         max_bytes if max_bytes is not None else (remote_size if remote_size > 0 else None)
     )
 
-    hasher = hashlib.sha256()
     total_downloaded = existing_bytes
     t0 = time.time()
     last_print = t0
@@ -262,7 +266,6 @@ def download_file(
                 mode = "wb"
                 total_downloaded = 0
                 existing_bytes = 0
-                hasher = hashlib.sha256()
             else:
                 raise ValueError(
                     f"Unexpected HTTP status {status} for resumed download (expected 206 or 200)."
@@ -291,7 +294,6 @@ def download_file(
                 if not chunk:
                     break
                 f_out.write(chunk)
-                hasher.update(chunk)
                 total_downloaded += len(chunk)
 
                 now = time.time()
