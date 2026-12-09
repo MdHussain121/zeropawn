@@ -44,7 +44,7 @@ from python.cli.common import (
     setup_environment,
     wait_for_enter,
 )
-from python.cli.output_context import OutputMode, set_output_mode
+from python.cli.output_context import OutputMode, get_output_mode, set_output_mode
 from python.cli.models import select_model_interactive, try_get_default_model_path
 from python.cli.operations import (
     CATEGORIES,
@@ -52,7 +52,13 @@ from python.cli.operations import (
     get_operations_by_category,
 )
 from python.cli.presets import get_preset_by_id, render_presets_table
-from python.cli.ui import COLOR_BORDER, console, print_app_banner, render_hardware_panel
+from python.cli.ui import (
+    COLOR_BORDER,
+    console,
+    err_console,
+    print_app_banner,
+    render_hardware_panel,
+)
 from python.cli.wizard import enter_custom_arguments_mode, run_configuration_wizard
 
 
@@ -1103,8 +1109,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         propagate_resolved_to_args(resolved, args, parser=parser)
 
         if getattr(args, "print_resolved", False):
-            table = resolved.summary_table()
-            console.print(table)
+            if get_output_mode() != OutputMode.PROTOCOL:
+                table = resolved.summary_table()
+                console.print(table)
 
         if hasattr(args, "func"):
             return args.func(args)
@@ -1112,13 +1119,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             parser.print_help()
             return 0
     except KeyboardInterrupt:
-        print_warning("\nOperation interrupted by user.")
+        if get_output_mode() == OutputMode.PROTOCOL:
+            err_console.print("Operation interrupted by user.", markup=False)
+        else:
+            print_warning("\nOperation interrupted by user.")
         return 130
     except Exception as e:
         logging.getLogger(__name__).exception(
             "command failed: %s", getattr(args, "command", "?")
         )
-        print_error(f"Command execution error: {e}")
+        if get_output_mode() == OutputMode.PROTOCOL:
+            err_console.print(f"Command execution error: {e}", markup=False)
+        else:
+            print_error(f"Command execution error: {e}")
         return 1
 
 
