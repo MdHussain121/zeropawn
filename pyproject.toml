@@ -91,8 +91,8 @@ ignore = ["E501", "E741", "E402"]
 known-first-party = ["python"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "PLR2004", "F401", "F841", "F541", "E402"]
-"scripts/*" = ["T201", "F401", "F841", "F541", "E402", "E701"]
+"tests/*" = ["F401", "F841", "F541", "E402"]
+"scripts/*" = ["F401", "F841", "F541", "E402", "E701"]
 "scratch/*" = ["F401", "F841", "F541", "E402"]
 
 [tool.pytest.ini_options]

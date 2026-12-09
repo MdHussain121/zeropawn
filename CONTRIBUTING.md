@@ -72,17 +72,17 @@ Before submitting changes, run both the C++ and Python test suites:
 python cli.py build test
 
 # Or via ctest:
-ctest --test-dir build_zeropawn --output-on-failure
+ctest --test-dir build/cmake-default --output-on-failure
 
 # Or directly executing the test binary:
-./build_zeropawn/cpp/zeropawn_tests.exe  # On Windows
-./build_zeropawn/cpp/zeropawn_tests      # On Linux/macOS
+./build/cmake-default/cpp/zeropawn_tests.exe  # On Windows
+./build/cmake-default/cpp/zeropawn_tests      # On Linux/macOS
 ```
 
 ### Running Python Tests
 ```bash
 # Fast test suites
-pytest -k "not slow and not soak"
+pytest -k "not slow"
 
 # Comprehensive test suite
 pytest tests/
