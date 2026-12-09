@@ -92,7 +92,10 @@ def load_puzzles(
                 continue
             opp_move = moves[0]
             sol_move = moves[1]
-            rating = int(row[3])
+            try:
+                rating = int(row[3])
+            except ValueError:
+                continue
             puzzles.append(
                 Puzzle(
                     puzzle_id=puzzle_id,
@@ -273,6 +276,8 @@ class PuzzleEvaluator:
                         break
 
                     if cand_best != expected_m:
+                        if _plays_immediate_checkmate(curr_g, cand_best):
+                            break  # alternative forced mate counts as solved (ZC-150)
                         multi_solved = False
                         break
                     curr_g.make_move_uci(cand_best)
@@ -299,6 +304,7 @@ class PuzzleEvaluator:
         """Evaluate puzzles using C++ MCTS search (deterministic, no noise)."""
         require_serial_search(self.search_mode, "PuzzleEvaluator.evaluate_mcts")
         solved = 0
+        skipped = 0
         puzzles_to_eval = select_puzzle_subset(self.puzzles, max_puzzles)
         total = len(puzzles_to_eval)
         effective_batch_size = max(
@@ -340,11 +346,13 @@ class PuzzleEvaluator:
             try:
                 g = zeropawn_cpp.ChessGame(p.fen)
             except ValueError:
+                skipped += 1
                 continue  # malformed dataset row (strict FEN gate)
             puzzle_moves = (
                 p.moves if getattr(p, "moves", None) else [p.opponent_move, p.solution_move]
             )
             if len(puzzle_moves) < 2:
+                skipped += 1
                 continue
 
             # ZC-033: Loop through all player plies; award credit only if correct at every turn
@@ -382,11 +390,13 @@ class PuzzleEvaluator:
             if solved_puzzle:
                 solved += 1
 
-        solve_rate = solved / total if total > 0 else 0.0
+        effective_total = max(0, total - skipped)
+        solve_rate = solved / effective_total if effective_total > 0 else 0.0
         return {
             "solve_rate": solve_rate,
             "solved": solved,
-            "total": total,
+            "total": effective_total,
+            "skipped": skipped,
             "search_mode": self.search_mode,
             "batch_size": effective_batch_size if self.search_mode == "batched" else 1,
         }

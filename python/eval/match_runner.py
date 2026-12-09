@@ -1411,16 +1411,16 @@ class MatchRunner:
             idx = g.get("opening_idx")
             if idx is None or idx in discarded_pairs:
                 continue
-            res = g.get("result")
             eng_white = g.get("engine_is_white")
-            if res == "1-0":
-                s = 1.0 if eng_white else 0.0
-            elif res == "0-1":
-                s = 0.0 if eng_white else 1.0
-            elif res == "1/2-1/2" and g.get("outcome_class") != "capped":
+            cls = classify_game_record(g)
+            if cls in ("decisive_win", "forfeit_win"):
+                s = 1.0
+            elif cls in ("decisive_loss", "forfeit_loss"):
+                s = 0.0
+            elif cls == "genuine_draw":
                 s = 0.5
             else:
-                s = None  # capped or incomplete
+                s = None  # capped or uncounted
             if s is not None:
                 if idx not in pairs_dict:
                     pairs_dict[idx] = {}

@@ -17,9 +17,7 @@ DEFAULT_BASELINE: Optional[float] = None
 def get_baselines_file_path() -> Path:
     """Return path to puzzle_baselines.json in repo root models directory."""
     repo_root = Path(__file__).resolve().parent.parent.parent
-    path = repo_root / "models" / "puzzle_baselines.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    return repo_root / "models" / "puzzle_baselines.json"
 
 
 def _file_sha256(path: Path) -> str:
@@ -202,6 +200,7 @@ def set_baseline_for_model(
     Writes atomically using a temporary file in the target directory and atomic replace.
     """
     path = get_baselines_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     baselines = load_baselines()
     p = Path(model_name_or_path)
     name = p.name

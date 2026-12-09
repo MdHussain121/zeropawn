@@ -373,17 +373,18 @@ class UCIEngine:
         # No clock information: fixed simulation budget (legacy behavior).
         return (max(1, self.default_sims), None, False)
 
-    def _make_abort_fn(self, deadline_ms: Optional[float]):
+    def _make_abort_fn(self, deadline_perf_s: Optional[float]):
         """Build the in-search abort predicate.
 
         Called by the C++ search approximately every 32 simulations. Returns
-        True when a stop was requested or the wall-clock deadline passed.
+        True when a stop was requested or the wall-clock deadline (in
+        ``time.perf_counter()`` seconds) passed.
         """
         stop_event = self._stop_event
 
         def abort() -> bool:
             return stop_event.is_set() or (
-                deadline_ms is not None and time.perf_counter() >= deadline_ms
+                deadline_perf_s is not None and time.perf_counter() >= deadline_perf_s
             )
 
         return abort
@@ -626,20 +627,25 @@ class UCIEngine:
     def search_and_respond(
         self,
         sims: int,
-        deadline_ms: Optional[float] = None,
+        deadline_perf_s: Optional[float] = None,
         root_moves: Optional[List[int]] = None,
         max_depth: int = 0,
+        *,
+        deadline_ms: Optional[float] = None,
     ) -> str:
         """Run MCTS search on current game state and output bestmove.
 
-        ``deadline_ms`` is a monotonic-clock timestamp; when set, the search
-        aborts at the next ~32-simulation poll after the deadline passes (or
-        immediately once :attr:`_stop_event` is set). The best move is chosen
-        from whatever tree was built, so a partial search still answers.
+        ``deadline_perf_s`` is a monotonic-clock timestamp in seconds
+        (``time.perf_counter()``); when set, the search aborts at the next
+        ~32-simulation poll after the deadline passes (or immediately once
+        :attr:`_stop_event` is set). The best move is chosen from whatever tree
+        was built, so a partial search still answers.
         """
+        if deadline_perf_s is None and deadline_ms is not None:
+            deadline_perf_s = deadline_ms
         self._require_serial_search(self.search_mode, "UCIEngine.search_and_respond")
         start = time.perf_counter()
-        abort_fn = self._make_abort_fn(deadline_ms)
+        abort_fn = self._make_abort_fn(deadline_perf_s)
 
         legal_moves = [] if self.game.is_game_over() else self.game.legal_moves_uci()
         if not legal_moves:
@@ -656,7 +662,7 @@ class UCIEngine:
         # Check opening book first if enabled. A book hit answers immediately, so
         # it must not short-circuit `go infinite`, which is explicitly waiting
         # for `stop` (ZC-174).
-        infinite_search = deadline_ms is None and sims >= 2_000_000_000
+        infinite_search = deadline_perf_s is None and sims >= 2_000_000_000
         if self.use_book and self.opening_book is not None and not infinite_search:
             # True game ply (remediation CR-07): the bare position's own ply
             # (startpos -> 0; a FEN at fullmove N -> (N-1)*2 [+1 for black])
@@ -819,7 +825,8 @@ class UCIEngine:
         A GUI needs this token to ponder at all; the engine answers with it only
         when the search actually produced a runner-up.
         """
-        second = int(getattr(res, "second_best_action", -1) or -1)
+        raw_second = getattr(res, "second_best_action", -1)
+        second = int(raw_second) if raw_second is not None else -1
         if second < 0:
             return None
         try:
@@ -932,9 +939,11 @@ class UCIEngine:
     def _search_worker(
         self,
         sims: int,
-        deadline_ms: Optional[float],
+        deadline_perf_s: Optional[float] = None,
         root_moves: Optional[List[int]] = None,
         max_depth: int = 0,
+        *,
+        deadline_ms: Optional[float] = None,
     ) -> None:
         """Thread body for ``go``: run the search and emit bestmove.
 
@@ -942,18 +951,20 @@ class UCIEngine:
         processed immediately. Any failure must still emit a bestmove so the
         GUI never waits forever.
         """
+        if deadline_perf_s is None and deadline_ms is not None:
+            deadline_perf_s = deadline_ms
         self._bestmove_emitted = False
         self._last_search_ran = False
         self._last_actual_sims = None
         self._last_eval_count = None
         t_start = time.perf_counter()
         try:
-            # The current signature accepts both (sims) and (sims, deadline_ms),
+            # The current signature accepts both (sims) and (sims, deadline_perf_s),
             # so a TypeError raised here is a genuine internal error. Audit
             # S1-04: the legacy single-argument retry was removed — it re-ran
             # the whole search on a deterministic failure (doubling the latency)
             # and masked the original traceback. Real errors propagate once.
-            self.search_and_respond(sims, deadline_ms, root_moves, max_depth)
+            self.search_and_respond(sims, deadline_perf_s, root_moves, max_depth)
         except BrokenPipeError:
             self._broken_pipe = True
             self._stop_event.set()
@@ -1001,7 +1012,7 @@ class UCIEngine:
     def _start_search(
         self,
         sims: int,
-        deadline_ms: Optional[float],
+        deadline_perf_s: Optional[float],
         root_moves: Optional[List[int]] = None,
         max_depth: int = 0,
     ) -> None:
@@ -1020,7 +1031,7 @@ class UCIEngine:
         self._bestmove_emitted = False
         thread = threading.Thread(
             target=self._search_worker,
-            args=(sims, deadline_ms, root_moves, max_depth),
+            args=(sims, deadline_perf_s, root_moves, max_depth),
             daemon=True,
         )
         self._search_thread = thread
@@ -1517,7 +1528,7 @@ class UCIEngine:
                     arg_dict[k] = True
                     i += 1
 
-            sims, deadline_ms, infinite = self.allocate_time(arg_dict, side)
+            sims, deadline_perf_s, infinite = self.allocate_time(arg_dict, side)
             # `go searchmoves` / `go depth` used to be parsed and then ignored
             # (`go depth 8` silently fell through to default_sims). They now
             # become real search limits, and anything MCTS cannot honour is
@@ -1553,7 +1564,7 @@ class UCIEngine:
                 self._ponder_event.set()
                 self._write_stdout("bestmove 0000\n")
                 return True
-            self._start_search(sims, deadline_ms, root_moves, max_depth)
+            self._start_search(sims, deadline_perf_s, root_moves, max_depth)
 
         elif cmd == "ponderhit":
             self._is_pondering = False
