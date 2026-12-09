@@ -1,13 +1,11 @@
-# setup_env.ps1 — Prepend standard C++ compiler to PATH for current PowerShell session.
+﻿# setup_env.ps1 — Prepend standard C++ compiler to PATH for current PowerShell session.
 # Usage: . .\scripts\setup_env.ps1
 
-$candidateDirs = @(
-    if ($env:LOCALAPPDATA) {
-        Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin"
-    },
-    "C:\mingw64\bin",
-    "C:\msys64\mingw64\bin"
-)
+$candidateDirs = @()
+if ($env:LOCALAPPDATA) {
+    $candidateDirs += Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin"
+}
+$candidateDirs += "C:\mingw64\bin", "C:\msys64\mingw64\bin"
 
 $found = $false
 foreach ($dir in $candidateDirs) {

@@ -253,6 +253,29 @@ def test_s18_f11_verify_parity_uci_and_launchers_return_false_without_assert_or_
     assert seen_timeouts[-1] is not None and seen_timeouts[-1] > 0
 
 
+def test_s18_f13_setup_env_ps1_parses_and_builds_candidate_dirs() -> None:
+    """S18-F13: scripts/setup_env.ps1 must be valid PowerShell without statement-comma syntax."""
+    ps1 = Path("scripts/setup_env.ps1").resolve()
+    text = ps1.read_text(encoding="utf-8")
+    assert "}," not in text
+
+    cmd = (
+        "$errors = $null; "
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{ps1}', [ref]$null, [ref]$errors); "
+        "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }; "
+        f"$env:LOCALAPPDATA = ''; . '{ps1}' | Out-Null; "
+        "if ($candidateDirs.Count -ne 2) { Write-Error ('Expected 2 dirs, got ' + $candidateDirs.Count); exit 1 }"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", cmd],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"PowerShell error:\n{proc.stderr}"
+
+
+
 
 
 
