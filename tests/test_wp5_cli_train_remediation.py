@@ -206,3 +206,180 @@ def test_s04_f22_manual_add_validates_all_solution_moves(tmp_path: Path):
     assert rc == 1
     assert not out_csv.exists()
 
+
+
+# ---------------------------------------------------------------------------
+# S08-F03: Legacy SHM serving loop must retry predict_batch once after
+# emptying CUDA cache on OOM before failing pending/queued requests.
+# ---------------------------------------------------------------------------
+
+
+def test_s08_f03_shm_loop_retries_once_after_cuda_oom(monkeypatch):
+    import queue
+    import threading
+    import numpy as np
+    from python.selfplay import inference_server as inf_mod
+
+    class _FakeShmPool:
+        def __init__(self, capacity=4, **kwargs):
+            self.inputs = np.zeros((capacity, 119, 8, 8), dtype=np.float32)
+            self.policy = np.zeros((capacity, 4672), dtype=np.float32)
+            self.wdl = np.zeros((capacity, 3), dtype=np.float32)
+            self.versions = np.zeros((capacity,), dtype=np.int32)
+            self.req_ids = np.zeros((capacity,), dtype=np.int64)
+            self.arrays = {}
+            self.is_creator = False
+
+        def close(self):
+            pass
+
+    created_pools = []
+
+    def _make_pool(*args, **kwargs):
+        p = _FakeShmPool(capacity=kwargs.get("capacity", 4))
+        created_pools.append(p)
+        return p
+
+    call_count = {"n": 0}
+
+    class _FakeServer:
+        def __init__(self, **kwargs):
+            pass
+
+        def predict_batch(self, batch_inputs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+            n = batch_inputs.shape[0]
+            return (
+                np.ones((n, 4672), dtype=np.float32),
+                np.ones((n, 3), dtype=np.float32),
+                7,
+            )
+
+    monkeypatch.setattr(inf_mod, "SharedMemoryPool", _make_pool)
+    monkeypatch.setattr(inf_mod, "InferenceServer", _FakeServer)
+
+    req_q = queue.Queue()
+    req_q.put((0, [0, 1], 42))
+    ev0 = threading.Event()
+    stop_ev = threading.Event()
+
+    def _stop_after_worker_or_timeout():
+        ev0.wait(timeout=2.0)
+        stop_ev.set()
+        req_q.put("STOP")
+
+    stopper = threading.Thread(target=_stop_after_worker_or_timeout, daemon=True)
+    stopper.start()
+
+    inf_mod.run_inference_server_process(
+        shm_pool_prefix="test_s08_f03",
+        capacity=4,
+        in_channels=119,
+        height=8,
+        width=8,
+        num_actions=4672,
+        request_queue=req_q,
+        worker_events={0: ev0},
+        stop_event=stop_ev,
+        min_batch_size=1,
+        max_batch_size=4,
+        max_wait_ms=1.0,
+        device="cpu",
+    )
+
+    assert call_count["n"] == 2
+    assert ev0.is_set()
+    pool = created_pools[0]
+    assert list(pool.versions[:2]) == [7, 7]
+
+
+# ---------------------------------------------------------------------------
+# S08-F04: MetricsTracker.compute_metrics must not hold self._lock while
+# calling query_gpu_metrics().
+# ---------------------------------------------------------------------------
+
+
+def test_s08_f04_compute_metrics_does_not_hold_lock_during_gpu_query(monkeypatch, tmp_path: Path):
+    import threading
+    from python.selfplay import metrics as metrics_mod
+
+    tracker = metrics_mod.MetricsTracker(log_dir=tmp_path)
+    lock_acquired_from_other_thread = []
+
+    def _fake_query_gpu():
+        def _probe():
+            got = tracker._lock.acquire(blocking=False)
+            lock_acquired_from_other_thread.append(got)
+            if got:
+                tracker._lock.release()
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=2.0)
+        return (50.0, 1024.0, 8192.0)
+
+    monkeypatch.setattr(metrics_mod, "query_gpu_metrics", _fake_query_gpu)
+    out = tracker.compute_metrics()
+    assert out["gpu_utilization"] == 50.0
+    assert lock_acquired_from_other_thread == [True], (
+        "MetricsTracker._lock must not be held during query_gpu_metrics()"
+    )
+
+
+# ---------------------------------------------------------------------------
+# S09-F01: RLTrainer must not treat an empty ReplayBuffer (len == 0) as None.
+# ---------------------------------------------------------------------------
+
+
+def test_s09_f01_empty_replay_buffer_still_binds_and_checks_dataset_receipt(tmp_path: Path, caplog):
+    import logging
+    from python.model.chess_net import ChessNet
+    from python.train.train_rl import RLTrainer
+
+    class _EmptyBuffer:
+        def __init__(self, receipt):
+            self.human_data_gate = SimpleNamespace(
+                receipt=receipt,
+                data_dir=tmp_path / "human_data",
+                role=SimpleNamespace(name="games_wdl"),
+                certified=True,
+                masked_fraction=0.0,
+                num_samples=0,
+            )
+
+        def __len__(self):
+            return 0
+
+        def get_rng_state(self):
+            return {}
+
+        def set_rng_state(self, state):
+            pass
+
+    model = ChessNet(num_blocks=1, num_filters=8)
+    buf_a = _EmptyBuffer({"dataset_id": "human_a", "version": 1})
+    assert not bool(buf_a), "Precondition: empty buffer must be falsy"
+
+    trainer_a = RLTrainer(
+        model=model,
+        replay_buffer=buf_a,
+        device="cpu",
+        checkpoint_dir=str(tmp_path / "ckpts"),
+    )
+    ckpt_path = tmp_path / "ckpts" / "test_s09_f01.pt"
+    trainer_a.save_checkpoint(ckpt_path)
+
+    # Now load into a trainer with an empty buffer gated against a different receipt
+    buf_b = _EmptyBuffer({"dataset_id": "human_b", "version": 2})
+    trainer_b = RLTrainer(
+        model=ChessNet(num_blocks=1, num_filters=8),
+        replay_buffer=buf_b,
+        device="cpu",
+        checkpoint_dir=str(tmp_path / "ckpts"),
+    )
+    with caplog.at_level(logging.WARNING):
+        trainer_b.load_checkpoint(ckpt_path)
+
+    assert "DATASET-MISMATCH" in caplog.text

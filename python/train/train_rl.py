@@ -756,7 +756,9 @@ class RLTrainer:
         ):
             saved_dataset = ckpt["provenance"].get("dataset")
 
-        buf = getattr(self, "replay_buffer", None) or getattr(self, "buffer", None)
+        buf = getattr(self, "replay_buffer", None)
+        if buf is None:
+            buf = getattr(self, "buffer", None)
         if saved_dataset and buf is not None and getattr(buf, "human_data_gate", None) is not None:
             saved_human = saved_dataset.get("human", {}) if isinstance(saved_dataset, dict) else {}
             saved_receipt_id = saved_human.get("receipt_id")
@@ -1589,7 +1591,9 @@ class RLTrainer:
             ledger["step"] = int(self.step_num)
 
         # Bind dataset identity into checkpoint provenance (DI-04 / P1-5)
-        buf = getattr(self, "replay_buffer", None) or getattr(self, "buffer", None)
+        buf = getattr(self, "replay_buffer", None)
+        if buf is None:
+            buf = getattr(self, "buffer", None)
         if buf is not None and getattr(buf, "human_data_gate", None) is not None:
             gate = buf.human_data_gate
             receipt = gate.receipt
